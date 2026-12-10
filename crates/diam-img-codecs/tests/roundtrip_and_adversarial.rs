@@ -1,3 +1,5 @@
+#![cfg(feature = "std")]
+
 use diam_img_codecs::{
     decode_avif_rgba, decode_jpeg_rgba, decode_png_rgba, decode_webp_rgba, detect_format,
     encode_avif_rgba, encode_jpeg_rgba, encode_png_rgba, encode_webp_rgba, inspect_image,
