@@ -13,7 +13,7 @@ members = [
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.102"
-authors = ["Alexéy Shishkin", "DiamTek"]
+authors = ["Alexéy Shishkin <salexey09@gmail.com>", "DiamTek"]
 license = "AGPL-3.0-only"
 repository = "https://github.com/DiamTek/diam-img"
 

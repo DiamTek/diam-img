@@ -169,4 +169,4 @@ See [docs/SECURITY.md](docs/SECURITY.md) and [docs/ARCHITECTURE.md](docs/ARCHITE
 
 `diam-img` is licensed under the GNU Affero General Public License v3.0 (`AGPL-3.0-only`). See [LICENSE](LICENSE) for full license terms.
 
-Commercial licenses are available from DiamTek for proprietary or closed-source deployments; see [https://github.com/DiamTek/diam-img](https://github.com/DiamTek/diam-img) for licensing inquiries.
+Commercial licenses are available from DiamTek for proprietary or closed-source deployments — contact Alexéy Shishkin (salexey09@gmail.com) for licensing inquiries.
