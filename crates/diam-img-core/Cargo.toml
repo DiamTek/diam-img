@@ -1,0 +1,27 @@
+[package]
+name = "diam-img-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation = "https://docs.rs/diam-img-core"
+readme = "README.md"
+description = "Zero-dependency, no_std fixed-arena image sanitization primitives, SIMD resampling, and cryptographic hashing"
+categories = ["multimedia::images", "no-std", "security"]
+keywords = ["image", "sanitize", "no-std", "security", "simd"]
+include = [
+    "src/**",
+    "README.md",
+    "LICENSE",
+    "Cargo.toml",
+]
+
+[features]
+default = ["std"]
+std = []
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]

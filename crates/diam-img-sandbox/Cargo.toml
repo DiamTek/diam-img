@@ -1,0 +1,26 @@
+[package]
+name = "diam-img-sandbox"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation = "https://docs.rs/diam-img-sandbox"
+readme = "README.md"
+description = "Cross-platform OS sandboxing (Linux seccomp/Landlock, Windows Job/AppContainer, macOS, WASM) and memory locking"
+categories = ["os", "security"]
+keywords = ["sandbox", "seccomp", "landlock", "appcontainer", "security"]
+include = [
+    "src/**",
+    "README.md",
+    "LICENSE",
+    "Cargo.toml",
+]
+
+[dependencies]
+diam-img-core = { version = "0.1.0", path = "../diam-img-core" }
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]

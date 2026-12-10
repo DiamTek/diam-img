@@ -1,0 +1,104 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint-and-docs:
+    name: Format, Clippy, Docs & EOF Hygiene
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rustfmt, clippy
+      - name: Verify Rust toolchain version
+        run: rustc --version
+      - name: Check formatting and zero trailing EOF newlines/whitespace
+        run: |
+          python3 - <<'EOF'
+          import pathlib, subprocess, sys
+          bin_ext = {".png", ".jpg", ".jpeg", ".webp", ".avif", ".gif", ".ico", ".pdf", ".wasm", ".dll", ".so", ".dylib", ".exe", ".bin"}
+          files = [
+              f for f in subprocess.check_output(["git", "ls-files"], text=True, encoding="utf-8").splitlines()
+              if pathlib.Path(f).exists() and pathlib.Path(f).suffix.lower() not in bin_ext
+          ]
+          bad = []
+          for rel in files:
+              p = pathlib.Path(rel)
+              data = p.read_text(encoding="utf-8")
+              if not data:
+                  bad.append(f"{rel} (empty)")
+                  continue
+              if data.endswith(("\n", "\r")):
+                  bad.append(f"{rel} (trailing EOF newline)")
+              if any(line.endswith((" ", "\t")) for line in data.splitlines()):
+                  bad.append(f"{rel} (trailing whitespace)")
+              if p.suffix == ".rs":
+                  formatted = subprocess.check_output(
+                      ["rustfmt", "--edition", "2024"],
+                      input=data,
+                      text=True,
+                      encoding="utf-8",
+                  ).replace("\r\n", "\n").rstrip("\r\n")
+                  if data.replace("\r\n", "\n") != formatted:
+                      bad.append(f"{rel} (not rustfmt formatted)")
+          if bad:
+              print("Formatting / EOF / whitespace violations:\n" + "\n".join(bad))
+              sys.exit(1)
+          print(f"Verified zero trailing EOF newlines, zero trailing whitespace, and rustfmt compliance across {len(files)} tracked files.")
+          EOF
+      - name: Check clippy warnings
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - name: Verify no_std core and codecs
+        run: |
+          cargo check -p diam-img-core --no-default-features
+          cargo check -p diam-img-codecs --no-default-features
+      - name: Check rustdoc
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --workspace --no-deps
+      - name: Package dry-run verification
+        run: |
+          cargo package -p diam-img-core --allow-dirty
+          cargo package --list --workspace --allow-dirty
+
+  test-matrix:
+    name: Test (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux x86_64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - name: Windows x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - name: macOS arm64
+            os: macos-latest
+            target: aarch64-apple-darwin
+          - name: macOS x86_64
+            os: macos-13
+            target: x86_64-apple-darwin
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          targets: ${{ matrix.target }}
+      - name: Verify Rust toolchain version
+        run: rustc --version
+      - name: Run release test suite
+        run: cargo test --workspace --release --target ${{ matrix.target }}
+      - name: Build release CLI and FFI artifacts
+        run: |
+          cargo build --release -p diam-img --target ${{ matrix.target }}
+          cargo build --release -p diam-img-ffi --target ${{ matrix.target }}
+          cargo build --release -p diam-img-serve --target ${{ matrix.target }}

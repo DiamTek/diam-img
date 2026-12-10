@@ -1,0 +1,32 @@
+[package]
+name = "diam-img-serve"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation = "https://docs.rs/diam-img-serve"
+readme = "README.md"
+description = "Hardened pure-Rust HTTP image sanitization microservice with SHA-256 hash-chained audit log"
+categories = ["web-programming::http-server", "multimedia::images", "security"]
+keywords = ["http", "image", "sanitize", "audit", "security"]
+include = [
+    "src/**",
+    "README.md",
+    "LICENSE",
+    "Cargo.toml",
+]
+
+[[bin]]
+name = "diam-img-serve"
+path = "src/main.rs"
+
+[dependencies]
+diam-img-core = { version = "0.1.0", path = "../diam-img-core" }
+diam-img-codecs = { version = "0.1.0", path = "../diam-img-codecs" }
+diam-img-sandbox = { version = "0.1.0", path = "../diam-img-sandbox" }
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]

@@ -1,0 +1,172 @@
+# diam-img
+
+[![CI](https://github.com/DiamTek/diam-img/actions/workflows/ci.yml/badge.svg)](https://github.com/DiamTek/diam-img/actions/workflows/ci.yml)
+[![License: AGPL-3.0-only](https://img.shields.io/badge/license-AGPL--3.0--only-blue.svg)](#license)
+
+**`diam-img`** is a pure-Rust, zero-C-dependency image sanitizing transcoder designed as a drop-in, security-hardened replacement for legacy ImageMagick and `libvips` image-ingestion pipelines.
+
+It treats every incoming image bitstream as potentially adversarial: decoding into a fixed, caller-bounded memory arena, discarding all untrusted metadata, ancillary chunks, ICC profiles, and trailing polyglot payloads, optionally applying anti-steganography hardening, and reconstructing a canonical, metadata-free output bitstream from decoded pixels alone.
+
+## Why `diam-img` Exists
+
+Legacy media pipelines link millions of lines of C/C++ codec code (`libjpeg`, `libpng`, `libwebp`, `zlib`, `libheif`, `lcms2`) inside unsandboxed worker processes where a single crafted upload can trigger buffer overflows, integer-overflow allocations, decompression bombs, polyglot storage attacks, or EXIF/GPS/XMP data leaks.
+
+`diam-img` eliminates that entire attack surface:
+
+- **100% Pure Rust, Zero C/C++ Bindings:** Zero external crates.io dependencies and zero linked C/C++ libraries. All parsers, DEFLATE/zlib, PNG, JPEG, lossless WebP (`VP8L`), ISOBMFF AVIF container inspection, SHA-256, BLAKE3, ChaCha20, and SIMD resamplers are implemented natively in Rust.
+- **No-std Core & Bounded Memory Model:** `diam-img-core` and `diam-img-codecs` compile under `#![no_std]` with a deterministic fixed-RAM bump arena (`Arena` / `OwnedArena`, default `4 MiB`) that processes images fitting within the arena with zero heap allocations. Under `std`, larger images use bounded, volatile-scrubbed `ScrubbedVec` buffers strictly capped by `SecurityPolicy` (`max_width = 16,384`, `max_height = 16,384`, `max_pixels = 100,000,000`, `max_progressive_pixels = 16,777,216`, `max_input_bytes = 64 MiB`). Under `#![no_std]`, exceeding the fixed arena returns `DiamError::ArenaExhausted`. Every scratch buffer is volatile-scrubbed (`volatile_zero`) on both success and error paths.
+- **Zero `unsafe` in Parsers & Codecs:** `#![forbid(unsafe_code)]` and strict lints (`clippy::unwrap_used`, `clippy::expect_used`, `clippy::indexing_slicing`, `clippy::panic`) across decoders, encoders, CLI, and HTTP daemon. `unsafe` is isolated solely to verified AVX2/NEON SIMD intrinsics, OS sandbox syscalls, and the `diam-img-ffi` C-ABI boundary.
+- **Metadata & Polyglot Annihilation:** Strips EXIF, GPS, XMP, IPTC, comments, embedded thumbnails, unverified ICC profiles, and trailing polyglot data (`<script>`, ZIP archives, extra containers) by re-encoding solely from sanitized RGBA pixels.
+- **Decompression Bomb & Resource Guards:** Header dimensions, pixel counts, progressive scan ceilings, and streaming zlib inflation ratios are verified before allocating pixel buffers.
+- **Defense-in-Depth OS Sandboxing:** `diam-img-sandbox` applies Linux `seccomp-bpf` + `Landlock`, Windows Job Objects + `VirtualLock` + ACG (`ProcessDynamicCodePolicy`), and macOS `setrlimit` memory/core-dump limits.
+
+## Supported Formats
+
+| Format | Decode Support | Canonical Encode Support | Inspection Support (`inspect`) |
+| --- | --- | --- | --- |
+| **PNG** | RGB, RGBA, Grayscale, Grayscale+Alpha, Indexed (`PLTE`/`tRNS`), Adam7 interlaced, APNG first-frame/reject | Canonical metadata-free PNG (`RGBA8` / zlib DEFLATE) | `IHDR` bounds, `acTL`, `eXIf`/`iCCP`/text chunks, trailing bytes |
+| **JPEG** | Baseline (`SOF0`) & Progressive (`SOF2`), 1/3 components (`4:4:4`, `4:2:2`, `4:2:0`), restart markers | Canonical metadata-free Baseline JFIF | `SOF0`/`SOF2` bounds, `APPn`/`COM`/ICC sizes, EXIF orientation |
+| **WebP** | Lossless `VP8L` (transforms, color cache) and `VP8X`/`ANIM`/`ANMF` first-frame/reject; lossy `VP8` returns `UnsupportedFormat` | Canonical metadata-free lossless `VP8L` | `VP8L`/`VP8`/`VP8X`/`ANIM`/`ANMF`/`ALPH`/`EXIF`/`ICCP` bounds & trailing bytes |
+| **AVIF** | Returns `UnsupportedFormat` (no AV1 pixel decoder) | Returns `UnsupportedFormat` | ISOBMFF `ftyp`/`meta`/`ispe` bounds, animation flags, `Exif`/XMP/trailing bytes |
+
+## Workspace Crates
+
+| Crate | Path | Purpose |
+| --- | --- | --- |
+| `diam-img-core` | [`crates/diam-img-core`](crates/diam-img-core) | `#![no_std]` fixed-RAM arena, volatile zeroizer, security policy, ICC hash allowlist, SIMD Lanczos-3/Mitchell resampler, SHA-256, BLAKE3, ChaCha20 steganography scrubber |
+| `diam-img-codecs` | [`crates/diam-img-codecs`](crates/diam-img-codecs) | `#![no_std]`, `#![forbid(unsafe_code)]` pure-Rust PNG/JPEG/WebP-`VP8L` codecs, container inspectors, and streaming pipeline |
+| `diam-img-sandbox` | [`crates/diam-img-sandbox`](crates/diam-img-sandbox) | Cross-platform OS sandbox and `mlock`/`VirtualLock` pinning hooks (Linux, Windows, macOS) |
+| `diam-img-ffi` | [`crates/diam-img-ffi`](crates/diam-img-ffi) | Caller-owned C-ABI dynamic/static library ([`include/diam_img.h`](crates/diam-img-ffi/include/diam_img.h)) and Java 22+ Panama binding ([`DiamImg.java`](crates/diam-img-ffi/bindings/java/DiamImg.java)) |
+| `diam-img` | [`crates/diam-img-cli`](crates/diam-img-cli) | Hardened CLI binary (`diam-img`) supporting `sanitize`, `clean`, and `inspect` |
+| `diam-img-serve` | [`crates/diam-img-serve`](crates/diam-img-serve) | Bounded HTTP/1.1 sanitization microservice (`diam-img-serve`) with Prometheus metrics and hash-chained audit logging |
+
+## Installation
+
+### From Source
+
+Requires Rust nightly `1.102` or newer (Edition 2024, configured automatically via [`rust-toolchain.toml`](rust-toolchain.toml)):
+
+```sh
+git clone https://github.com/DiamTek/diam-img.git
+cd diam-img
+cargo build --release -p diam-img
+```
+
+### Via Cargo
+
+```sh
+cargo install diam-img
+```
+
+To install the HTTP sanitization daemon as well:
+
+```sh
+cargo install diam-img-serve
+```
+
+## CLI Usage
+
+```sh
+# Sanitize an untrusted upload into clean WebP (default)
+diam-img sanitize --in upload.jpg --out sanitized.webp --max-dim 2048 --quality 85 --json
+
+# Shorthand transcode to PNG
+diam-img clean input.png output.png --format png
+
+# Maximum paranoia: ignore EXIF orientation, scrub alpha RGB, micro-scale >= 16px, and perturb LSBs
+diam-img sanitize --in photo.jpg --out clean.webp --profile paranoid
+
+# Inspect headers, dimensions, and stripped payload sizes without allocating pixel buffers
+diam-img inspect suspect.png --json
+
+# Stream via stdin/stdout inside a pipeline
+cat upload.png | diam-img sanitize --in - --out - --format webp > clean.webp
+```
+
+Exit codes:
+- `0`: Success
+- `1`: CLI usage, sandbox setup, or I/O error
+- `2`: Security policy rejection (decompression bomb, dimension overflow, animation rejected, inflation ratio exceeded)
+- `3`: Corrupt or unsupported input bitstream
+
+## Rust Library Usage
+
+Add `diam-img-core` and `diam-img-codecs` to `Cargo.toml`:
+
+```rust
+use diam_img_codecs::sanitize_image;
+use diam_img_core::{ImageFormat, OwnedArena, SecurityPolicy};
+
+fn sanitize_upload(raw_bytes: &[u8], out_buf: &mut [u8]) -> Result<usize, diam_img_core::DiamError> {
+    let mut owned = OwnedArena::default_4mib();
+    let mut arena = owned.as_arena();
+
+    let policy = SecurityPolicy {
+        output_format: ImageFormat::WebP,
+        target_max_width: 2048,
+        target_max_height: 2048,
+        quality: 85,
+        ..SecurityPolicy::default()
+    };
+
+    let (written, _report) = sanitize_image(raw_bytes, out_buf, &mut arena, &policy)?;
+    Ok(written)
+}
+```
+
+## C / FFI Integration
+
+Build the shared and static libraries:
+
+```sh
+cargo build --release -p diam-img-ffi
+```
+
+Caller-owned memory guarantees no library heap pointers cross the FFI boundary (`include/diam_img.h`):
+
+```c
+#include "diam_img.h"
+
+DiamContext *ctx = diam_ctx_create(4 * 1024 * 1024);
+DiamPolicy policy = diam_policy_default();
+policy.output_format = 0; // WebP
+policy.quality = 85;
+
+size_t written = 0;
+DiamStatus st = diam_sanitize_buffer(ctx, &policy, in_buf, in_len, out_buf, out_cap, &written);
+if (st == DIAM_OK) {
+    // Use out_buf[0..written]
+}
+diam_ctx_destroy(ctx);
+```
+
+See [docs/FFI.md](docs/FFI.md) for C and Java 22+ Project Panama (`DiamImg.java`) integration details. `diam-img-ffi` does not invoke process-wide OS sandboxes or Windows Arbitrary Code Guard (`ProcessDynamicCodePolicy`), making it safe inside JIT host runtimes such as the JVM.
+
+## HTTP Microservice Usage
+
+```sh
+cargo run --release -p diam-img-serve -- --bind 127.0.0.1:8080 --workers 4 --audit-log audit.log
+```
+
+Endpoints:
+- `POST /v1/sanitize` — accepts raw image body (`<= 25 MiB`), optional headers `X-Diam-Format`, `X-Diam-Max-Dim`, `X-Diam-Profile`, returning sanitized bytes and `X-Diam-Processing-Us`, `X-Diam-Input-Sha256`, `X-Diam-Output-Sha256`.
+- `GET /v1/health` — JSON worker and sandbox readiness report.
+- `GET /v1/metrics` — Prometheus text telemetry (`diam_img_requests_total`, `diam_img_rejections_total`, `diam_img_arena_peak_bytes`).
+
+## Security Guarantees & Defaults
+
+Default [`SecurityPolicy`](crates/diam-img-core/src/policy.rs):
+- Max input stream size: `64 MiB` (`25 MiB` in `diam-img-serve` HTTP body limit)
+- Max dimensions: `16,384 x 16,384`
+- Max total pixel count: `100,000,000` (`16,777,216` for progressive JPEG scans)
+- Default fixed arena: `4 MiB` (configurable)
+- All metadata, unknown chunks, ICC LUTs, and trailing bytes stripped unconditionally
+- `Paranoid` profile: disables EXIF orientation, scrubs transparent RGB channels, applies `99.8%` micro-resampling on dimensions `>= 16px`, and applies deterministic linear-space LSB perturbation keyed by `ChaCha20Rng`
+
+See [docs/SECURITY.md](docs/SECURITY.md) and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for full threat-model and design details.
+
+## License
+
+`diam-img` is licensed under the GNU Affero General Public License v3.0 (`AGPL-3.0-only`). See [LICENSE](LICENSE) for full license terms.
+
+Commercial licenses are available from DiamTek for proprietary or closed-source deployments; see [https://github.com/DiamTek/diam-img](https://github.com/DiamTek/diam-img) for licensing inquiries.

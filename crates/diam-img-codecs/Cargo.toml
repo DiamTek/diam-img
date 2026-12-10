@@ -1,0 +1,31 @@
+[package]
+name = "diam-img-codecs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation = "https://docs.rs/diam-img-codecs"
+readme = "README.md"
+description = "Pure-Rust, no_std, unsafe-free streaming image codecs (PNG, JPEG, WebP, AVIF) and sanitization pipeline"
+categories = ["multimedia::images", "no-std", "encoding"]
+keywords = ["png", "jpeg", "webp", "avif", "no-std"]
+include = [
+    "src/**",
+    "tests/**",
+    "README.md",
+    "LICENSE",
+    "Cargo.toml",
+]
+
+[dependencies]
+diam-img-core = { version = "0.1.0", path = "../diam-img-core", default-features = false }
+
+[features]
+default = ["std"]
+std = ["diam-img-core/std"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]

@@ -1,0 +1,32 @@
+[package]
+name = "diam-img-ffi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation = "https://docs.rs/diam-img-ffi"
+readme = "README.md"
+description = "Zero-allocation C-ABI and Java Project Panama FFM bindings for diam-img"
+categories = ["api-bindings", "multimedia::images"]
+keywords = ["ffi", "c-abi", "panama", "image", "security"]
+include = [
+    "src/**",
+    "include/**",
+    "bindings/**",
+    "README.md",
+    "LICENSE",
+    "Cargo.toml",
+]
+
+[lib]
+crate-type = ["rlib", "cdylib", "staticlib"]
+
+[dependencies]
+diam-img-core = { version = "0.1.0", path = "../diam-img-core" }
+diam-img-codecs = { version = "0.1.0", path = "../diam-img-codecs" }
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]

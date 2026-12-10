@@ -1,0 +1,351 @@
+//! End-to-end streaming image inspection and sanitization pipeline.
+
+#[cfg(feature = "std")]
+use diam_img_core::volatile_zero;
+use diam_img_core::{
+    Arena, CanonicalColorSpace, ChaCha20Rng, DiamError, ImageFormat, ImageMetadataReport,
+    Orientation, SecurityPolicy, SecurityProfile, apply_orientation, apply_paranoid_perturbation,
+    checked_rgba_bytes, compute_target_dimensions, normalize_rgba_pixel,
+    paranoid_target_dimensions, resize_rgba_in_arena, scrub_transparent_rgb,
+};
+
+use crate::avif::{decode_avif_rgba, encode_avif_rgba, inspect_avif};
+use crate::jpeg::{decode_jpeg_rgba, encode_jpeg_rgba, inspect_jpeg};
+use crate::png::{decode_png_rgba, encode_png_rgba, inspect_png};
+use crate::webp::{decode_webp_rgba, encode_webp_rgba, inspect_webp};
+
+/// Detects the image container format strictly from magic header bytes.
+pub fn detect_format(input: &[u8]) -> Result<ImageFormat, DiamError> {
+    if input.len() >= 8 && input.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return Ok(ImageFormat::Png);
+    }
+    if input.len() >= 3 && input.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Ok(ImageFormat::Jpeg);
+    }
+    if input.len() >= 12 && input.get(..4) == Some(b"RIFF") && input.get(8..12) == Some(b"WEBP") {
+        return Ok(ImageFormat::WebP);
+    }
+    if input.len() >= 12 && input.get(4..8) == Some(b"ftyp") {
+        let major = input.get(8..12).unwrap_or(&[]);
+        if major == b"avif" || major == b"avis" || major == b"mif1" {
+            return Ok(ImageFormat::Avif);
+        }
+    }
+    Err(DiamError::UnsupportedFormat)
+}
+
+/// Inspects untrusted image headers and metadata bounds without allocating pixel buffers.
+pub fn inspect_image(
+    input: &[u8],
+    policy: &SecurityPolicy,
+) -> Result<ImageMetadataReport, DiamError> {
+    policy.validate()?;
+    policy.validate_input_len(input.len())?;
+    let fmt = detect_format(input)?;
+    match fmt {
+        ImageFormat::Png => inspect_png(input, policy),
+        ImageFormat::Jpeg => inspect_jpeg(input, policy),
+        ImageFormat::WebP => inspect_webp(input, policy),
+        ImageFormat::Avif => inspect_avif(input, policy),
+    }
+}
+
+/// Sanitizes an untrusted input image into `out_buf` using only the caller-supplied `arena`.
+///
+/// Guarantees that:
+/// 1. Dimensions and decompression ratios are validated prior to pixel allocation.
+/// 2. All untrusted metadata, ICC profiles, and trailing polyglot bytes are discarded.
+/// 3. All working pixel buffers in `arena` are volatile-scrubbed on both success and error.
+pub fn sanitize_image(
+    input: &[u8],
+    out_buf: &mut [u8],
+    arena: &mut Arena<'_>,
+    policy: &SecurityPolicy,
+) -> Result<(usize, ImageMetadataReport), DiamError> {
+    let result = sanitize_image_inner(input, out_buf, arena, policy);
+    arena.scrub();
+    result
+}
+
+fn sanitize_image_inner(
+    input: &[u8],
+    out_buf: &mut [u8],
+    arena: &mut Arena<'_>,
+    policy: &SecurityPolicy,
+) -> Result<(usize, ImageMetadataReport), DiamError> {
+    let header_report = inspect_image(input, policy)?;
+    let in_w = header_report.input_width;
+    let in_h = header_report.input_height;
+
+    let effective_orientation = if policy.profile == SecurityProfile::Paranoid {
+        Orientation::Normal
+    } else if policy.allow_orientation {
+        header_report.orientation_applied
+    } else {
+        Orientation::Normal
+    };
+
+    let (oriented_w, oriented_h) = effective_orientation.output_dimensions(in_w, in_h);
+    let (mut dst_w, mut dst_h) = compute_target_dimensions(
+        oriented_w,
+        oriented_h,
+        policy.target_max_width,
+        policy.target_max_height,
+    )?;
+
+    if policy.profile == SecurityProfile::Paranoid {
+        (dst_w, dst_h) = paranoid_target_dimensions(dst_w, dst_h);
+    }
+
+    let in_rgba_bytes = checked_rgba_bytes(in_w, in_h, 4)?;
+    let dst_rgba_bytes = checked_rgba_bytes(dst_w, dst_h, 4)?;
+    let need_orient = effective_orientation != Orientation::Normal;
+    let orient_bytes = if need_orient { in_rgba_bytes } else { 0 };
+    let total_pixel_arena = in_rgba_bytes
+        .checked_add(orient_bytes)
+        .and_then(|v| v.checked_add(dst_rgba_bytes))
+        .ok_or(DiamError::DimensionOverflow)?;
+
+    let reserve_for_codec = 256 * 1024;
+    if total_pixel_arena.saturating_add(reserve_for_codec) <= arena.remaining() {
+        return arena.with_alloc(total_pixel_arena, |pixel_mem, sub_arena| {
+            let (in_rgba, rest) = pixel_mem
+                .split_at_mut_checked(in_rgba_bytes)
+                .ok_or(DiamError::ArenaExhausted)?;
+            let (oriented_buf, dst_rgba) = rest
+                .split_at_mut_checked(orient_bytes)
+                .ok_or(DiamError::ArenaExhausted)?;
+
+            let mut report = decode_by_format(
+                header_report.input_format,
+                input,
+                policy,
+                sub_arena,
+                in_rgba,
+            )?;
+
+            // Color normalization & transparent-channel scrubbing before resampling.
+            normalize_pixels(in_rgba, report.color_space);
+
+            let (src_w, src_h, src_pixels): (u32, u32, &[u8]) = if need_orient {
+                let (ow, oh) =
+                    apply_orientation(in_rgba, in_w, in_h, effective_orientation, oriented_buf)?;
+                (ow, oh, oriented_buf)
+            } else {
+                (in_w, in_h, in_rgba)
+            };
+
+            resize_rgba_in_arena(
+                src_pixels,
+                src_w,
+                src_h,
+                dst_w,
+                dst_h,
+                policy.filter,
+                sub_arena,
+                dst_rgba,
+            )?;
+
+            if policy.profile == SecurityProfile::Paranoid {
+                let mut rng = ChaCha20Rng::from_seed(policy.perturbation_seed, u64::from(dst_w));
+                apply_paranoid_perturbation(dst_rgba, &mut rng);
+            } else {
+                scrub_transparent_rgb(dst_rgba);
+            }
+
+            let written = encode_by_format(
+                policy.output_format,
+                dst_rgba,
+                dst_w,
+                dst_h,
+                policy.quality,
+                sub_arena,
+                out_buf,
+            )?;
+
+            report.output_width = dst_w;
+            report.output_height = dst_h;
+            report.orientation_applied = effective_orientation;
+            report.peak_arena_bytes = sub_arena.peak();
+            Ok((written, report))
+        });
+    }
+
+    // Large-image fallback when `std` is available: still volatile-zeroes every pixel buffer on exit.
+    #[cfg(feature = "std")]
+    {
+        sanitize_large_std(
+            input,
+            out_buf,
+            arena,
+            policy,
+            &header_report,
+            effective_orientation,
+            dst_w,
+            dst_h,
+        )
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        Err(DiamError::ArenaExhausted)
+    }
+}
+
+fn decode_by_format(
+    fmt: ImageFormat,
+    input: &[u8],
+    policy: &SecurityPolicy,
+    arena: &mut Arena<'_>,
+    dst_rgba: &mut [u8],
+) -> Result<ImageMetadataReport, DiamError> {
+    match fmt {
+        ImageFormat::Png => decode_png_rgba(input, policy, arena, dst_rgba),
+        ImageFormat::Jpeg => decode_jpeg_rgba(input, policy, arena, dst_rgba),
+        ImageFormat::WebP => decode_webp_rgba(input, policy, arena, dst_rgba),
+        ImageFormat::Avif => decode_avif_rgba(input, policy, arena, dst_rgba),
+    }
+}
+
+fn encode_by_format(
+    fmt: ImageFormat,
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    quality: u8,
+    arena: &mut Arena<'_>,
+    out_buf: &mut [u8],
+) -> Result<usize, DiamError> {
+    match fmt {
+        ImageFormat::Png => encode_png_rgba(rgba, width, height, arena, out_buf),
+        ImageFormat::Jpeg => encode_jpeg_rgba(rgba, width, height, quality, out_buf),
+        ImageFormat::WebP => encode_webp_rgba(rgba, width, height, quality, arena, out_buf),
+        ImageFormat::Avif => encode_avif_rgba(rgba, width, height, quality, arena, out_buf),
+    }
+}
+
+fn normalize_pixels(rgba: &mut [u8], color_space: CanonicalColorSpace) {
+    if matches!(
+        color_space,
+        CanonicalColorSpace::Srgb | CanonicalColorSpace::Gray
+    ) {
+        return;
+    }
+    for arr in rgba.as_chunks_mut::<4>().0 {
+        normalize_rgba_pixel(color_space, arr);
+    }
+}
+
+#[cfg(feature = "std")]
+struct ScrubbedVec(std::vec::Vec<u8>);
+
+#[cfg(feature = "std")]
+impl Drop for ScrubbedVec {
+    fn drop(&mut self) {
+        volatile_zero(&mut self.0);
+    }
+}
+
+#[cfg(feature = "std")]
+#[allow(clippy::too_many_arguments)]
+fn sanitize_large_std(
+    input: &[u8],
+    out_buf: &mut [u8],
+    arena: &mut Arena<'_>,
+    policy: &SecurityPolicy,
+    header_report: &ImageMetadataReport,
+    effective_orientation: Orientation,
+    dst_w: u32,
+    dst_h: u32,
+) -> Result<(usize, ImageMetadataReport), DiamError> {
+    let in_w = header_report.input_width;
+    let in_h = header_report.input_height;
+    let in_rgba_bytes = checked_rgba_bytes(in_w, in_h, 4)?;
+    let dst_rgba_bytes = checked_rgba_bytes(dst_w, dst_h, 4)?;
+
+    let mut in_rgba = ScrubbedVec(std::vec![0u8; in_rgba_bytes]);
+    let mut report = decode_by_format(
+        header_report.input_format,
+        input,
+        policy,
+        arena,
+        &mut in_rgba.0,
+    )?;
+
+    normalize_pixels(&mut in_rgba.0, report.color_space);
+
+    let (src_w, src_h, oriented_guard): (u32, u32, Option<ScrubbedVec>) =
+        if effective_orientation != Orientation::Normal {
+            let mut obuf = ScrubbedVec(std::vec![0u8; in_rgba_bytes]);
+            let (ow, oh) =
+                apply_orientation(&in_rgba.0, in_w, in_h, effective_orientation, &mut obuf.0)?;
+            (ow, oh, Some(obuf))
+        } else {
+            (in_w, in_h, None)
+        };
+
+    let src_pixels: &[u8] = match &oriented_guard {
+        Some(o) => &o.0,
+        None => &in_rgba.0,
+    };
+
+    let mut dst_rgba = ScrubbedVec(std::vec![0u8; dst_rgba_bytes]);
+    resize_rgba_in_arena(
+        src_pixels,
+        src_w,
+        src_h,
+        dst_w,
+        dst_h,
+        policy.filter,
+        arena,
+        &mut dst_rgba.0,
+    )?;
+
+    drop(oriented_guard);
+    drop(in_rgba);
+
+    if policy.profile == SecurityProfile::Paranoid {
+        let mut rng = ChaCha20Rng::from_seed(policy.perturbation_seed, u64::from(dst_w));
+        apply_paranoid_perturbation(&mut dst_rgba.0, &mut rng);
+    } else {
+        scrub_transparent_rgb(&mut dst_rgba.0);
+    }
+
+    let written = encode_by_format(
+        policy.output_format,
+        &dst_rgba.0,
+        dst_w,
+        dst_h,
+        policy.quality,
+        arena,
+        out_buf,
+    )?;
+
+    report.output_width = dst_w;
+    report.output_height = dst_h;
+    report.orientation_applied = effective_orientation;
+    report.peak_arena_bytes = arena.peak();
+    Ok((written, report))
+}
+
+/// Convenience wrapper for `std` callers that allocates an appropriately sized output `Vec<u8>`.
+#[cfg(feature = "std")]
+pub fn sanitize_image_to_vec(
+    input: &[u8],
+    arena: &mut Arena<'_>,
+    policy: &SecurityPolicy,
+) -> Result<(std::vec::Vec<u8>, ImageMetadataReport), DiamError> {
+    let info = inspect_image(input, policy)?;
+    let (tw, th) = compute_target_dimensions(
+        info.input_width,
+        info.input_height,
+        policy.target_max_width,
+        policy.target_max_height,
+    )?;
+    let max_out = checked_rgba_bytes(tw, th, 4)?
+        .saturating_add(65_536)
+        .max(128 * 1024);
+    let mut out = std::vec![0u8; max_out];
+    let (written, report) = sanitize_image(input, &mut out, arena, policy)?;
+    out.truncate(written);
+    Ok((out, report))
+}

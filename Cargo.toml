@@ -1,0 +1,24 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/diam-img-core",
+    "crates/diam-img-codecs",
+    "crates/diam-img-sandbox",
+    "crates/diam-img-ffi",
+    "crates/diam-img-cli",
+    "crates/diam-img-serve",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.102"
+authors = ["Alexéy Shishkin", "DiamTek"]
+license = "AGPL-3.0-only"
+repository = "https://github.com/DiamTek/diam-img"
+
+[profile.release]
+lto = true
+codegen-units = 1
+opt-level = 3
+strip = "symbols"
