@@ -142,7 +142,7 @@ pub fn lock_memory(buf: &[u8]) -> Result<(), DiamError> {
     }
     #[cfg(target_os = "linux")]
     {
-        return linux::lock_memory_linux(buf);
+        linux::lock_memory_linux(buf)
     }
     #[cfg(target_os = "macos")]
     {
@@ -163,7 +163,7 @@ pub fn unlock_memory(buf: &[u8]) -> Result<(), DiamError> {
     }
     #[cfg(target_os = "linux")]
     {
-        return linux::unlock_memory_linux(buf);
+        linux::unlock_memory_linux(buf)
     }
     #[cfg(target_os = "macos")]
     {
