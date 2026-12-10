@@ -101,8 +101,39 @@ jobs:
           rustup target add ${{ matrix.target }}
       - name: Run release test suite
         run: cargo test --workspace --release --target ${{ matrix.target }}
+      - name: Run all-features and no-default-features tests
+        run: |
+          cargo test --workspace --release --all-features --target ${{ matrix.target }}
+          cargo test -p diam-img-core -p diam-img-codecs --release --no-default-features --target ${{ matrix.target }}
       - name: Build release CLI and FFI artifacts
         run: |
           cargo build --release -p diam-img --target ${{ matrix.target }}
           cargo build --release -p diam-img-ffi --target ${{ matrix.target }}
           cargo build --release -p diam-img-serve --target ${{ matrix.target }}
+      - name: CLI smoke test (exit codes 0, 2, 3 and metadata stripping)
+        run: python scripts/cli_smoke.py target/${{ matrix.target }}/release/diam-img${{ runner.os == 'Windows' && '.exe' || '' }}
+
+  android:
+    name: Android cross-check (aarch64-linux-android)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install & verify Rust nightly toolchain
+        run: |
+          rustup show active-toolchain
+          rustc --version
+          cargo --version
+          rustup target add aarch64-linux-android
+      - name: Configure Android NDK linker
+        run: |
+          NDK="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_ROOT}}"
+          BIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          echo "$BIN" >> "$GITHUB_PATH"
+          echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$BIN/aarch64-linux-android24-clang" >> "$GITHUB_ENV"
+      - name: Check Android-compatible crates
+        run: |
+          cargo check --target aarch64-linux-android -p diam-img-core -p diam-img-codecs -p diam-img-sandbox -p diam-img-ffi
+          cargo check --target aarch64-linux-android -p diam-img-core --no-default-features
+          cargo check --target aarch64-linux-android -p diam-img-codecs --no-default-features
+      - name: Build Android FFI library
+        run: cargo build --release --target aarch64-linux-android -p diam-img-ffi

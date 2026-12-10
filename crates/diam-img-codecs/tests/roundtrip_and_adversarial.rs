@@ -857,3 +857,33 @@ fn fixed_arena_volatile_scrubs_on_success_and_error() {
         "arena memory was not volatile-scrubbed on Err drop"
     );
 }
+
+#[test]
+fn truncated_and_corrupted_inputs_return_errors_without_panicking() {
+    let policy = SecurityPolicy::default();
+    let mut owned = OwnedArena::default_4mib();
+    let mut arena = owned.as_arena();
+    let rgba = sample_rgba(16, 16, true);
+    let mut seeds = vec![build_progressive_8x8_gray_jpeg()];
+    for fmt in [ImageFormat::Png, ImageFormat::Jpeg, ImageFormat::WebP] {
+        let mut out = vec![0u8; 64 * 1024];
+        let n = match fmt {
+            ImageFormat::Png => encode_png_rgba(&rgba, 16, 16, &mut arena, &mut out),
+            ImageFormat::Jpeg => encode_jpeg_rgba(&rgba, 16, 16, 85, &mut out),
+            _ => encode_webp_rgba(&rgba, 16, 16, 85, &mut arena, &mut out),
+        }
+        .expect("encode seed");
+        out.truncate(n);
+        seeds.push(out);
+    }
+    for seed in &seeds {
+        for cut in 0..seed.len() {
+            let _ = sanitize_image_to_vec(&seed[..cut], &mut arena, &policy);
+        }
+        for pos in (0..seed.len()).step_by(3) {
+            let mut mutated = seed.clone();
+            mutated[pos] ^= 0xFF;
+            let _ = sanitize_image_to_vec(&mutated, &mut arena, &policy);
+        }
+    }
+}
