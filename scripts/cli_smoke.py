@@ -24,7 +24,8 @@ with tempfile.TemporaryDirectory() as tmp:
         f.write(png(16, 16, chunk(b"tEXt", b"Comment\x00" + marker)) + b"TRAILING_POLYGLOT")
     expect("inspect", run("inspect", src, "--no-sandbox"), 0)
     expect("clean", run("clean", src, out, "--format", "png", "--no-sandbox"), 0)
-    data = open(out, "rb").read()
+    with open(out, "rb") as f:
+        data = f.read()
     if marker in data or b"TRAILING_POLYGLOT" in data:
         sys.exit("metadata or trailing bytes survived sanitization")
     expect("sanitize", run("sanitize", "--in", out, "--out", os.path.join(tmp, "again.png"), "--no-sandbox"), 0)
