@@ -18,7 +18,7 @@ use crate::arena::Arena;
 use crate::error::DiamError;
 use crate::icc::{linear_to_srgb_u8, srgb_u8_to_linear};
 use crate::policy::{ResizeFilter, checked_rgba_bytes};
-use crate::zeroize::volatile_zero;
+use crate::zeroize::{volatile_zero, volatile_zero_f32};
 
 /// Maximum vertical support rows stored simultaneously in the ring buffer.
 const MAX_RING_ROWS: usize = 32;
@@ -252,12 +252,6 @@ pub fn resize_rgba_in_arena(
         .ok_or(DiamError::DimensionOverflow)?;
 
     arena.with_alloc(total_scratch, |scratch, _sub| {
-        let mut ring_buf = [0.0f32; 0];
-        let _ = &mut ring_buf;
-        // Convert slice regions per-row via stack chunked conversion or direct `f32` loop.
-        // Wait: `scratch` is `&mut [u8]` of `total_scratch` bytes (`ring_rows + 1` rows of `row_floats` f32).
-        // Let's keep a clean safe helper using `f32::from_ne_bytes`/`to_ne_bytes` on `scratch`
-        // or a fixed stack row buffer when small, and `scratch` for the ring!
         resize_with_byte_ring(
             src_rgba,
             src_w,
@@ -312,12 +306,8 @@ fn resize_with_byte_ring(
         return Err(DiamError::ArenaExhausted);
     }
 
-    // Stream horizontal rows using fixed 4096-float stack tiles so even arbitrarily wide rows
-    // use zero heap allocations, or up to `MAX_ROW_FLOATS` in one pass.
-    //Wait: what if `dst_w` > 1024 (`row_floats` > 4096)? Let's chunk horizontally by 1024-pixel strips
-    // OR operate on slices inside `scratch`! Wait: `resample_row_horizontal` only needs `row_floats * 4` bytes
-    // in `scratch` if we allocate 2 more rows in `scratch`? Even simpler: `acc_mem` IS a scratch buffer,
-    // and we can process `f32` chunks of up to 4096 floats (1024 pixels) on stack!
+    // Stream horizontal rows through fixed-size stack tiles; wider rows are processed in
+    // `CHUNK_FLOATS` strips so no heap allocation is needed.
     const CHUNK_FLOATS: usize = 4096;
     let mut row_f32_tile = [0.0f32; CHUNK_FLOATS];
     let mut acc_f32_tile = [0.0f32; CHUNK_FLOATS];
@@ -377,12 +367,18 @@ fn resize_with_byte_ring(
         }
 
         // Accumulate vertical taps in `CHUNK_FLOATS` stripes so SIMD AVX2/NEON runs on stack tiles.
+        // Normalize only over taps whose source row is still resident in the ring so that
+        // wide windows (large downscale factors) never lose alpha or luminance.
         let mut w_sum = 0.0f32;
         let mut sy = start_y;
         while sy <= end_y {
-            let w = scalar::eval_filter(filter, (sy as f32 - center_y) * inv_scale);
-            if w != 0.0 {
-                w_sum += w;
+            let clamped = sy.clamp(0, src_h_i - 1);
+            let slot = (clamped as usize) % ring_rows;
+            if slot_src_y.get(slot).copied() == Some(clamped) {
+                let w = scalar::eval_filter(filter, (sy as f32 - center_y) * inv_scale);
+                if w != 0.0 {
+                    w_sum += w;
+                }
             }
             sy += step_y;
         }
@@ -429,8 +425,8 @@ fn resize_with_byte_ring(
     }
 
     // Scrub stack tiles containing linear pixel samples.
-    row_f32_tile.fill(0.0);
-    acc_f32_tile.fill(0.0);
+    volatile_zero_f32(&mut row_f32_tile);
+    volatile_zero_f32(&mut acc_f32_tile);
     volatile_zero(scratch);
     Ok(())
 }
@@ -514,4 +510,31 @@ fn resample_row_horizontal_into_bytes(
     }
 
     Ok(())
+}
+
+#[cfg(all(test, feature = "std"))]
+mod ring_alpha_tests {
+    use super::*;
+    use crate::arena::OwnedArena;
+
+    #[test]
+    fn opaque_large_downscale_stays_opaque() {
+        let (sw, sh, dw, dh) = (200u32, 200u32, 10u32, 10u32);
+        let src = std::vec![255u8; (sw * sh * 4) as usize];
+        let mut dst = std::vec![0u8; (dw * dh * 4) as usize];
+        let mut owned = OwnedArena::new(4 * 1024 * 1024);
+        let mut arena = owned.as_arena();
+        let r = resize_rgba_in_arena(
+            &src,
+            sw,
+            sh,
+            dw,
+            dh,
+            ResizeFilter::Lanczos3,
+            &mut arena,
+            &mut dst,
+        );
+        assert!(r.is_ok());
+        assert!(dst.chunks(4).all(|px| px[3] >= 254));
+    }
 }

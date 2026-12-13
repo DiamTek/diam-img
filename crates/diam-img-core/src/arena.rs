@@ -84,17 +84,21 @@ impl<'a> Arena<'a> {
 
     /// Computes aligned `[start, end)` bounds for a `len`-byte allocation without modifying state.
     fn plan_alloc(&self, len: usize, align: usize) -> Result<(usize, usize), DiamError> {
-        let eff_align = if align == 0 || !align.is_power_of_two() {
-            ARENA_ALIGN
-        } else {
-            align
-        };
+        if align == 0 || !align.is_power_of_two() {
+            return Err(DiamError::InvalidHeader);
+        }
 
-        let mask = eff_align - 1;
-        let aligned_start = self
-            .offset
+        let base_addr = self.buf.as_ptr() as usize;
+        let cur_addr = base_addr
+            .checked_add(self.offset)
+            .ok_or(DiamError::ArenaExhausted)?;
+        let mask = align - 1;
+        let aligned_addr = cur_addr
             .checked_add(mask)
             .map(|v| v & !mask)
+            .ok_or(DiamError::ArenaExhausted)?;
+        let aligned_start = aligned_addr
+            .checked_sub(base_addr)
             .ok_or(DiamError::ArenaExhausted)?;
         let end = aligned_start
             .checked_add(len)
@@ -222,6 +226,19 @@ impl OwnedArena {
         Self {
             buf: std::vec![0u8; cap].into_boxed_slice(),
         }
+    }
+
+    /// Fallible variant of [`OwnedArena::new`] that returns `None` instead of aborting
+    /// when the allocation cannot be satisfied.
+    #[must_use]
+    pub fn try_new(bytes: usize) -> Option<Self> {
+        let cap = bytes.max(ARENA_ALIGN);
+        let mut v: std::vec::Vec<u8> = std::vec::Vec::new();
+        v.try_reserve_exact(cap).ok()?;
+        v.resize(cap, 0);
+        Some(Self {
+            buf: v.into_boxed_slice(),
+        })
     }
 
     /// Allocates an arena with [`DEFAULT_ARENA_BYTES`] (4 MiB) capacity.

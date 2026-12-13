@@ -6,8 +6,12 @@ use diam_img_core::DiamError;
 use crate::{SandboxKind, SandboxProfile, SandboxReport};
 
 const PR_SET_NO_NEW_PRIVS: c_int = 38;
-const PR_SET_SECCOMP: c_int = 22;
-const SECCOMP_MODE_FILTER: c_ulong = 2;
+const SECCOMP_SET_MODE_FILTER: c_ulong = 1;
+const SECCOMP_FILTER_FLAG_TSYNC: c_ulong = 1;
+#[cfg(target_arch = "x86_64")]
+const SYS_SECCOMP: c_long = 317;
+#[cfg(target_arch = "aarch64")]
+const SYS_SECCOMP: c_long = 277;
 
 const BPF_LD: u16 = 0x00;
 const BPF_W: u16 = 0x00;
@@ -18,7 +22,14 @@ const BPF_K: u16 = 0x00;
 const BPF_RET: u16 = 0x06;
 
 const SECCOMP_RET_ALLOW: u32 = 0x7FFF_0000;
-const SECCOMP_RET_ERRNO_EPERM: u32 = 0x0005_0001;
+const SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000;
+const BPF_JGE: u16 = 0x30;
+const X32_SYSCALL_BIT: u32 = 0x4000_0000;
+#[cfg(target_arch = "x86_64")]
+const AUDIT_ARCH_CURRENT: u32 = 0xC000_003E;
+#[cfg(target_arch = "aarch64")]
+const AUDIT_ARCH_CURRENT: u32 = 0xC000_00B7;
+const PROLOGUE_LEN: usize = 6;
 
 const RLIMIT_CORE: c_int = 4;
 const RLIMIT_AS: c_int = 9;
@@ -87,6 +98,15 @@ const ALLOWED_SYSCALLS: &[u32] = &[
     228, // clock_gettime
     231, // exit_group
     318, // getrandom
+    262, // newfstatat
+    332, // statx
+    149, // mlock
+    150, // munlock
+    25,  // mremap
+    28,  // madvise
+    20,  // writev
+    14,  // rt_sigprocmask
+    131, // sigaltstack
 ];
 
 #[cfg(target_arch = "aarch64")]
@@ -105,6 +125,15 @@ const ALLOWED_SYSCALLS: &[u32] = &[
     222, // mmap
     226, // mprotect
     278, // getrandom
+    79,  // newfstatat
+    291, // statx
+    228, // mlock
+    229, // munlock
+    216, // mremap
+    233, // madvise
+    66,  // writev
+    135, // rt_sigprocmask
+    132, // sigaltstack
 ];
 
 /// Applies `PR_SET_NO_NEW_PRIVS`, `RLIMIT_CORE = 0`, optional `Landlock`, and `seccomp-bpf`.
@@ -181,6 +210,7 @@ pub fn apply_linux_sandbox(
     }
 
     // Apply seccomp-bpf syscall filter in Strict profile.
+    let mut seccomp_installed = false;
     if profile == SandboxProfile::Strict {
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         {
@@ -189,31 +219,56 @@ pub fn apply_linux_sandbox(
                 jt: 0,
                 jf: 0,
                 k: 0,
-            }; 32];
-            // Load seccomp_data.nr (offset 0)
+            }; 64];
+            let count = ALLOWED_SYSCALLS.len();
+            if PROLOGUE_LEN + count + 2 > filters.len() {
+                return Err(DiamError::SandboxError);
+            }
+            let kill = SockFilter {
+                code: BPF_RET | BPF_K,
+                jt: 0,
+                jf: 0,
+                k: SECCOMP_RET_KILL_PROCESS,
+            };
+            // Reject foreign architectures: load seccomp_data.arch (offset 4).
             filters[0] = SockFilter {
+                code: BPF_LD | BPF_W | BPF_ABS,
+                jt: 0,
+                jf: 0,
+                k: 4,
+            };
+            filters[1] = SockFilter {
+                code: BPF_JMP | BPF_JEQ | BPF_K,
+                jt: 1,
+                jf: 0,
+                k: AUDIT_ARCH_CURRENT,
+            };
+            filters[2] = kill;
+            // Load seccomp_data.nr (offset 0) and reject x32-style syscall numbers.
+            filters[3] = SockFilter {
                 code: BPF_LD | BPF_W | BPF_ABS,
                 jt: 0,
                 jf: 0,
                 k: 0,
             };
-            let count = ALLOWED_SYSCALLS.len();
+            filters[4] = SockFilter {
+                code: BPF_JMP | BPF_JGE | BPF_K,
+                jt: 0,
+                jf: 1,
+                k: X32_SYSCALL_BIT,
+            };
+            filters[5] = kill;
             for (idx, &nr) in ALLOWED_SYSCALLS.iter().enumerate() {
                 let jump_to_allow = (count - idx) as u8;
-                filters[1 + idx] = SockFilter {
+                filters[PROLOGUE_LEN + idx] = SockFilter {
                     code: BPF_JMP | BPF_JEQ | BPF_K,
                     jt: jump_to_allow,
                     jf: 0,
                     k: nr,
                 };
             }
-            filters[1 + count] = SockFilter {
-                code: BPF_RET | BPF_K,
-                jt: 0,
-                jf: 0,
-                k: SECCOMP_RET_ERRNO_EPERM,
-            };
-            filters[2 + count] = SockFilter {
+            filters[PROLOGUE_LEN + count] = kill;
+            filters[PROLOGUE_LEN + 1 + count] = SockFilter {
                 code: BPF_RET | BPF_K,
                 jt: 0,
                 jf: 0,
@@ -221,34 +276,34 @@ pub fn apply_linux_sandbox(
             };
 
             let prog = SockFprog {
-                len: (3 + count) as u16,
+                len: (PROLOGUE_LEN + 2 + count) as u16,
                 filter: filters.as_ptr(),
             };
             // SAFETY: `prog` points to a valid BPF program with valid length and instructions.
             if unsafe {
-                prctl(
-                    PR_SET_SECCOMP,
-                    SECCOMP_MODE_FILTER,
+                syscall(
+                    SYS_SECCOMP,
+                    SECCOMP_SET_MODE_FILTER,
+                    SECCOMP_FILTER_FLAG_TSYNC,
                     (&raw const prog) as c_ulong,
-                    0,
-                    0,
                 )
             } != 0
             {
                 return Err(DiamError::SandboxError);
             }
+            seccomp_installed = true;
         }
     }
 
     Ok((
         SandboxReport {
-            kind: if fs_restricted {
-                SandboxKind::LinuxSeccompLandlock
-            } else {
-                SandboxKind::LinuxSeccomp
+            kind: match (seccomp_installed, fs_restricted) {
+                (true, true) => SandboxKind::LinuxSeccompLandlock,
+                (true, false) => SandboxKind::LinuxSeccomp,
+                (false, _) => SandboxKind::LinuxNoNewPrivs,
             },
             memory_capped,
-            network_isolated: profile == SandboxProfile::Strict,
+            network_isolated: seccomp_installed,
             filesystem_restricted: fs_restricted,
         },
         PlatformGuard,

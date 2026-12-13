@@ -156,6 +156,7 @@ struct JpegBitReader<'a> {
     bit_buf: u32,
     bit_cnt: u8,
     saw_marker: Option<u8>,
+    trailing_zeros: u8,
 }
 
 impl<'a> JpegBitReader<'a> {
@@ -166,11 +167,16 @@ impl<'a> JpegBitReader<'a> {
             bit_buf: 0,
             bit_cnt: 0,
             saw_marker: None,
+            trailing_zeros: 0,
         }
     }
 
     fn next_entropy_byte(&mut self) -> Result<u8, DiamError> {
         if self.saw_marker.is_some() {
+            if self.trailing_zeros >= 16 {
+                return Err(DiamError::UnexpectedEof);
+            }
+            self.trailing_zeros += 1;
             return Ok(0);
         }
         let b = *self.data.get(self.pos).ok_or(DiamError::UnexpectedEof)?;
@@ -1115,6 +1121,9 @@ fn decode_progressive_jpeg(
                     let ah_al = s_at(payload, 3 + ns * 2)?;
                     let ah = ah_al >> 4;
                     let al = ah_al & 0x0f;
+                    if ss > se || se > 63 || ah > 13 || al > 13 {
+                        return Err(DiamError::CorruptBitstream);
+                    }
 
                     let mut scan_comps = [0usize; 3];
                     let mut dc_idx = [0usize; 3];

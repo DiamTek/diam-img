@@ -215,14 +215,16 @@ impl SecurityPolicy {
         Ok(pixels)
     }
 
-    /// Validates that a progressive or interlaced frame stays within `max_progressive_pixels`.
+    /// Validates that a progressive or interlaced frame stays within `max_progressive_pixels`
+    /// and `max_pixels`.
     pub fn validate_progressive_dimensions(
         &self,
         width: u32,
         height: u32,
     ) -> Result<u64, DiamError> {
         let pixels = self.validate_dimensions(width, height)?;
-        if pixels > self.max_progressive_pixels {
+        let cap = self.max_progressive_pixels.min(self.max_pixels);
+        if pixels > cap {
             return Err(DiamError::ProgressiveTooLarge);
         }
         Ok(pixels)

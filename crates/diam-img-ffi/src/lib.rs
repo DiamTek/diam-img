@@ -138,24 +138,63 @@ pub struct DiamContext {
 /// Returns the default [`DiamPolicy`] configuration.
 #[unsafe(no_mangle)]
 pub extern "C" fn diam_policy_default() -> DiamPolicy {
-    let def = SecurityPolicy::default();
-    DiamPolicy {
-        max_width: def.max_width,
-        max_height: def.max_height,
-        max_pixels: def.max_pixels,
-        target_max_width: def.target_max_width,
-        target_max_height: def.target_max_height,
-        output_format: def.output_format as u8,
-        quality: def.quality,
-        profile: def.profile as u8,
-        allow_orientation: u8::from(def.allow_orientation),
-    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let def = SecurityPolicy::default();
+        DiamPolicy {
+            max_width: def.max_width,
+            max_height: def.max_height,
+            max_pixels: def.max_pixels,
+            target_max_width: def.target_max_width,
+            target_max_height: def.target_max_height,
+            output_format: def.output_format as u8,
+            quality: def.quality,
+            profile: def.profile as u8,
+            allow_orientation: u8::from(def.allow_orientation),
+        }
+    }))
+    .unwrap_or(DiamPolicy {
+        max_width: 16384,
+        max_height: 16384,
+        max_pixels: 67_108_864,
+        target_max_width: 0,
+        target_max_height: 0,
+        output_format: 0,
+        quality: 85,
+        profile: 0,
+        allow_orientation: 1,
+    })
 }
 
 /// Returns a NUL-terminated static UTF-8 version string.
 #[unsafe(no_mangle)]
 pub extern "C" fn diam_version() -> *const c_char {
-    VERSION_CSTR.as_ptr().cast::<c_char>()
+    catch_unwind(AssertUnwindSafe(|| VERSION_CSTR.as_ptr().cast::<c_char>()))
+        .unwrap_or(c"0.0.0".as_ptr())
+}
+
+/// Returns a static NUL-terminated human-readable description of a [`DiamStatus`] code.
+#[unsafe(no_mangle)]
+pub extern "C" fn diam_status_str(status: DiamStatus) -> *const c_char {
+    let s = match status {
+        DiamStatus::DiamOk => c"ok",
+        DiamStatus::DiamErrInvalidHeader => c"invalid header",
+        DiamStatus::DiamErrDecompressionBomb => c"decompression bomb",
+        DiamStatus::DiamErrUnsupportedFormat => c"unsupported format",
+        DiamStatus::DiamErrCorruptBitstream => c"corrupt bitstream",
+        DiamStatus::DiamErrOutputBufferTooSmall => c"output buffer too small",
+        DiamStatus::DiamErrArenaExhausted => c"arena exhausted",
+        DiamStatus::DiamErrTimeout => c"timeout",
+        DiamStatus::DiamErrDimensionOverflow => c"dimension overflow",
+        DiamStatus::DiamErrUnexpectedEof => c"unexpected eof",
+        DiamStatus::DiamErrProgressiveTooLarge => c"progressive frame too large",
+        DiamStatus::DiamErrAnimationRejected => c"animation rejected",
+        DiamStatus::DiamErrInflationRatioExceeded => c"inflation ratio exceeded",
+        DiamStatus::DiamErrInvalidPolicy => c"invalid policy",
+        DiamStatus::DiamErrSandboxError => c"sandbox error",
+        DiamStatus::DiamErrIoError => c"io error",
+        DiamStatus::DiamErrNullPointer => c"null pointer",
+    };
+    s.as_ptr()
 }
 
 /// Allocates a new [`DiamContext`] backed by a fixed arena of `arena_bytes` bytes
@@ -168,9 +207,10 @@ pub extern "C" fn diam_ctx_create(arena_bytes: usize) -> *mut DiamContext {
         } else {
             arena_bytes
         };
-        let boxed = Box::new(DiamContext {
-            arena: OwnedArena::new(cap),
-        });
+        let Some(arena) = OwnedArena::try_new(cap) else {
+            return core::ptr::null_mut();
+        };
+        let boxed = Box::new(DiamContext { arena });
         Box::into_raw(boxed)
     });
     res.unwrap_or(core::ptr::null_mut())
@@ -207,20 +247,23 @@ pub unsafe extern "C" fn diam_sanitize_buffer(
     let res = catch_unwind(AssertUnwindSafe(|| {
         // SAFETY: Caller guarantees `ctx` is a unique valid `DiamContext` pointer.
         let ctx_ref = unsafe { &mut *ctx };
-        // SAFETY: Caller guarantees `policy` is valid and aligned for reading `DiamPolicy`.
-        let pol_ref = unsafe { &*policy };
-        // SAFETY: Caller guarantees `out_written` is valid and aligned for writing `usize`.
-        let written_ref = unsafe { &mut *out_written };
-        *written_ref = 0;
+        // SAFETY: Caller guarantees `policy` is valid for reading `DiamPolicy`.
+        let pol_val = unsafe { core::ptr::read_unaligned(policy) };
+        // SAFETY: Caller guarantees `out_written` is valid for writing `usize`.
+        unsafe { core::ptr::write_unaligned(out_written, 0) };
 
-        // Check non-overlapping input/output regions.
+        // Reject oversized lengths and overlapping input/output regions.
+        if in_len > isize::MAX as usize || out_cap > isize::MAX as usize {
+            return DiamStatus::DiamErrInvalidPolicy;
+        }
         let in_start = in_ptr as usize;
         let out_start = out_ptr as usize;
-        if let (Some(in_end), Some(out_end)) =
+        let (Some(in_end), Some(out_end)) =
             (in_start.checked_add(in_len), out_start.checked_add(out_cap))
-            && in_start < out_end
-            && out_start < in_end
-        {
+        else {
+            return DiamStatus::DiamErrInvalidPolicy;
+        };
+        if in_start < out_end && out_start < in_end {
             return DiamStatus::DiamErrInvalidPolicy;
         }
 
@@ -229,7 +272,7 @@ pub unsafe extern "C" fn diam_sanitize_buffer(
         // SAFETY: `out_ptr` is non-null and caller guarantees `out_cap` writable bytes.
         let out_slice = unsafe { core::slice::from_raw_parts_mut(out_ptr, out_cap) };
 
-        let sec_policy = match SecurityPolicy::try_from(pol_ref) {
+        let sec_policy = match SecurityPolicy::try_from(&pol_val) {
             Ok(p) => p,
             Err(e) => return DiamStatus::from(e),
         };
@@ -237,7 +280,8 @@ pub unsafe extern "C" fn diam_sanitize_buffer(
         let mut arena = ctx_ref.arena.as_arena();
         match sanitize_image(in_slice, out_slice, &mut arena, &sec_policy) {
             Ok((written, _report)) => {
-                *written_ref = written;
+                // SAFETY: `out_written` is non-null and valid for writing `usize`.
+                unsafe { core::ptr::write_unaligned(out_written, written) };
                 DiamStatus::DiamOk
             }
             Err(e) => DiamStatus::from(e),

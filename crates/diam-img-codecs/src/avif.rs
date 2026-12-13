@@ -90,7 +90,7 @@ fn inspect_avif_internal(
         .get(ftyp_hdr..ftyp_sz)
         .ok_or(DiamError::InvalidHeader)?;
     let major = ftyp_payload.get(0..4).ok_or(DiamError::InvalidHeader)?;
-    let mut is_avif = major == b"avif" || major == b"avis" || major == b"mif1";
+    let mut is_avif = major == b"avif" || major == b"avis";
     let mut is_animated = major == b"avis";
     let mut off = 8usize;
     while off + 4 <= ftyp_payload.len() {

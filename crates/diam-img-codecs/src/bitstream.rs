@@ -347,6 +347,9 @@ impl<'a> LsbBitReader<'a> {
         if n == 0 {
             return Ok(0);
         }
+        if n > 24 {
+            return Err(DiamError::CorruptBitstream);
+        }
         self.fill(n);
         if self.bit_count < n {
             return Err(DiamError::UnexpectedEof);
@@ -364,11 +367,28 @@ impl<'a> LsbBitReader<'a> {
         self.bit_count -= drop_bits;
     }
 
-    /// Reads `len` aligned bytes after byte alignment.
+    /// Reads `out.len()` aligned bytes after byte alignment.
     pub fn read_aligned_bytes(&mut self, out: &mut [u8]) -> Result<(), DiamError> {
         self.align_to_byte();
-        for slot in out.iter_mut() {
-            *slot = self.read_bits(8)? as u8;
+        let mut idx = 0usize;
+        while idx < out.len() && self.bit_count >= 8 {
+            if let Some(slot) = out.get_mut(idx) {
+                *slot = (self.bit_buf & 0xFF) as u8;
+            }
+            self.bit_buf >>= 8;
+            self.bit_count -= 8;
+            idx += 1;
+        }
+        if idx < out.len() {
+            let rem = out.len() - idx;
+            let src = self
+                .data
+                .get(self.byte_pos..self.byte_pos.saturating_add(rem))
+                .ok_or(DiamError::UnexpectedEof)?;
+            if let Some(dst) = out.get_mut(idx..) {
+                dst.copy_from_slice(src);
+            }
+            self.byte_pos += rem;
         }
         Ok(())
     }
@@ -410,6 +430,9 @@ impl<'a> LsbBitWriter<'a> {
     pub fn write_bits(&mut self, val: u32, n: u8) -> Result<(), DiamError> {
         if n == 0 {
             return Ok(());
+        }
+        if n > 32 {
+            return Err(DiamError::CorruptBitstream);
         }
         let mask = if n == 32 {
             u64::from(u32::MAX)

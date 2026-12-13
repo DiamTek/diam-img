@@ -135,9 +135,15 @@ pub fn parse_exif_orientation(app1: &[u8]) -> Orientation {
         let tag = read_u16(tiff, entry_off);
         let field_type = read_u16(tiff, entry_off + 2);
         let count = read_u32(tiff, entry_off + 4);
-        if tag == Some(0x0112) && field_type == Some(3) && count == Some(1) {
-            if let Some(val) = read_u16(tiff, entry_off + 8) {
-                return Orientation::from_u16(val);
+        if tag == Some(0x0112) && count == Some(1) {
+            if field_type == Some(3) {
+                if let Some(val) = read_u16(tiff, entry_off + 8) {
+                    return Orientation::from_u16(val);
+                }
+            } else if field_type == Some(4)
+                && let Some(val) = read_u32(tiff, entry_off + 8)
+            {
+                return Orientation::from_u16(u16::try_from(val).unwrap_or(1));
             }
             break;
         }
@@ -154,6 +160,9 @@ pub fn apply_orientation(
     orientation: Orientation,
     dst: &mut [u8],
 ) -> Result<(u32, u32), DiamError> {
+    if w == 0 || h == 0 {
+        return Err(DiamError::DimensionOverflow);
+    }
     let required = checked_rgba_bytes(w, h, 4)?;
     if src.len() < required {
         return Err(DiamError::UnexpectedEof);

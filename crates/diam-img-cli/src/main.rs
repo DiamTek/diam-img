@@ -11,7 +11,7 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use diam_img_codecs::{inspect_image, sanitize_image_to_vec};
-use diam_img_core::{DiamError, OwnedArena, Sha256, encode_hex_32};
+use diam_img_core::{DiamError, OwnedArena, Sha256, encode_hex_32, volatile_zero};
 use diam_img_sandbox::{SandboxProfile, apply_sandbox, lock_memory, unlock_memory};
 
 use cli::{Command, format_report_json, help_text, parse_args};
@@ -40,28 +40,71 @@ fn read_input_bytes(path: &str, max_bytes: usize) -> Result<Vec<u8>, DiamError> 
             .read_to_end(&mut buf)
             .map_err(|_| DiamError::IoError)?;
     } else {
-        let meta = fs::metadata(path).map_err(|_| DiamError::IoError)?;
-        if meta.len() > max_bytes as u64 {
-            return Err(DiamError::DecompressionBomb);
-        }
-        buf = fs::read(path).map_err(|_| DiamError::IoError)?;
+        let file = fs::File::open(path).map_err(|_| DiamError::IoError)?;
+        let mut handle = file.take((max_bytes as u64).saturating_add(1));
+        handle
+            .read_to_end(&mut buf)
+            .map_err(|_| DiamError::IoError)?;
     }
     if buf.len() > max_bytes {
+        volatile_zero(&mut buf);
         return Err(DiamError::DecompressionBomb);
     }
     Ok(buf)
 }
 
-fn write_output_bytes(path: &str, data: &[u8]) -> Result<(), DiamError> {
+/// Output destination opened before the sandbox is engaged.
+enum Sink {
+    Stdout,
+    File(fs::File),
+}
+
+fn open_sink(path: &str) -> Result<Sink, DiamError> {
     if path == "-" {
-        let stdout = std::io::stdout();
-        let mut handle = stdout.lock();
-        handle.write_all(data).map_err(|_| DiamError::IoError)?;
-        handle.flush().map_err(|_| DiamError::IoError)?;
+        Ok(Sink::Stdout)
     } else {
-        fs::write(path, data).map_err(|_| DiamError::IoError)?;
+        fs::File::create(path)
+            .map(Sink::File)
+            .map_err(|_| DiamError::IoError)
+    }
+}
+
+fn write_output_bytes(sink: &mut Sink, data: &[u8]) -> Result<(), DiamError> {
+    match sink {
+        Sink::Stdout => {
+            let stdout = std::io::stdout();
+            let mut handle = stdout.lock();
+            handle.write_all(data).map_err(|_| DiamError::IoError)?;
+            handle.flush().map_err(|_| DiamError::IoError)?;
+        }
+        Sink::File(file) => file.write_all(data).map_err(|_| DiamError::IoError)?,
     }
     Ok(())
+}
+
+/// Input buffer that is volatile-zeroed when dropped.
+struct Scrubbed(Vec<u8>);
+
+impl std::ops::Deref for Scrubbed {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl Drop for Scrubbed {
+    fn drop(&mut self) {
+        volatile_zero(&mut self.0);
+    }
+}
+
+fn emit(to_stderr: bool, line: &str) {
+    if to_stderr {
+        eprintln!("{line}");
+    } else {
+        println!("{line}");
+    }
 }
 
 fn sha256_hex(data: &[u8]) -> String {
@@ -88,27 +131,27 @@ fn main() -> ExitCode {
             ExitCode::from(EXIT_OK)
         }
         Command::Inspect(opts) => {
+            let start = Instant::now();
+            let input = match read_input_bytes(&opts.input_path, opts.policy.max_input_bytes) {
+                Ok(b) => Scrubbed(b),
+                Err(e) => {
+                    if !opts.quiet {
+                        eprintln!("rejected: {e}");
+                    }
+                    return exit_code_for_error(e);
+                }
+            };
+
             let sandbox_profile = if opts.no_sandbox {
                 SandboxProfile::Disabled
             } else {
-                SandboxProfile::Worker
+                SandboxProfile::Strict
             };
             let sandbox_guard = match apply_sandbox(sandbox_profile, 256 * 1024 * 1024) {
                 Ok(g) => g,
                 Err(e) => {
                     eprintln!("error: {e}");
                     return ExitCode::from(EXIT_USAGE_OR_IO);
-                }
-            };
-
-            let start = Instant::now();
-            let input = match read_input_bytes(&opts.input_path, opts.policy.max_input_bytes) {
-                Ok(b) => b,
-                Err(e) => {
-                    if !opts.quiet {
-                        eprintln!("rejected: {e}");
-                    }
-                    return exit_code_for_error(e);
                 }
             };
 
@@ -160,10 +203,28 @@ fn main() -> ExitCode {
         }
         Command::Sanitize(opts) => {
             let arena_bytes = opts.arena_mib * 1024 * 1024;
+            let start = Instant::now();
+            let input = match read_input_bytes(&opts.input_path, opts.policy.max_input_bytes) {
+                Ok(b) => Scrubbed(b),
+                Err(e) => {
+                    if !opts.quiet {
+                        eprintln!("rejected: {e}");
+                    }
+                    return exit_code_for_error(e);
+                }
+            };
+            let mut sink = match open_sink(&opts.output_path) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(EXIT_USAGE_OR_IO);
+                }
+            };
+
             let sandbox_profile = if opts.no_sandbox {
                 SandboxProfile::Disabled
             } else {
-                SandboxProfile::Worker
+                SandboxProfile::Strict
             };
             let sandbox_guard = match apply_sandbox(
                 sandbox_profile,
@@ -176,30 +237,19 @@ fn main() -> ExitCode {
                 }
             };
 
-            let start = Instant::now();
-            let input = match read_input_bytes(&opts.input_path, opts.policy.max_input_bytes) {
-                Ok(b) => b,
-                Err(e) => {
-                    if !opts.quiet {
-                        eprintln!("rejected: {e}");
-                    }
-                    return exit_code_for_error(e);
-                }
-            };
-
             let mut owned_arena = OwnedArena::new(arena_bytes);
             let mut arena_view = owned_arena.as_arena();
-            let locked = lock_memory(&[]).is_ok();
-            let _ = locked;
+            let to_err = opts.output_path == "-";
+            let _ = lock_memory(&input);
 
             let res = sanitize_image_to_vec(&input, &mut arena_view, &opts.policy);
             drop(arena_view);
             owned_arena.scrub_all();
-            let _ = unlock_memory(&[]);
+            let _ = unlock_memory(&input);
 
             match res {
                 Ok((out_bytes, report)) => {
-                    if let Err(e) = write_output_bytes(&opts.output_path, &out_bytes) {
+                    if let Err(e) = write_output_bytes(&mut sink, &out_bytes) {
                         if !opts.quiet {
                             eprintln!("error: {e}");
                         }
@@ -211,9 +261,9 @@ fn main() -> ExitCode {
                         if opts.json {
                             let in_hex = sha256_hex(&input);
                             let out_hex = sha256_hex(&out_bytes);
-                            println!(
-                                "{}",
-                                format_report_json(
+                            emit(
+                                to_err,
+                                &format_report_json(
                                     &report,
                                     &in_hex,
                                     Some(&out_hex),
@@ -221,37 +271,46 @@ fn main() -> ExitCode {
                                     out_bytes.len(),
                                     us,
                                     sandbox_guard.report().kind.as_str(),
-                                )
+                                ),
                             );
                         } else if !opts.privacy_log {
-                            println!(
-                                "sanitized {} ({}x{}) -> {} ({}x{}, {} B, stripped {} B) in {} us",
-                                report.input_format.extension(),
-                                report.input_width,
-                                report.input_height,
-                                report.output_format.extension(),
-                                report.output_width,
-                                report.output_height,
-                                out_bytes.len(),
-                                report.total_stripped_bytes(),
-                                us
+                            emit(
+                                to_err,
+                                &format!(
+                                    "sanitized {} ({}x{}) -> {} ({}x{}, {} B, stripped {} B) in {} us",
+                                    report.input_format.extension(),
+                                    report.input_width,
+                                    report.input_height,
+                                    report.output_format.extension(),
+                                    report.output_width,
+                                    report.output_height,
+                                    out_bytes.len(),
+                                    report.total_stripped_bytes(),
+                                    us
+                                ),
                             );
                         } else {
-                            println!(
-                                "sanitized {}x{} -> {}x{} ({} B, stripped {} B) in {} us",
-                                report.input_width,
-                                report.input_height,
-                                report.output_width,
-                                report.output_height,
-                                out_bytes.len(),
-                                report.total_stripped_bytes(),
-                                us
+                            emit(
+                                to_err,
+                                &format!(
+                                    "sanitized {}x{} -> {}x{} ({} B, stripped {} B) in {} us",
+                                    report.input_width,
+                                    report.input_height,
+                                    report.output_width,
+                                    report.output_height,
+                                    out_bytes.len(),
+                                    report.total_stripped_bytes(),
+                                    us
+                                ),
                             );
                         }
                     }
                     ExitCode::from(EXIT_OK)
                 }
                 Err(e) => {
+                    if !to_err {
+                        let _ = fs::remove_file(&opts.output_path);
+                    }
                     if !opts.quiet {
                         eprintln!("rejected: {e}");
                     }

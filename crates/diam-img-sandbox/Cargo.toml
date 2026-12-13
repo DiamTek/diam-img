@@ -8,9 +8,9 @@ license.workspace = true
 repository.workspace = true
 documentation = "https://docs.rs/diam-img-sandbox"
 readme = "README.md"
-description = "Cross-platform OS sandboxing (Linux seccomp/Landlock, Windows Job/AppContainer, macOS, WASM) and memory locking"
+description = "Cross-platform OS sandboxing (Linux seccomp/Landlock, Windows Job Object, macOS, WASM) and memory locking"
 categories = ["os", "security"]
-keywords = ["sandbox", "seccomp", "landlock", "appcontainer", "security"]
+keywords = ["sandbox", "seccomp", "landlock", "security"]
 include = [
     "src/**",
     "README.md",

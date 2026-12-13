@@ -1,6 +1,6 @@
 //! Anti-steganography defenses: transparent RGB scrubbing, ChaCha20 perturbation, and micro-scaling.
 
-use crate::icc::{linear_to_srgb_u8, srgb_u8_to_linear};
+use crate::zeroize::volatile_zero;
 
 /// Zeros RGB channels wherever `alpha == 0` in an RGBA8 scanline or buffer so invisible
 /// transparent pixels cannot smuggle steganographic payloads.
@@ -125,7 +125,15 @@ impl ChaCha20Rng {
     }
 }
 
-/// Applies bounded ±1 LSB linear-space perturbation to visible RGB channels in `rgba` using
+impl Drop for ChaCha20Rng {
+    fn drop(&mut self) {
+        volatile_zero(&mut self.keystream);
+        self.state.fill(0);
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Applies bounded ±1 LSB sRGB-space perturbation to visible RGB channels in `rgba` using
 /// `rng`, destroying LSB spatial watermarks while remaining visually imperceptible.
 pub fn apply_paranoid_perturbation(rgba: &mut [u8], rng: &mut ChaCha20Rng) {
     for [r, g, b, a] in rgba.as_chunks_mut::<4>().0 {
@@ -138,14 +146,13 @@ pub fn apply_paranoid_perturbation(rgba: &mut [u8], rng: &mut ChaCha20Rng) {
         let r_byte = rng.next_u8();
         for ch in [r, g, b] {
             let bits = (r_byte >> 2) ^ rng.next_u8();
-            let delta_lin = match bits & 0x03 {
-                0 => -1.0 / 255.0,
-                1 => 1.0 / 255.0,
-                _ => 0.0,
+            let delta: i8 = match bits & 0x03 {
+                0 => -1,
+                1 => 1,
+                _ => 0,
             };
-            if delta_lin != 0.0 {
-                let lin = (srgb_u8_to_linear(*ch) + delta_lin).clamp(0.0, 1.0);
-                *ch = linear_to_srgb_u8(lin);
+            if delta != 0 {
+                *ch = ch.saturating_add_signed(delta);
             }
         }
     }

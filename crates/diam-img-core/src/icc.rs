@@ -107,15 +107,27 @@ fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
     diff == 0
 }
 
+#[allow(clippy::indexing_slicing)]
+const SRGB_TO_LINEAR_LUT: [f32; 256] = {
+    let mut lut = [0.0f32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let x = (i as f32) / 255.0;
+        lut[i] = if x <= 0.04045 {
+            x / 12.92
+        } else {
+            powf_approx((x + 0.055) / 1.055, 2.4)
+        };
+        i += 1;
+    }
+    lut
+};
+
 /// Converts an 8-bit sRGB channel value (`0..=255`) to linear light `f32` (`0.0..=1.0`).
 #[must_use]
-pub fn srgb_u8_to_linear(v: u8) -> f32 {
-    let x = f32::from(v) / 255.0;
-    if x <= 0.04045 {
-        x / 12.92
-    } else {
-        powf_approx((x + 0.055) / 1.055, 2.4)
-    }
+#[allow(clippy::indexing_slicing)]
+pub const fn srgb_u8_to_linear(v: u8) -> f32 {
+    SRGB_TO_LINEAR_LUT[v as usize]
 }
 
 /// Converts a linear light `f32` (`0.0..=1.0`) value to clamped 8-bit sRGB (`0..=255`).
@@ -171,11 +183,21 @@ pub fn normalize_rgba_pixel(space: CanonicalColorSpace, rgba: &mut [u8; 4]) {
     if matches!(space, CanonicalColorSpace::Srgb | CanonicalColorSpace::Gray) {
         return;
     }
-    let lin = [
-        srgb_u8_to_linear(rgba[0]),
-        srgb_u8_to_linear(rgba[1]),
-        srgb_u8_to_linear(rgba[2]),
-    ];
+    let to_linear = |v: u8| -> f32 {
+        match space {
+            CanonicalColorSpace::AdobeRgb => powf_approx(f32::from(v) / 255.0, 563.0 / 256.0),
+            CanonicalColorSpace::Rec2020 => {
+                let x = f32::from(v) / 255.0;
+                if x < 0.081_242_86 {
+                    x / 4.5
+                } else {
+                    powf_approx((x + 0.099_296_8) / 1.099_296_8, 1.0 / 0.45)
+                }
+            }
+            _ => srgb_u8_to_linear(v),
+        }
+    };
+    let lin = [to_linear(rgba[0]), to_linear(rgba[1]), to_linear(rgba[2])];
     let srgb_lin = convert_linear_to_srgb(space, lin);
     rgba[0] = linear_to_srgb_u8(srgb_lin[0]);
     rgba[1] = linear_to_srgb_u8(srgb_lin[1]);
@@ -184,7 +206,7 @@ pub fn normalize_rgba_pixel(space: CanonicalColorSpace, rgba: &mut [u8; 4]) {
 
 /// Pure `#![no_std]` `x^p` approximation using natural logarithm and exponential Taylor/range-reduction
 /// accurate to better than 1e-6 on `x in [0, 1]` for gamma transfers.
-fn powf_approx(x: f32, p: f32) -> f32 {
+const fn powf_approx(x: f32, p: f32) -> f32 {
     if x <= 0.0 {
         return 0.0;
     }
@@ -195,8 +217,8 @@ fn powf_approx(x: f32, p: f32) -> f32 {
     exp_approx(p * ln_x)
 }
 
-fn ln_approx(x: f32) -> f32 {
-    let mut v = f64::from(x);
+const fn ln_approx(x: f32) -> f32 {
+    let mut v = x as f64;
     let mut k = 0i32;
     while v < core::f64::consts::FRAC_1_SQRT_2 {
         v *= 2.0;
@@ -209,24 +231,29 @@ fn ln_approx(x: f32) -> f32 {
     let y = (v - 1.0) / (v + 1.0);
     let y2 = y * y;
     let sum = y * (1.0 + y2 * (1.0 / 3.0 + y2 * (1.0 / 5.0 + y2 * (1.0 / 7.0 + y2 * (1.0 / 9.0)))));
-    (2.0 * sum + f64::from(k) * core::f64::consts::LN_2) as f32
+    (2.0 * sum + (k as f64) * core::f64::consts::LN_2) as f32
 }
 
-fn exp_approx(x: f32) -> f32 {
-    let xd = f64::from(x).clamp(-40.0, 40.0);
+const fn exp_approx(x: f32) -> f32 {
+    let xd = (x as f64).clamp(-20.0, 20.0);
     let kf = (xd / core::f64::consts::LN_2) + if xd >= 0.0 { 0.5 } else { -0.5 };
     let k = kf as i32;
-    let r = xd - f64::from(k) * core::f64::consts::LN_2;
+    let r = xd - (k as f64) * core::f64::consts::LN_2;
     let mut term = 1.0;
     let mut sum = 1.0;
-    for i in 1..=9 {
-        term *= r / f64::from(i);
+    let mut i = 1i32;
+    while i <= 9 {
+        term *= r / (i as f64);
         sum += term;
+        i += 1;
     }
     let scale = if k >= 0 {
-        f64::from(1u32 << (k.min(30) as u32))
+        let shift = if k > 30 { 30 } else { k as u32 };
+        (1u32 << shift) as f64
     } else {
-        1.0 / f64::from(1u32 << ((-k).min(30) as u32))
+        let neg_k = -k;
+        let shift = if neg_k > 30 { 30 } else { neg_k as u32 };
+        1.0 / ((1u32 << shift) as f64)
     };
     (sum * scale) as f32
 }

@@ -28,6 +28,8 @@ pub enum SandboxKind {
     LinuxSeccompLandlock,
     /// Linux `seccomp-bpf` + `PR_SET_NO_NEW_PRIVS`.
     LinuxSeccomp,
+    /// Linux `PR_SET_NO_NEW_PRIVS` and resource limits only (no syscall filter).
+    LinuxNoNewPrivs,
     /// Windows Job Object memory/UI restrictions and optional ACG.
     WindowsJobObject,
     /// macOS `setrlimit` memory and core-dump restrictions.
@@ -45,6 +47,7 @@ impl SandboxKind {
         match self {
             Self::LinuxSeccompLandlock => "seccomp+landlock",
             Self::LinuxSeccomp => "seccomp",
+            Self::LinuxNoNewPrivs => "no-new-privs",
             Self::WindowsJobObject => "windows-job",
             Self::MacOsResourceLimit => "macos-rlimit",
             Self::PortableFallback => "portable",

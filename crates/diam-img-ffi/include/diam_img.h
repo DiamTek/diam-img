@@ -4,6 +4,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#define DIAM_IMG_VERSION_MAJOR 0
+#define DIAM_IMG_VERSION_MINOR 1
+#define DIAM_IMG_VERSION_PATCH 0
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -51,6 +55,7 @@ DiamPolicy diam_policy_default(void);
 
 DiamContext *diam_ctx_create(size_t arena_bytes);
 
+/* Thread safety: a DiamContext must not be used concurrently from multiple threads. */
 DiamStatus diam_sanitize_buffer(
     DiamContext *ctx,
     const DiamPolicy *policy,
@@ -64,6 +69,8 @@ DiamStatus diam_sanitize_buffer(
 void diam_ctx_destroy(DiamContext *ctx);
 
 const char *diam_version(void);
+
+const char *diam_status_str(DiamStatus status);
 
 #ifdef __cplusplus
 }

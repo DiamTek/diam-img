@@ -38,7 +38,7 @@ Java 22+ Panama wrapper: [`crates/diam-img-ffi/bindings/java/DiamImg.java`](../c
 #include <stdio.h>
 #include "diam_img.h"
 
-int sanitize_in_place(const uint8_t *raw, size_t raw_len, uint8_t *dst, size_t dst_cap, size_t *out_len) {
+int sanitize_buffer(const uint8_t *raw, size_t raw_len, uint8_t *dst, size_t dst_cap, size_t *out_len) {
     DiamContext *ctx = diam_ctx_create(4 * 1024 * 1024);
     if (!ctx) {
         return -1;

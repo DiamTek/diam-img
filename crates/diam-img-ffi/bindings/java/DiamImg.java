@@ -9,6 +9,7 @@ import java.nio.file.Path;
  */
 public final class DiamImg implements AutoCloseable {
     public static final int DIAM_OK = 0;
+    public static final int DIAM_ERR_OUTPUT_BUFFER_TOO_SMALL = 5;
     public static final byte FORMAT_WEBP = 0;
     public static final byte FORMAT_AVIF = 1;
     public static final byte FORMAT_PNG = 2;
@@ -32,6 +33,7 @@ public final class DiamImg implements AutoCloseable {
     private final MethodHandle sanitizeHandle;
     private final MethodHandle destroyHandle;
     private final MemorySegment ctx;
+    private boolean closed = false;
 
     public DiamImg(Path libraryPath, long arenaBytes) {
         Arena arena = Arena.global();
@@ -70,7 +72,10 @@ public final class DiamImg implements AutoCloseable {
         }
     }
 
-    public byte[] sanitize(byte[] input, byte outputFormat, byte quality, byte profile) {
+    public synchronized byte[] sanitize(byte[] input, byte outputFormat, byte quality, byte profile) {
+        if (closed) {
+            throw new IllegalStateException("DiamImg context is closed");
+        }
         try (Arena callArena = Arena.ofConfined()) {
             MemorySegment policySeg = callArena.allocate(POLICY_LAYOUT);
             policySeg.set(ValueLayout.JAVA_INT, 0, 16384);
@@ -84,24 +89,29 @@ public final class DiamImg implements AutoCloseable {
             policySeg.set(ValueLayout.JAVA_BYTE, 27, (byte) 0);
 
             MemorySegment inSeg = callArena.allocateFrom(ValueLayout.JAVA_BYTE, input);
-            long outCap = Math.max(262_144L, (long) input.length * 4L);
-            MemorySegment outSeg = callArena.allocate(outCap);
             MemorySegment writtenSeg = callArena.allocate(ValueLayout.JAVA_LONG);
-
-            int status = (int) sanitizeHandle.invokeExact(
-                ctx,
-                policySeg,
-                inSeg,
-                (long) input.length,
-                outSeg,
-                outCap,
-                writtenSeg
-            );
-            if (status != DIAM_OK) {
-                throw new IllegalStateException("diam_sanitize_buffer failed with status " + status);
+            long outCap = Math.max(262_144L, (long) input.length * 4L);
+            for (int attempt = 0; attempt < 6; attempt++) {
+                MemorySegment outSeg = callArena.allocate(outCap);
+                int status = (int) sanitizeHandle.invokeExact(
+                    ctx,
+                    policySeg,
+                    inSeg,
+                    (long) input.length,
+                    outSeg,
+                    outCap,
+                    writtenSeg
+                );
+                if (status == DIAM_OK) {
+                    long written = writtenSeg.get(ValueLayout.JAVA_LONG, 0);
+                    return outSeg.asSlice(0, written).toArray(ValueLayout.JAVA_BYTE);
+                }
+                if (status != DIAM_ERR_OUTPUT_BUFFER_TOO_SMALL) {
+                    throw new IllegalStateException("diam_sanitize_buffer failed with status " + status);
+                }
+                outCap *= 2L;
             }
-            long written = writtenSeg.get(ValueLayout.JAVA_LONG, 0);
-            return outSeg.asSlice(0, written).toArray(ValueLayout.JAVA_BYTE);
+            throw new IllegalStateException("diam_sanitize_buffer failed: output buffer too small");
         } catch (RuntimeException e) {
             throw e;
         } catch (Throwable t) {
@@ -110,10 +120,13 @@ public final class DiamImg implements AutoCloseable {
     }
 
     @Override
-    public void close() {
-        try {
-            destroyHandle.invokeExact(ctx);
-        } catch (Throwable ignored) {
+    public synchronized void close() {
+        if (!closed) {
+            closed = true;
+            try {
+                destroyHandle.invokeExact(ctx);
+            } catch (Throwable ignored) {
+            }
         }
     }
 }

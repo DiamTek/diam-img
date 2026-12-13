@@ -175,45 +175,48 @@ pub fn apply_windows_sandbox(
         ui_restrictions_class: JOB_OBJECT_UILIMIT_ALL,
     };
     // SAFETY: `ui` is a valid `JobObjectBasicUiRestrictions` struct.
-    unsafe {
-        let _ = SetInformationJobObject(
+    let ok_ui = unsafe {
+        SetInformationJobObject(
             job,
             JOB_OBJECT_BASIC_UI_RESTRICTIONS_CLASS,
             (&raw const ui).cast::<c_void>(),
             core::mem::size_of::<JobObjectBasicUiRestrictions>() as u32,
-        );
+        )
+    };
+    if ok_ui == 0 {
+        // SAFETY: `job` is a valid handle created above.
+        unsafe {
+            let _ = CloseHandle(job);
+        }
+        return Err(DiamError::SandboxError);
     }
 
     // SAFETY: `GetCurrentProcess()` returns a pseudo-handle to the current process, and `job` is valid.
     let assigned = unsafe { AssignProcessToJobObject(job, GetCurrentProcess()) };
     if assigned == 0 {
-        // Nested job constraints on older hosts can disallow re-assignment; close handle cleanly.
         // SAFETY: `job` is valid.
         unsafe {
             let _ = CloseHandle(job);
         }
-        return Ok((
-            SandboxReport {
-                kind: SandboxKind::WindowsJobObject,
-                memory_capped: false,
-                network_isolated: false,
-                filesystem_restricted: false,
-            },
-            PlatformGuard {
-                job_handle: core::ptr::null_mut(),
-            },
-        ));
+        return Err(DiamError::SandboxError);
     }
 
     if profile == SandboxProfile::Strict {
         let acg = ProcessMitigationDynamicCodePolicy { flags: 0x0000_0001 };
         // SAFETY: `acg` is a valid `ProcessMitigationDynamicCodePolicy` struct.
-        unsafe {
-            let _ = SetProcessMitigationPolicy(
+        let ok_acg = unsafe {
+            SetProcessMitigationPolicy(
                 PROCESS_DYNAMIC_CODE_POLICY,
                 (&raw const acg).cast::<c_void>(),
                 core::mem::size_of::<ProcessMitigationDynamicCodePolicy>(),
-            );
+            )
+        };
+        if ok_acg == 0 {
+            // SAFETY: `job` is valid.
+            unsafe {
+                let _ = CloseHandle(job);
+            }
+            return Err(DiamError::SandboxError);
         }
     }
 
@@ -222,7 +225,7 @@ pub fn apply_windows_sandbox(
             kind: SandboxKind::WindowsJobObject,
             memory_capped: max_memory_bytes > 0,
             network_isolated: false,
-            filesystem_restricted: true,
+            filesystem_restricted: false,
         },
         PlatformGuard { job_handle: job },
     ))
