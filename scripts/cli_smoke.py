@@ -19,13 +19,13 @@ def expect(label, got, want):
 
 with tempfile.TemporaryDirectory() as tmp:
     src, out = os.path.join(tmp, "in.png"), os.path.join(tmp, "out.png")
-    secret = b"SMOKE_SECRET_METADATA"
+    marker = b"SMOKE_TEST_METADATA"
     with open(src, "wb") as f:
-        f.write(png(16, 16, chunk(b"tEXt", b"Comment\x00" + secret)) + b"TRAILING_POLYGLOT")
+        f.write(png(16, 16, chunk(b"tEXt", b"Comment\x00" + marker)) + b"TRAILING_POLYGLOT")
     expect("inspect", run("inspect", src, "--no-sandbox"), 0)
     expect("clean", run("clean", src, out, "--format", "png", "--no-sandbox"), 0)
     data = open(out, "rb").read()
-    if secret in data or b"TRAILING_POLYGLOT" in data:
+    if marker in data or b"TRAILING_POLYGLOT" in data:
         sys.exit("metadata or trailing bytes survived sanitization")
     expect("sanitize", run("sanitize", "--in", out, "--out", os.path.join(tmp, "again.png"), "--no-sandbox"), 0)
     bomb = os.path.join(tmp, "bomb.png")
