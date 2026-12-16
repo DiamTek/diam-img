@@ -74,7 +74,10 @@ fn find_largest_entry(input: &[u8]) -> Result<(u32, u32, &[u8]), DiamError> {
 }
 
 /// Inspects an `.ico` container without decoding pixels.
-pub fn inspect_ico(input: &[u8], policy: &SecurityPolicy) -> Result<ImageMetadataReport, DiamError> {
+pub fn inspect_ico(
+    input: &[u8],
+    policy: &SecurityPolicy,
+) -> Result<ImageMetadataReport, DiamError> {
     let (w, h, payload) = find_largest_entry(input)?;
     policy.validate_dimensions(w, h)?;
     if payload.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {

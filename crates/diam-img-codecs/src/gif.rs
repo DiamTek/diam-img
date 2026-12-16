@@ -74,7 +74,10 @@ fn inspect_gif_internal(input: &[u8], policy: &SecurityPolicy) -> Result<GifInfo
 }
 
 /// Inspects a GIF header without decoding LZW pixel streams.
-pub fn inspect_gif(input: &[u8], policy: &SecurityPolicy) -> Result<ImageMetadataReport, DiamError> {
+pub fn inspect_gif(
+    input: &[u8],
+    policy: &SecurityPolicy,
+) -> Result<ImageMetadataReport, DiamError> {
     let info = inspect_gif_internal(input, policy)?;
     Ok(ImageMetadataReport {
         input_format: ImageFormat::Gif,
@@ -283,24 +286,25 @@ pub fn encode_gif_rgba(
     let mut bit_buf = 0u32;
     let mut bit_cnt = 0u8;
 
-    let mut emit_9 = |code: u16, wr: &mut crate::bitstream::SliceWriter<'_>| -> Result<(), DiamError> {
-        bit_buf |= u32::from(code) << bit_cnt;
-        bit_cnt += 9;
-        while bit_cnt >= 8 {
-            if let Some(slot) = sub.get_mut(sub_len) {
-                *slot = (bit_buf & 0xFF) as u8;
+    let mut emit_9 =
+        |code: u16, wr: &mut crate::bitstream::SliceWriter<'_>| -> Result<(), DiamError> {
+            bit_buf |= u32::from(code) << bit_cnt;
+            bit_cnt += 9;
+            while bit_cnt >= 8 {
+                if let Some(slot) = sub.get_mut(sub_len) {
+                    *slot = (bit_buf & 0xFF) as u8;
+                }
+                sub_len += 1;
+                bit_buf >>= 8;
+                bit_cnt -= 8;
+                if sub_len == 255 {
+                    wr.write_u8(255)?;
+                    wr.write_bytes(&sub)?;
+                    sub_len = 0;
+                }
             }
-            sub_len += 1;
-            bit_buf >>= 8;
-            bit_cnt -= 8;
-            if sub_len == 255 {
-                wr.write_u8(255)?;
-                wr.write_bytes(&sub)?;
-                sub_len = 0;
-            }
-        }
-        Ok(())
-    };
+            Ok(())
+        };
 
     emit_9(256, &mut w)?; // Clear code
     let mut since_clear = 0u16;

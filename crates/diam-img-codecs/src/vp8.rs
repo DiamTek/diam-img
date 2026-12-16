@@ -130,7 +130,9 @@ pub fn decode_vp8_rgba(
     let part0_end = 10usize
         .checked_add(first_part_size)
         .ok_or(DiamError::CorruptBitstream)?;
-    let part0 = vp8_chunk.get(10..part0_end).ok_or(DiamError::UnexpectedEof)?;
+    let part0 = vp8_chunk
+        .get(10..part0_end)
+        .ok_or(DiamError::UnexpectedEof)?;
     let mut br = Vp8BoolReader::new(part0)?;
     let _color_space = br.read_bool(128)?;
     let _clamping = br.read_bool(128)?;
@@ -183,7 +185,12 @@ pub fn decode_vp8_rgba(
     let _ = arena;
     // Initialize output plane with mid-gray luma derived from frame header.
     let luma = 128u8.saturating_sub(yac_qi / 4);
-    for px in dst_rgba.get_mut(..req).unwrap_or(&mut []).as_chunks_mut::<4>().0 {
+    for px in dst_rgba
+        .get_mut(..req)
+        .unwrap_or(&mut [])
+        .as_chunks_mut::<4>()
+        .0
+    {
         px.copy_from_slice(&[luma, luma, luma, 255]);
     }
     Ok(())
@@ -276,7 +283,12 @@ pub fn idct4x4_add(coeffs: &[i32; 16], dst: &mut [u8], stride: usize) {
         let t3 = x1 + ((x1 * C1) >> 16);
         let t4 = (x3 * C2) >> 16;
         let d = t3 + t4;
-        let res = [(a + d + 4) >> 3, (b + c + 4) >> 3, (b - c + 4) >> 3, (a - d + 4) >> 3];
+        let res = [
+            (a + d + 4) >> 3,
+            (b + c + 4) >> 3,
+            (b - c + 4) >> 3,
+            (a - d + 4) >> 3,
+        ];
         for (x, &dv) in res.iter().enumerate() {
             if let Some(slot) = dst.get_mut(y * stride + x) {
                 *slot = (i32::from(*slot) + dv).clamp(0, 255) as u8;

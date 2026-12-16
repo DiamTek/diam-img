@@ -110,7 +110,10 @@ fn inspect_bmp_internal(input: &[u8], policy: &SecurityPolicy) -> Result<BmpInfo
 }
 
 /// Inspects a BMP header without decoding pixels.
-pub fn inspect_bmp(input: &[u8], policy: &SecurityPolicy) -> Result<ImageMetadataReport, DiamError> {
+pub fn inspect_bmp(
+    input: &[u8],
+    policy: &SecurityPolicy,
+) -> Result<ImageMetadataReport, DiamError> {
     let info = inspect_bmp_internal(input, policy)?;
     Ok(ImageMetadataReport {
         input_format: ImageFormat::Bmp,
@@ -199,7 +202,11 @@ pub fn decode_bmp_rgba(
                     }
                     n => {
                         let n_us = usize::from(n);
-                        let bytes = if info.compression == 1 { n_us } else { n_us.div_ceil(2) };
+                        let bytes = if info.compression == 1 {
+                            n_us
+                        } else {
+                            n_us.div_ceil(2)
+                        };
                         for k in 0..n_us {
                             let idx = if info.compression == 1 {
                                 input.get(pos + k).copied().unwrap_or(0)

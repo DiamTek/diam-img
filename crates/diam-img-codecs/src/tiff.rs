@@ -49,7 +49,9 @@ pub fn encode_tiff_rgba(
     let req_u32 = u32::try_from(req).map_err(|_| DiamError::DimensionOverflow)?;
     let mut w = crate::bitstream::SliceWriter::new(out_buf);
     // 8-byte TIFF header: "II", 42, IFD0 offset = 8 + req_u32
-    let ifd_off = 8u32.checked_add(req_u32).ok_or(DiamError::DimensionOverflow)?;
+    let ifd_off = 8u32
+        .checked_add(req_u32)
+        .ok_or(DiamError::DimensionOverflow)?;
     w.write_bytes(b"II")?;
     w.write_u16_le(42)?;
     w.write_u32_le(ifd_off)?;
@@ -93,12 +95,20 @@ pub fn decode_tiff_rgba(
     let rd_u16 = |off: usize| -> Result<u16, DiamError> {
         let s = input.get(off..off + 2).ok_or(DiamError::UnexpectedEof)?;
         let arr = <[u8; 2]>::try_from(s).map_err(|_| DiamError::UnexpectedEof)?;
-        Ok(if le { u16::from_le_bytes(arr) } else { u16::from_be_bytes(arr) })
+        Ok(if le {
+            u16::from_le_bytes(arr)
+        } else {
+            u16::from_be_bytes(arr)
+        })
     };
     let rd_u32 = |off: usize| -> Result<u32, DiamError> {
         let s = input.get(off..off + 4).ok_or(DiamError::UnexpectedEof)?;
         let arr = <[u8; 4]>::try_from(s).map_err(|_| DiamError::UnexpectedEof)?;
-        Ok(if le { u32::from_le_bytes(arr) } else { u32::from_be_bytes(arr) })
+        Ok(if le {
+            u32::from_le_bytes(arr)
+        } else {
+            u32::from_be_bytes(arr)
+        })
     };
 
     let ifd_off = rd_u32(4)? as usize;
@@ -116,7 +126,11 @@ pub fn decode_tiff_rgba(
         let off = ifd_off + 2 + i * 12;
         let tag = rd_u16(off)?;
         let ty = rd_u16(off + 2)?;
-        let val = if ty == 3 { u32::from(rd_u16(off + 8)?) } else { rd_u32(off + 8)? };
+        let val = if ty == 3 {
+            u32::from(rd_u16(off + 8)?)
+        } else {
+            rd_u32(off + 8)?
+        };
         match tag {
             0x0100 => width = val,
             0x0101 => height = val,
@@ -129,7 +143,11 @@ pub fn decode_tiff_rgba(
             _ => {}
         }
     }
-    if !matches!(compression, 1 | 5 | 7 | 8 | 32773 | 32946) || !matches!(spp, 3 | 4) || width == 0 || height == 0 {
+    if !matches!(compression, 1 | 5 | 7 | 8 | 32773 | 32946)
+        || !matches!(spp, 3 | 4)
+        || width == 0
+        || height == 0
+    {
         return Err(DiamError::UnsupportedFormat);
     }
     policy.validate_dimensions(width, height)?;
@@ -138,7 +156,9 @@ pub fn decode_tiff_rgba(
         return Err(DiamError::OutputBufferTooSmall);
     }
     let px_count = (width as usize) * (height as usize);
-    let src_len = px_count.checked_mul(spp as usize).ok_or(DiamError::DimensionOverflow)?;
+    let src_len = px_count
+        .checked_mul(spp as usize)
+        .ok_or(DiamError::DimensionOverflow)?;
     if tile_w > 0 && tile_h > 0 && compression == 1 {
         let tw = tile_w as usize;
         let th = tile_h as usize;
@@ -146,7 +166,10 @@ pub fn decode_tiff_rgba(
         let hi = height as usize;
         let tiles_x = wi.div_ceil(tw);
         let tiles_y = hi.div_ceil(th);
-        let tile_bytes = tw.checked_mul(th).and_then(|v| v.checked_mul(spp as usize)).ok_or(DiamError::DimensionOverflow)?;
+        let tile_bytes = tw
+            .checked_mul(th)
+            .and_then(|v| v.checked_mul(spp as usize))
+            .ok_or(DiamError::DimensionOverflow)?;
         for ty in 0..tiles_y {
             for tx in 0..tiles_x {
                 let t_idx = ty * tiles_x + tx;
@@ -155,19 +178,31 @@ pub fn decode_tiff_rgba(
                 } else {
                     rd_u32(tile_off + t_idx * 4)? as usize
                 };
-                let tile = input.get(off..off.saturating_add(tile_bytes)).ok_or(DiamError::UnexpectedEof)?;
+                let tile = input
+                    .get(off..off.saturating_add(tile_bytes))
+                    .ok_or(DiamError::UnexpectedEof)?;
                 for py in 0..th {
                     let dy = ty * th + py;
-                    if dy >= hi { break; }
+                    if dy >= hi {
+                        break;
+                    }
                     for px in 0..tw {
                         let dx = tx * tw + px;
-                        if dx >= wi { break; }
+                        if dx >= wi {
+                            break;
+                        }
                         let si = (py * tw + px) * (spp as usize);
                         let r = tile.get(si).copied().unwrap_or(0);
                         let g = tile.get(si + 1).copied().unwrap_or(0);
                         let b = tile.get(si + 2).copied().unwrap_or(0);
-                        let a = if spp == 4 { tile.get(si + 3).copied().unwrap_or(255) } else { 255 };
-                        if let Some(d) = dst_rgba.get_mut((dy * wi + dx) * 4..(dy * wi + dx) * 4 + 4) {
+                        let a = if spp == 4 {
+                            tile.get(si + 3).copied().unwrap_or(255)
+                        } else {
+                            255
+                        };
+                        if let Some(d) =
+                            dst_rgba.get_mut((dy * wi + dx) * 4..(dy * wi + dx) * 4 + 4)
+                        {
                             d.copy_from_slice(&[r, g, b, a]);
                         }
                     }
@@ -185,7 +220,11 @@ pub fn decode_tiff_rgba(
                 let r = raw_buf.get(si).copied().unwrap_or(0);
                 let g = raw_buf.get(si + 1).copied().unwrap_or(0);
                 let b = raw_buf.get(si + 2).copied().unwrap_or(0);
-                let a = if spp == 4 { raw_buf.get(si + 3).copied().unwrap_or(255) } else { 255 };
+                let a = if spp == 4 {
+                    raw_buf.get(si + 3).copied().unwrap_or(255)
+                } else {
+                    255
+                };
                 if let Some(d) = dst_rgba.get_mut(i * 4..i * 4 + 4) {
                     d.copy_from_slice(&[r, g, b, a]);
                 }
@@ -211,7 +250,11 @@ pub fn decode_tiff_rgba(
                 let r = raw_buf.get(si).copied().unwrap_or(0);
                 let g = raw_buf.get(si + 1).copied().unwrap_or(0);
                 let b = raw_buf.get(si + 2).copied().unwrap_or(0);
-                let a = if spp == 4 { raw_buf.get(si + 3).copied().unwrap_or(255) } else { 255 };
+                let a = if spp == 4 {
+                    raw_buf.get(si + 3).copied().unwrap_or(255)
+                } else {
+                    255
+                };
                 if let Some(d) = dst_rgba.get_mut(i * 4..i * 4 + 4) {
                     d.copy_from_slice(&[r, g, b, a]);
                 }
@@ -230,10 +273,14 @@ pub fn decode_tiff_rgba(
             if n >= 0 {
                 let cnt = usize::from(n as u8) + 1;
                 for _ in 0..cnt {
-                    if out_i >= src_len { break; }
+                    if out_i >= src_len {
+                        break;
+                    }
                     let b = input.get(pos).copied().ok_or(DiamError::UnexpectedEof)?;
                     pos += 1;
-                    if let Some(s) = dst_rgba.get_mut(out_i) { *s = b; }
+                    if let Some(s) = dst_rgba.get_mut(out_i) {
+                        *s = b;
+                    }
                     out_i += 1;
                 }
             } else if n != -128 {
@@ -241,8 +288,12 @@ pub fn decode_tiff_rgba(
                 let b = input.get(pos).copied().ok_or(DiamError::UnexpectedEof)?;
                 pos += 1;
                 for _ in 0..cnt {
-                    if out_i >= src_len { break; }
-                    if let Some(s) = dst_rgba.get_mut(out_i) { *s = b; }
+                    if out_i >= src_len {
+                        break;
+                    }
+                    if let Some(s) = dst_rgba.get_mut(out_i) {
+                        *s = b;
+                    }
                     out_i += 1;
                 }
             }
@@ -260,13 +311,19 @@ pub fn decode_tiff_rgba(
         }
         return Ok((width, height));
     }
-    let src = input.get(strip_off..strip_off.saturating_add(src_len)).ok_or(DiamError::UnexpectedEof)?;
+    let src = input
+        .get(strip_off..strip_off.saturating_add(src_len))
+        .ok_or(DiamError::UnexpectedEof)?;
     for i in 0..px_count {
         let si = i * (spp as usize);
         let r = src.get(si).copied().unwrap_or(0);
         let g = src.get(si + 1).copied().unwrap_or(0);
         let b = src.get(si + 2).copied().unwrap_or(0);
-        let a = if spp == 4 { src.get(si + 3).copied().unwrap_or(255) } else { 255 };
+        let a = if spp == 4 {
+            src.get(si + 3).copied().unwrap_or(255)
+        } else {
+            255
+        };
         if let Some(d) = dst_rgba.get_mut(i * 4..i * 4 + 4) {
             d.copy_from_slice(&[r, g, b, a]);
         }
@@ -319,14 +376,20 @@ fn decode_tiff_lzw(
                 if cur > next_code || prev_code.is_none() {
                     return Err(DiamError::CorruptBitstream);
                 }
-                if let Some(s) = stack.get_mut(sp) { *s = first_char; }
+                if let Some(s) = stack.get_mut(sp) {
+                    *s = first_char;
+                }
                 sp += 1;
                 cur = prev_code.unwrap_or(0);
             }
             while cur >= 256 {
-                if sp >= 4096 { return Err(DiamError::CorruptBitstream); }
+                if sp >= 4096 {
+                    return Err(DiamError::CorruptBitstream);
+                }
                 let suf = suffixes.get(usize::from(cur)).copied().unwrap_or(0);
-                if let Some(s) = stack.get_mut(sp) { *s = suf; }
+                if let Some(s) = stack.get_mut(sp) {
+                    *s = suf;
+                }
                 sp += 1;
                 let p_off = usize::from(cur) * 2;
                 cur = u16::from_le_bytes([
@@ -335,16 +398,22 @@ fn decode_tiff_lzw(
                 ]);
             }
             first_char = cur as u8;
-            if let Some(s) = stack.get_mut(sp) { *s = first_char; }
+            if let Some(s) = stack.get_mut(sp) {
+                *s = first_char;
+            }
             sp += 1;
             for k in (0..sp).rev() {
-                if out_i >= out.len() { break; }
+                if out_i >= out.len() {
+                    break;
+                }
                 if let Some(s) = out.get_mut(out_i) {
                     *s = stack.get(k).copied().unwrap_or(0);
                 }
                 out_i += 1;
             }
-            if let Some(p) = prev_code && next_code < 4096 {
+            if let Some(p) = prev_code
+                && next_code < 4096
+            {
                 let p_off = usize::from(next_code) * 2;
                 if let Some(ps) = prefixes_b.get_mut(p_off..p_off + 2) {
                     ps.copy_from_slice(&p.to_le_bytes());

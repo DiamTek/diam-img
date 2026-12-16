@@ -72,21 +72,29 @@ pub fn sanitize_svg_xml(input: &[u8], out_buf: &mut [u8]) -> Result<usize, DiamE
     let mut i = 0usize;
     while i < input.len() {
         if input.get(i..i + 4) == Some(b"<!--") {
-            if let Some(end) = input.get(i + 4..).and_then(|s| s.windows(3).position(|w| w == b"-->")) {
+            if let Some(end) = input
+                .get(i + 4..)
+                .and_then(|s| s.windows(3).position(|w| w == b"-->"))
+            {
                 i += 4 + end + 3;
                 continue;
             }
             return Err(DiamError::UnexpectedEof);
         }
         if input.get(i..i + 2) == Some(b"<?") {
-            if let Some(end) = input.get(i + 2..).and_then(|s| s.windows(2).position(|w| w == b"?>")) {
+            if let Some(end) = input
+                .get(i + 2..)
+                .and_then(|s| s.windows(2).position(|w| w == b"?>"))
+            {
                 i += 2 + end + 2;
                 continue;
             }
             return Err(DiamError::UnexpectedEof);
         }
         let b = input.get(i).copied().ok_or(DiamError::UnexpectedEof)?;
-        let slot = out_buf.get_mut(out_len).ok_or(DiamError::OutputBufferTooSmall)?;
+        let slot = out_buf
+            .get_mut(out_len)
+            .ok_or(DiamError::OutputBufferTooSmall)?;
         *slot = b;
         out_len += 1;
         i += 1;

@@ -28,7 +28,10 @@ fn le_u16(b: &[u8], off: usize) -> Result<u16, DiamError> {
 }
 
 /// Inspects an uncompressed TGA header without decoding pixels.
-pub fn inspect_tga(input: &[u8], policy: &SecurityPolicy) -> Result<ImageMetadataReport, DiamError> {
+pub fn inspect_tga(
+    input: &[u8],
+    policy: &SecurityPolicy,
+) -> Result<ImageMetadataReport, DiamError> {
     if input.len() < 18 {
         return Err(DiamError::InvalidHeader);
     }
@@ -91,13 +94,32 @@ pub fn decode_tga_rgba(
             let count = usize::from(hdr & 0x7F) + 1;
             if (hdr & 0x80) != 0 {
                 let b = input.get(pos).copied().ok_or(DiamError::UnexpectedEof)?;
-                let g = input.get(pos + 1).copied().ok_or(DiamError::UnexpectedEof)?;
-                let r = input.get(pos + 2).copied().ok_or(DiamError::UnexpectedEof)?;
-                let a = if bpp == 4 { input.get(pos + 3).copied().ok_or(DiamError::UnexpectedEof)? } else { 255 };
+                let g = input
+                    .get(pos + 1)
+                    .copied()
+                    .ok_or(DiamError::UnexpectedEof)?;
+                let r = input
+                    .get(pos + 2)
+                    .copied()
+                    .ok_or(DiamError::UnexpectedEof)?;
+                let a = if bpp == 4 {
+                    input
+                        .get(pos + 3)
+                        .copied()
+                        .ok_or(DiamError::UnexpectedEof)?
+                } else {
+                    255
+                };
                 pos += bpp;
                 for _ in 0..count {
-                    if out_px >= total_px { break; }
-                    let y = if top_down { out_px / wi } else { hi - 1 - (out_px / wi) };
+                    if out_px >= total_px {
+                        break;
+                    }
+                    let y = if top_down {
+                        out_px / wi
+                    } else {
+                        hi - 1 - (out_px / wi)
+                    };
                     let x = out_px % wi;
                     if let Some(d) = dst_rgba.get_mut((y * wi + x) * 4..(y * wi + x) * 4 + 4) {
                         d.copy_from_slice(&[r, g, b, a]);
@@ -106,13 +128,32 @@ pub fn decode_tga_rgba(
                 }
             } else {
                 for _ in 0..count {
-                    if out_px >= total_px { break; }
+                    if out_px >= total_px {
+                        break;
+                    }
                     let b = input.get(pos).copied().ok_or(DiamError::UnexpectedEof)?;
-                    let g = input.get(pos + 1).copied().ok_or(DiamError::UnexpectedEof)?;
-                    let r = input.get(pos + 2).copied().ok_or(DiamError::UnexpectedEof)?;
-                    let a = if bpp == 4 { input.get(pos + 3).copied().ok_or(DiamError::UnexpectedEof)? } else { 255 };
+                    let g = input
+                        .get(pos + 1)
+                        .copied()
+                        .ok_or(DiamError::UnexpectedEof)?;
+                    let r = input
+                        .get(pos + 2)
+                        .copied()
+                        .ok_or(DiamError::UnexpectedEof)?;
+                    let a = if bpp == 4 {
+                        input
+                            .get(pos + 3)
+                            .copied()
+                            .ok_or(DiamError::UnexpectedEof)?
+                    } else {
+                        255
+                    };
                     pos += bpp;
-                    let y = if top_down { out_px / wi } else { hi - 1 - (out_px / wi) };
+                    let y = if top_down {
+                        out_px / wi
+                    } else {
+                        hi - 1 - (out_px / wi)
+                    };
                     let x = out_px % wi;
                     if let Some(d) = dst_rgba.get_mut((y * wi + x) * 4..(y * wi + x) * 4 + 4) {
                         d.copy_from_slice(&[r, g, b, a]);

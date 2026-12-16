@@ -126,24 +126,25 @@ pub fn encode_hdr_rgba(
     let mut w = crate::bitstream::SliceWriter::new(out_buf);
     w.write_bytes(b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y ")?;
     let mut num_buf = [0u8; 10];
-    let mut write_u32_ascii = |wr: &mut crate::bitstream::SliceWriter<'_>, mut v: u32| -> Result<(), DiamError> {
-        let mut i = 10usize;
-        if v == 0 {
-            i -= 1;
-            if let Some(s) = num_buf.get_mut(i) {
-                *s = b'0';
-            }
-        } else {
-            while v > 0 && i > 0 {
+    let mut write_u32_ascii =
+        |wr: &mut crate::bitstream::SliceWriter<'_>, mut v: u32| -> Result<(), DiamError> {
+            let mut i = 10usize;
+            if v == 0 {
                 i -= 1;
                 if let Some(s) = num_buf.get_mut(i) {
-                    *s = b'0' + (v % 10) as u8;
+                    *s = b'0';
                 }
-                v /= 10;
+            } else {
+                while v > 0 && i > 0 {
+                    i -= 1;
+                    if let Some(s) = num_buf.get_mut(i) {
+                        *s = b'0' + (v % 10) as u8;
+                    }
+                    v /= 10;
+                }
             }
-        }
-        wr.write_bytes(num_buf.get(i..).unwrap_or(&[]))
-    };
+            wr.write_bytes(num_buf.get(i..).unwrap_or(&[]))
+        };
     write_u32_ascii(&mut w, height)?;
     w.write_bytes(b" +X ")?;
     write_u32_ascii(&mut w, width)?;

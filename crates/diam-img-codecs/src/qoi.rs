@@ -28,7 +28,10 @@ fn be_u32(b: &[u8], off: usize) -> Result<u32, DiamError> {
 }
 
 /// Inspects a QOI header without decoding pixels.
-pub fn inspect_qoi(input: &[u8], policy: &SecurityPolicy) -> Result<ImageMetadataReport, DiamError> {
+pub fn inspect_qoi(
+    input: &[u8],
+    policy: &SecurityPolicy,
+) -> Result<ImageMetadataReport, DiamError> {
     if input.len() < 22 || input.get(..4) != Some(b"qoif") {
         return Err(DiamError::InvalidHeader);
     }
@@ -85,14 +88,29 @@ pub fn decode_qoi_rgba(
             pos += 1;
             if b1 == 0xFE {
                 px[0] = input.get(pos).copied().ok_or(DiamError::UnexpectedEof)?;
-                px[1] = input.get(pos + 1).copied().ok_or(DiamError::UnexpectedEof)?;
-                px[2] = input.get(pos + 2).copied().ok_or(DiamError::UnexpectedEof)?;
+                px[1] = input
+                    .get(pos + 1)
+                    .copied()
+                    .ok_or(DiamError::UnexpectedEof)?;
+                px[2] = input
+                    .get(pos + 2)
+                    .copied()
+                    .ok_or(DiamError::UnexpectedEof)?;
                 pos += 3;
             } else if b1 == 0xFF {
                 px[0] = input.get(pos).copied().ok_or(DiamError::UnexpectedEof)?;
-                px[1] = input.get(pos + 1).copied().ok_or(DiamError::UnexpectedEof)?;
-                px[2] = input.get(pos + 2).copied().ok_or(DiamError::UnexpectedEof)?;
-                px[3] = input.get(pos + 3).copied().ok_or(DiamError::UnexpectedEof)?;
+                px[1] = input
+                    .get(pos + 1)
+                    .copied()
+                    .ok_or(DiamError::UnexpectedEof)?;
+                px[2] = input
+                    .get(pos + 2)
+                    .copied()
+                    .ok_or(DiamError::UnexpectedEof)?;
+                px[3] = input
+                    .get(pos + 3)
+                    .copied()
+                    .ok_or(DiamError::UnexpectedEof)?;
                 pos += 4;
             } else {
                 match b1 & 0xC0 {
@@ -110,7 +128,8 @@ pub fn decode_qoi_rgba(
                         let b2 = input.get(pos).copied().ok_or(DiamError::UnexpectedEof)?;
                         pos += 1;
                         let vg = (b1 & 0x3F).wrapping_sub(32);
-                        px[0] = px[0].wrapping_add(vg.wrapping_sub(8).wrapping_add((b2 >> 4) & 0x0F));
+                        px[0] =
+                            px[0].wrapping_add(vg.wrapping_sub(8).wrapping_add((b2 >> 4) & 0x0F));
                         px[1] = px[1].wrapping_add(vg);
                         px[2] = px[2].wrapping_add(vg.wrapping_sub(8).wrapping_add(b2 & 0x0F));
                     }

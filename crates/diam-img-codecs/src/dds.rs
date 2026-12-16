@@ -21,7 +21,9 @@ use diam_img_core::{DiamError, SecurityPolicy, checked_rgba_bytes};
 /// Returns `true` when `input` starts with a valid `DDS ` header (`dwSize == 124`).
 #[must_use]
 pub fn is_dds(input: &[u8]) -> bool {
-    input.len() >= 128 && input.get(..4) == Some(b"DDS ") && input.get(4..8) == Some(&[124, 0, 0, 0])
+    input.len() >= 128
+        && input.get(..4) == Some(b"DDS ")
+        && input.get(4..8) == Some(&[124, 0, 0, 0])
 }
 
 /// Validates a `.dds` header.

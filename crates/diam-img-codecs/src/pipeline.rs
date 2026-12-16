@@ -29,10 +29,10 @@ use crate::avif::{decode_avif_rgba, encode_avif_rgba, inspect_avif};
 use crate::bmp::{decode_bmp_rgba, encode_bmp_rgba, inspect_bmp};
 use crate::gif::{decode_gif_rgba, encode_gif_rgba, inspect_gif};
 use crate::ico::{decode_ico_rgba, encode_ico_rgba, inspect_ico};
-use crate::qoi::{decode_qoi_rgba, encode_qoi_rgba, inspect_qoi};
-use crate::tga::{decode_tga_rgba, encode_tga_rgba, inspect_tga};
 use crate::jpeg::{decode_jpeg_rgba, encode_jpeg_rgba, inspect_jpeg};
 use crate::png::{decode_png_rgba, encode_png_rgba, inspect_png};
+use crate::qoi::{decode_qoi_rgba, encode_qoi_rgba, inspect_qoi};
+use crate::tga::{decode_tga_rgba, encode_tga_rgba, inspect_tga};
 use crate::webp::{decode_webp_rgba, encode_webp_rgba, inspect_webp};
 
 /// Detects the image container format strictly from magic header bytes.
@@ -55,7 +55,8 @@ pub fn detect_format(input: &[u8]) -> Result<ImageFormat, DiamError> {
     if input.len() >= 2 && input.get(..2) == Some(b"BM") {
         return Ok(ImageFormat::Bmp);
     }
-    if input.len() >= 6 && (input.get(..6) == Some(b"GIF87a") || input.get(..6) == Some(b"GIF89a")) {
+    if input.len() >= 6 && (input.get(..6) == Some(b"GIF87a") || input.get(..6) == Some(b"GIF89a"))
+    {
         return Ok(ImageFormat::Gif);
     }
     if input.len() >= 6 && input.get(..4) == Some(&[0x00, 0x00, 0x01, 0x00]) {
