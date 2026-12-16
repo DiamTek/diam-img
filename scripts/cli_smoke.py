@@ -14,7 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-﻿import os, struct, subprocess, sys, tempfile, zlib
+import os, struct, subprocess, sys, tempfile, zlib
 
 exe = sys.argv[1] if len(sys.argv) > 1 else os.path.join("target", "release", "diam-img" + (".exe" if os.name == "nt" else ""))
 
