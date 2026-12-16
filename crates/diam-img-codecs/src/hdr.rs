@@ -96,11 +96,17 @@ pub fn decode_hdr_rgba(
             let (r, g, b) = if e == 0 {
                 (0u8, 0u8, 0u8)
             } else {
-                let scale = 2.0f32.powi(i32::from(e) - 136);
+                let exp = i32::from(e) - 136 + 127;
+                let scale = if exp <= 0 {
+                    0.0
+                } else if exp >= 255 {
+                    f32::MAX
+                } else {
+                    f32::from_bits((exp as u32) << 23)
+                };
                 let tone = |c: u8| -> u8 {
                     let lin = f32::from(c) * scale;
-                    let mapped = lin / (1.0 + lin);
-                    (mapped.clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0 + 0.5) as u8
+                    diam_img_core::icc::linear_to_srgb_u8(lin / (1.0 + lin))
                 };
                 (tone(scanline[0]), tone(scanline[1]), tone(scanline[2]))
             };
