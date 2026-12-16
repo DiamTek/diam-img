@@ -7,10 +7,11 @@ members = [
     "crates/diam-img-ffi",
     "crates/diam-img-cli",
     "crates/diam-img-serve",
+  "crates/diam-img-wasm",
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.102"
 authors = ["Alexéy Shishkin <salexey09@gmail.com>", "DiamTek"]

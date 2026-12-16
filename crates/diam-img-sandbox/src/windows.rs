@@ -1,3 +1,19 @@
+// diam-img
+// Copyright (C) 2026 DiamTek / Alexéy Shishkin
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as
+// published by the Free Software Foundation, either version 3 of the
+// License, or (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
 //! Windows Job Object, dynamic-code mitigation, and `VirtualLock` memory pinning.
 
 use core::ffi::c_void;
@@ -74,6 +90,16 @@ unsafe extern "system" {
     ) -> i32;
     fn VirtualLock(lp_address: *const c_void, dw_size: usize) -> i32;
     fn VirtualUnlock(lp_address: *const c_void, dw_size: usize) -> i32;
+    fn GetProcessWorkingSetSize(
+        h_process: *mut c_void,
+        lp_minimum_working_set_size: *mut usize,
+        lp_maximum_working_set_size: *mut usize,
+    ) -> i32;
+    fn SetProcessWorkingSetSize(
+        h_process: *mut c_void,
+        dw_minimum_working_set_size: usize,
+        dw_maximum_working_set_size: usize,
+    ) -> i32;
 }
 
 /// Active Windows Job Object guard releasing its kernel handle on drop.
@@ -235,6 +261,16 @@ pub fn apply_windows_sandbox(
 pub fn lock_memory_windows(buf: &[u8]) -> Result<(), DiamError> {
     if buf.is_empty() {
         return Ok(());
+    }
+    // Ensure the process working set can accommodate `buf.len()` before `VirtualLock`.
+    let mut min_ws = 0usize;
+    let mut max_ws = 0usize;
+    // SAFETY: `GetCurrentProcess()` returns a pseudo-handle; pointers are valid stack locals.
+    if unsafe { GetProcessWorkingSetSize(GetCurrentProcess(), &mut min_ws, &mut max_ws) } != 0 {
+        let needed_min = min_ws.saturating_add(buf.len()).saturating_add(64 * 1024);
+        let needed_max = max_ws.max(needed_min.saturating_mul(2));
+        // SAFETY: Best-effort working set expansion before `VirtualLock`.
+        let _ = unsafe { SetProcessWorkingSetSize(GetCurrentProcess(), needed_min, needed_max) };
     }
     // SAFETY: `buf.as_ptr()` is valid for `buf.len()` readable bytes.
     let ok = unsafe { VirtualLock(buf.as_ptr().cast::<c_void>(), buf.len()) };

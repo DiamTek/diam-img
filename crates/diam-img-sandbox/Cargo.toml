@@ -19,7 +19,7 @@ include = [
 ]
 
 [dependencies]
-diam-img-core = { version = "0.1.0", path = "../diam-img-core" }
+diam-img-core = { version = "0.2.0", path = "../diam-img-core" }
 
 [package.metadata.docs.rs]
 all-features = true

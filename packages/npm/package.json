@@ -1,0 +1,16 @@
+{
+  "name": "@diamtek/diam-img",
+  "version": "0.1.0",
+  "description": "Zero-dependency WebAssembly image sanitizing transcoder",
+  "type": "module",
+  "packageManager": "pnpm@9.15.0",
+  "main": "diam-img.mjs",
+  "exports": {
+    ".": "./diam-img.mjs"
+  },
+  "license": "AGPL-3.0-only",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/DiamTek/diam-img"
+  }
+}

@@ -1,3 +1,19 @@
+// diam-img
+// Copyright (C) 2026 DiamTek / Alexéy Shishkin
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as
+// published by the Free Software Foundation, either version 3 of the
+// License, or (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
 //! Hardened HTTP microservice binary (`diam-img-serve`).
 
 #![forbid(unsafe_code)]
@@ -38,9 +54,23 @@ fn main() -> ExitCode {
                 }
             }
             "--no-sandbox" => no_sandbox = true,
+            "--auth-token" => {
+                if let Some(v) = args.next()
+                    && !v.is_empty()
+                {
+                    cfg.auth_token = Some(v);
+                }
+            }
+            "--audit-log" => {
+                if let Some(v) = args.next()
+                    && !v.is_empty()
+                {
+                    cfg.audit_log_path = Some(std::path::PathBuf::from(v));
+                }
+            }
             "-h" | "--help" => {
                 println!(
-                    "diam-img-serve [--bind ADDR] [--workers N] [--arena-mib N] [--no-sandbox]"
+                    "diam-img-serve [--bind ADDR] [--workers N] [--arena-mib N] [--auth-token TOKEN] [--audit-log PATH] [--no-sandbox]"
                 );
                 return ExitCode::SUCCESS;
             }

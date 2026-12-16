@@ -20,7 +20,7 @@ include = [
 ]
 
 [dependencies]
-diam-img-core = { version = "0.1.0", path = "../diam-img-core", default-features = false }
+diam-img-core = { version = "0.2.0", path = "../diam-img-core", default-features = false }
 
 [features]
 default = ["std"]

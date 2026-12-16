@@ -1,0 +1,20 @@
+[package]
+name = "diam-img-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+diam-img-core = { path = "../crates/diam-img-core" }
+diam-img-codecs = { path = "../crates/diam-img-codecs" }
+
+[[bin]]
+name = "fuzz_sanitize"
+path = "fuzz_targets/fuzz_sanitize.rs"
+test = false
+doc = false
+bench = false

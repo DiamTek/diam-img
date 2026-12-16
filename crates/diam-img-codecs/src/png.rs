@@ -1,3 +1,19 @@
+// diam-img
+// Copyright (C) 2026 DiamTek / Alexéy Shishkin
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as
+// published by the Free Software Foundation, either version 3 of the
+// License, or (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
 //! Pure-Rust `#![no_std]` PNG decoder and canonical metadata-free encoder.
 
 use diam_img_core::{
@@ -981,21 +997,60 @@ pub fn encode_png_rgba(
                 let dst_row = stripe_buf
                     .get_mut(dst_off..dst_off + row_len)
                     .ok_or(DiamError::ArenaExhausted)?;
-                if let Some(filt_slot) = dst_row.first_mut() {
-                    *filt_slot = 1;
-                }
                 let src_off = (y + r) * w_usize * 4;
                 let src_row = rgba
                     .get(src_off..src_off + w_usize * 4)
                     .ok_or(DiamError::UnexpectedEof)?;
+                let up_row = if y + r > 0 {
+                    rgba.get(src_off - w_usize * 4..src_off)
+                } else {
+                    None
+                };
 
+                let mut sad_none = 0u64;
+                let mut sad_sub = 0u64;
+                let mut sad_up = 0u64;
                 let mut prev_px = [0u8; 4];
                 for (x, px) in src_row.as_chunks::<4>().0.iter().enumerate() {
+                    let up_px = up_row.and_then(|u| u.get(x * 4..x * 4 + 4));
                     for c in 0..bpp {
                         let cur = px.get(c).copied().unwrap_or(0);
                         let left = prev_px.get(c).copied().unwrap_or(0);
+                        let up = up_px.and_then(|u| u.get(c).copied()).unwrap_or(0);
+                        sad_none += u64::from((cur as i8).unsigned_abs());
+                        sad_sub += u64::from((cur.wrapping_sub(left) as i8).unsigned_abs());
+                        sad_up += u64::from((cur.wrapping_sub(up) as i8).unsigned_abs());
+                        if let Some(p_slot) = prev_px.get_mut(c) {
+                            *p_slot = cur;
+                        }
+                    }
+                }
+
+                let best_filter = if up_row.is_some() && sad_up < sad_sub && sad_up < sad_none {
+                    2u8
+                } else if sad_sub <= sad_none {
+                    1u8
+                } else {
+                    0u8
+                };
+                if let Some(filt_slot) = dst_row.first_mut() {
+                    *filt_slot = best_filter;
+                }
+
+                prev_px = [0u8; 4];
+                for (x, px) in src_row.as_chunks::<4>().0.iter().enumerate() {
+                    let up_px = up_row.and_then(|u| u.get(x * 4..x * 4 + 4));
+                    for c in 0..bpp {
+                        let cur = px.get(c).copied().unwrap_or(0);
+                        let left = prev_px.get(c).copied().unwrap_or(0);
+                        let up = up_px.and_then(|u| u.get(c).copied()).unwrap_or(0);
+                        let val = match best_filter {
+                            0 => cur,
+                            1 => cur.wrapping_sub(left),
+                            _ => cur.wrapping_sub(up),
+                        };
                         if let Some(d) = dst_row.get_mut(1 + x * bpp + c) {
-                            *d = cur.wrapping_sub(left);
+                            *d = val;
                         }
                         if let Some(p_slot) = prev_px.get_mut(c) {
                             *p_slot = cur;

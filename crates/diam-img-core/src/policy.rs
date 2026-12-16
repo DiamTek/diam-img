@@ -1,3 +1,19 @@
+// diam-img
+// Copyright (C) 2026 DiamTek / Alexéy Shishkin
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as
+// published by the Free Software Foundation, either version 3 of the
+// License, or (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
 //! Security policies, format enums, dimension guards, and sanitization reports.
 
 use crate::error::DiamError;
@@ -14,8 +30,18 @@ pub enum ImageFormat {
     Avif = 1,
     /// Portable Network Graphics (8/16-bit gray, RGB, RGBA, indexed, Adam7 interlaced).
     Png = 2,
-    /// JPEG / JFIF (Baseline `SOF0` and Progressive `SOF2`).
+    /// JPEG / JFIF (Baseline `SOF0`, Extended `SOF1`, and Progressive `SOF2`).
     Jpeg = 3,
+    /// Windows Bitmap (uncompressed 24/32-bit).
+    Bmp = 4,
+    /// Graphics Interchange Format (87a/89a LZW).
+    Gif = 5,
+    /// Windows Icon (`.ico` container).
+    Ico = 6,
+    /// Quite OK Image Format (`.qoi`).
+    Qoi = 7,
+    /// Truevision TGA (`.tga` uncompressed 24/32-bit).
+    Tga = 8,
 }
 
 impl ImageFormat {
@@ -26,6 +52,11 @@ impl ImageFormat {
             1 => Ok(Self::Avif),
             2 => Ok(Self::Png),
             3 => Ok(Self::Jpeg),
+            4 => Ok(Self::Bmp),
+            5 => Ok(Self::Gif),
+            6 => Ok(Self::Ico),
+            7 => Ok(Self::Qoi),
+            8 => Ok(Self::Tga),
             _ => Err(DiamError::UnsupportedFormat),
         }
     }
@@ -38,6 +69,11 @@ impl ImageFormat {
             Self::Avif => "avif",
             Self::Png => "png",
             Self::Jpeg => "jpg",
+            Self::Bmp => "bmp",
+            Self::Gif => "gif",
+            Self::Ico => "ico",
+            Self::Qoi => "qoi",
+            Self::Tga => "tga",
         }
     }
 
@@ -49,6 +85,11 @@ impl ImageFormat {
             Self::Avif => "image/avif",
             Self::Png => "image/png",
             Self::Jpeg => "image/jpeg",
+            Self::Bmp => "image/bmp",
+            Self::Gif => "image/gif",
+            Self::Ico => "image/x-icon",
+            Self::Qoi => "image/qoi",
+            Self::Tga => "image/x-tga",
         }
     }
 
@@ -62,6 +103,16 @@ impl ImageFormat {
             Ok(Self::Png)
         } else if name.eq_ignore_ascii_case("jpg") || name.eq_ignore_ascii_case("jpeg") {
             Ok(Self::Jpeg)
+        } else if name.eq_ignore_ascii_case("bmp") {
+            Ok(Self::Bmp)
+        } else if name.eq_ignore_ascii_case("gif") {
+            Ok(Self::Gif)
+        } else if name.eq_ignore_ascii_case("ico") {
+            Ok(Self::Ico)
+        } else if name.eq_ignore_ascii_case("qoi") {
+            Ok(Self::Qoi)
+        } else if name.eq_ignore_ascii_case("tga") {
+            Ok(Self::Tga)
         } else {
             Err(DiamError::UnsupportedFormat)
         }

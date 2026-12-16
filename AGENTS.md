@@ -22,7 +22,7 @@ Cross-crate architectural invariants:
 ## 2. Toolchain & Licensing
 
 - **Toolchain Pin:** The workspace requires Rust nightly `1.102` or newer (`rust-version = "1.102"`, `edition = "2024"` in root `Cargo.toml`, pinned via [`rust-toolchain.toml`](rust-toolchain.toml) on the `nightly` channel with `rustfmt` and `clippy`).
-- **License:** All crates and documentation in this repository are licensed under `AGPL-3.0-only` (see [`LICENSE`](LICENSE) at the repository root and in every crate directory). Commercial licenses are available from DiamTek for proprietary deployments. Never reintroduce `MIT` or `Apache-2.0` license files or SPDX identifiers.
+- **License:** All crates and documentation in this repository are licensed under `AGPL-3.0-only` (see [`LICENSE`](LICENSE) at the repository root and in every crate directory). Commercial licenses are available from DiamTek for proprietary deployments. Never reintroduce `MIT` or `Apache-2.0` license files or SPDX identifiers. Every source file (`.rs`, `.h`, `.java`, `.py`, `.yml`, `Dockerfile`) must start with the `Copyright (C) 2026 DiamTek / Alexéy Shishkin` and GNU AGPL v3 license notice header (`//` for C-style files, `#` for `#`-commented files).
 
 ## 3. Security, `unsafe`, and Panic Discipline
 

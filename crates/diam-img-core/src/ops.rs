@@ -1,0 +1,164 @@
+// diam-img
+// Copyright (C) 2026 DiamTek / Alexéy Shishkin
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as
+// published by the Free Software Foundation, either version 3 of the
+// License, or (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+//! Pure-Rust `#![no_std]` image manipulation primitives (crop, alpha-composite, box blur).
+
+use crate::error::DiamError;
+use crate::policy::checked_rgba_bytes;
+
+/// Crops a `(crop_w x crop_h)` rectangle starting at `(x, y)` from `src` (`src_w x src_h` RGBA8)
+/// into `dst`.
+#[allow(clippy::too_many_arguments)]
+pub fn crop_rgba(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    x: u32,
+    y: u32,
+    crop_w: u32,
+    crop_h: u32,
+    dst: &mut [u8],
+) -> Result<(), DiamError> {
+    if crop_w == 0 || crop_h == 0 {
+        return Err(DiamError::DimensionOverflow);
+    }
+    let end_x = x.checked_add(crop_w).ok_or(DiamError::DimensionOverflow)?;
+    let end_y = y.checked_add(crop_h).ok_or(DiamError::DimensionOverflow)?;
+    if end_x > src_w || end_y > src_h {
+        return Err(DiamError::DimensionOverflow);
+    }
+    let src_req = checked_rgba_bytes(src_w, src_h, 4)?;
+    let dst_req = checked_rgba_bytes(crop_w, crop_h, 4)?;
+    if src.len() < src_req {
+        return Err(DiamError::UnexpectedEof);
+    }
+    if dst.len() < dst_req {
+        return Err(DiamError::OutputBufferTooSmall);
+    }
+    let src_stride = (src_w as usize) * 4;
+    let dst_stride = (crop_w as usize) * 4;
+    let x_off = (x as usize) * 4;
+    for row in 0..(crop_h as usize) {
+        let sy = (y as usize) + row;
+        let s_start = sy * src_stride + x_off;
+        let d_start = row * dst_stride;
+        if let (Some(s), Some(d)) = (
+            src.get(s_start..s_start + dst_stride),
+            dst.get_mut(d_start..d_start + dst_stride),
+        ) {
+            d.copy_from_slice(s);
+        }
+    }
+    Ok(())
+}
+
+/// Alpha-composites `fg` (`fg_w x fg_h` RGBA8) over `bg` (`bg_w x bg_h` RGBA8) at `(x, y)` in-place.
+#[allow(clippy::too_many_arguments)]
+pub fn alpha_composite_rgba(
+    bg: &mut [u8],
+    bg_w: u32,
+    bg_h: u32,
+    fg: &[u8],
+    fg_w: u32,
+    fg_h: u32,
+    x: u32,
+    y: u32,
+) -> Result<(), DiamError> {
+    let bg_req = checked_rgba_bytes(bg_w, bg_h, 4)?;
+    let fg_req = checked_rgba_bytes(fg_w, fg_h, 4)?;
+    if bg.len() < bg_req || fg.len() < fg_req {
+        return Err(DiamError::UnexpectedEof);
+    }
+    for fy in 0..fg_h {
+        let Some(by) = y.checked_add(fy) else {
+            continue;
+        };
+        if by >= bg_h {
+            break;
+        }
+        for fx in 0..fg_w {
+            let Some(bx) = x.checked_add(fx) else {
+                continue;
+            };
+            if bx >= bg_w {
+                break;
+            }
+            let fi = ((fy as usize) * (fg_w as usize) + (fx as usize)) * 4;
+            let bi = ((by as usize) * (bg_w as usize) + (bx as usize)) * 4;
+            let Some(fpx) = fg.get(fi..fi + 4) else {
+                continue;
+            };
+            let Some(bpx) = bg.get_mut(bi..bi + 4) else {
+                continue;
+            };
+            let fa = u16::from(fpx.get(3).copied().unwrap_or(0));
+            if fa == 0 {
+                continue;
+            }
+            if fa == 255 {
+                bpx.copy_from_slice(fpx);
+                continue;
+            }
+            let inv = 255 - fa;
+            for (bc, fc) in bpx.iter_mut().take(3).zip(fpx.iter().take(3)) {
+                let blended = (u16::from(*fc) * fa + u16::from(*bc) * inv + 127) / 255;
+                *bc = blended as u8;
+            }
+            if let Some(ba) = bpx.get_mut(3) {
+                let out_a = fa + (u16::from(*ba) * inv + 127) / 255;
+                *ba = out_a.min(255) as u8;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Applies a 3x3 box blur to `src` (`w x h` RGBA8) into `dst`.
+pub fn box_blur_rgba(src: &[u8], w: u32, h: u32, dst: &mut [u8]) -> Result<(), DiamError> {
+    let req = checked_rgba_bytes(w, h, 4)?;
+    if src.len() < req {
+        return Err(DiamError::UnexpectedEof);
+    }
+    if dst.len() < req {
+        return Err(DiamError::OutputBufferTooSmall);
+    }
+    let wi = w as usize;
+    let hi = h as usize;
+    for y in 0..hi {
+        for x in 0..wi {
+            let mut acc = [0u32; 4];
+            let mut cnt = 0u32;
+            for dy in y.saturating_sub(1)..=(y + 1).min(hi - 1) {
+                for dx in x.saturating_sub(1)..=(x + 1).min(wi - 1) {
+                    let idx = (dy * wi + dx) * 4;
+                    if let Some(px) = src.get(idx..idx + 4) {
+                        for (a, p) in acc.iter_mut().zip(px.iter()) {
+                            *a += u32::from(*p);
+                        }
+                        cnt += 1;
+                    }
+                }
+            }
+            let out_idx = (y * wi + x) * 4;
+            if let Some(dpx) = dst.get_mut(out_idx..out_idx + 4) {
+                for (d, a) in dpx.iter_mut().zip(acc.iter()) {
+                    *d = (*a / cnt.max(1)) as u8;
+                }
+            }
+        }
+    }
+    Ok(())
+}

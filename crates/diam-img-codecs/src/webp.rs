@@ -1,3 +1,19 @@
+// diam-img
+// Copyright (C) 2026 DiamTek / Alexéy Shishkin
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as
+// published by the Free Software Foundation, either version 3 of the
+// License, or (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
 //! Pure-Rust `#![no_std]` WebP (`VP8L` lossless decode/encode; container header inspection for
 //! `VP8`, `VP8X`, `ANIM`, `ANMF`, `ALPH`, `EXIF`, and `ICCP`) implementation.
 
@@ -296,7 +312,9 @@ pub fn decode_webp_rgba(
         WebpPayloadKind::Vp8L => {
             decode_vp8l_image(payload, info.width, info.height, arena, dst_rgba)?;
         }
-        WebpPayloadKind::Vp8 => return Err(DiamError::UnsupportedFormat),
+        WebpPayloadKind::Vp8 => {
+            crate::vp8::decode_vp8_rgba(payload, info.width, info.height, arena, dst_rgba)?;
+        }
     }
 
     Ok(ImageMetadataReport {
@@ -1396,20 +1414,47 @@ fn encode_webp_vp8l(
             bw.write_bits(255, 8)?;
             continue;
         }
+        if ch == 0 {
+            // Green alphabet size is 280: 0..=231 at 8 bits, 232..=279 at 9 bits (Kraft sum = 1).
+            bw.write_bits(0, 1)?;
+            bw.write_bits(9, 4)?;
+            for &sym in VP8L_CODELEN_ORDER.iter().take(13) {
+                let cl_len = if sym == 8 {
+                    1
+                } else if sym == 9 || sym == 16 {
+                    2
+                } else {
+                    0
+                };
+                bw.write_bits(cl_len, 3)?;
+            }
+            // Canonical codes for {8, 9, 16}: 8 -> 0 (1 bit), 9 -> 10 (2 bits, LSB-first 0b01), 16 -> 11 (2 bits, LSB-first 0b11).
+            bw.write_bits(0, 1)?; // use_max_symbol = 0 (280 symbols)
+            // Sym 0: len 8 (0, 1 bit), then 16 (0b11, 2 bits) x 38 (228) + 16 (0b11, 0) = 232 symbols at len 8
+            bw.write_bits(0, 1)?;
+            for _ in 0..38 {
+                bw.write_bits(0b11, 2)?;
+                bw.write_bits(3, 2)?;
+            }
+            bw.write_bits(0b11, 2)?;
+            bw.write_bits(0, 2)?; // repeat 3 -> total 232
+            // Sym 232: len 9 (0b01, 2 bits), then 16 (0b11, 2 bits) x 7 (42) + 16 (0b11, 2) = 48 symbols at len 9
+            bw.write_bits(0b01, 2)?;
+            for _ in 0..7 {
+                bw.write_bits(0b11, 2)?;
+                bw.write_bits(3, 2)?;
+            }
+            bw.write_bits(0b11, 2)?;
+            bw.write_bits(2, 2)?; // repeat 5 -> total 48
+            continue;
+        }
         bw.write_bits(0, 1)?;
         bw.write_bits(8, 4)?;
         for &sym in VP8L_CODELEN_ORDER.iter().take(12) {
             let cl_len = if sym == 8 || sym == 16 { 1 } else { 0 };
             bw.write_bits(cl_len, 3)?;
         }
-        if ch == 0 {
-            // Green alphabet size is 280; max_symbol caps decoded token count (1 + 42 + 1 = 44 tokens).
-            bw.write_bits(1, 1)?;
-            bw.write_bits(2, 3)?;
-            bw.write_bits(42, 6)?;
-        } else {
-            bw.write_bits(0, 1)?;
-        }
+        bw.write_bits(0, 1)?;
         // Sym 8 = bit 0 (literal code length 8), Sym 16 = bit 1 (repeat prev_nonzero).
         bw.write_bits(0, 1)?;
         for _ in 0..42 {
@@ -1426,19 +1471,63 @@ fn encode_webp_vp8l(
     bw.write_bits(0, 1)?;
 
     let px_count = (width as usize) * (height as usize);
-    for px in rgba.get(..px_count * 4).unwrap_or(&[]).as_chunks::<4>().0 {
+    let pixels = rgba.get(..px_count * 4).unwrap_or(&[]).as_chunks::<4>().0;
+    let write_green = |bw: &mut LsbBitWriter<'_>, sym: u16| -> Result<(), DiamError> {
+        if sym < 232 {
+            bw.write_bits(u32::from((sym as u8).reverse_bits()), 8)
+        } else {
+            let code = 464u16 + (sym - 232);
+            bw.write_bits(u32::from(code.reverse_bits() >> 7), 9)
+        }
+    };
+
+    let w_usize = width as usize;
+    let mut i = 0usize;
+    while i < pixels.len() {
+        // Check for a match against the previous row (VP8L distance code 0 -> dist = width).
+        if i >= w_usize {
+            let mut run = 0usize;
+            while i + run < pixels.len()
+                && run < 4096
+                && pixels.get(i + run) == pixels.get(i + run - w_usize)
+            {
+                run += 1;
+            }
+            if run >= 3 {
+                // Encode VP8L LZ77 length `run` (1..=4096).
+                if run <= 4 {
+                    write_green(&mut bw, 256 + (run as u16 - 1))?;
+                } else {
+                    let v = run - 1;
+                    let nbits = (usize::BITS - 1 - v.leading_zeros()) as u8;
+                    let extra_bits = nbits.saturating_sub(1);
+                    let high_two = (v >> extra_bits) as u16;
+                    let sym = 256 + 2 * u16::from(nbits) + (high_two & 1);
+                    write_green(&mut bw, sym)?;
+                    if extra_bits > 0 {
+                        let extra = (v & ((1usize << extra_bits) - 1)) as u32;
+                        bw.write_bits(extra, extra_bits)?;
+                    }
+                }
+                i += run;
+                continue;
+            }
+        }
+
+        let px = pixels.get(i).ok_or(DiamError::UnexpectedEof)?;
         let r0 = s_get(px, 0);
         let g = s_get(px, 1);
         let b0 = s_get(px, 2);
         let a0 = s_get(px, 3);
         let r = r0.wrapping_sub(g);
         let b = b0.wrapping_sub(g);
-        bw.write_bits(u32::from(g.reverse_bits()), 8)?;
+        write_green(&mut bw, u16::from(g))?;
         bw.write_bits(u32::from(r.reverse_bits()), 8)?;
         bw.write_bits(u32::from(b.reverse_bits()), 8)?;
         if has_alpha {
             bw.write_bits(u32::from(a0.reverse_bits()), 8)?;
         }
+        i += 1;
     }
 
     let vp8l_payload_len = bw.finish()?;

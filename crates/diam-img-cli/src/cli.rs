@@ -1,3 +1,19 @@
+// diam-img
+// Copyright (C) 2026 DiamTek / Alexéy Shishkin
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as
+// published by the Free Software Foundation, either version 3 of the
+// License, or (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
 //! Command-line argument parsing and structured formatting for `diam-img`.
 
 use diam_img_core::{
@@ -15,6 +31,21 @@ pub enum Command {
     Sanitize(SanitizeOpts),
     /// Inspects an image header and reports detected untrusted payloads without pixel decode.
     Inspect(InspectOpts),
+    /// Recursively sanitizes all supported images in a directory across worker threads.
+    Batch(BatchOpts),
+}
+
+/// Options for `batch`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchOpts {
+    pub input_dir: String,
+    pub output_dir: String,
+    pub policy: SecurityPolicy,
+    pub arena_mib: usize,
+    pub jobs: usize,
+    pub no_sandbox: bool,
+    pub json: bool,
+    pub quiet: bool,
 }
 
 /// Options for `sanitize` / `clean`.
@@ -98,9 +129,10 @@ where
         _ => {}
     }
 
-    let is_inspect = match first.as_str() {
-        "sanitize" | "clean" => false,
-        "inspect" => true,
+    let (is_inspect, is_batch) = match first.as_str() {
+        "sanitize" | "clean" => (false, false),
+        "inspect" => (true, false),
+        "batch" => (false, true),
         other => return Err(format!("unknown subcommand '{other}'; run with --help")),
     };
 
@@ -109,6 +141,7 @@ where
     let mut explicit_format: Option<ImageFormat> = None;
     let mut policy = SecurityPolicy::default();
     let mut arena_mib: usize = 4;
+    let mut jobs: usize = 0;
     let mut no_sandbox = false;
     let mut json = false;
     let mut quiet = false;
@@ -172,6 +205,10 @@ where
                     ));
                 };
             }
+            "--jobs" | "-j" => {
+                let v = next_val(&mut iter, "--jobs")?;
+                jobs = v.parse::<usize>().map_err(|_| "invalid --jobs")?;
+            }
             "--animated" => {
                 let v = next_val(&mut iter, "--animated")?;
                 policy.animated = if v.eq_ignore_ascii_case("reject") {
@@ -227,6 +264,21 @@ where
     }
 
     let out_path = output_path.ok_or_else(|| "missing output path (--out)".to_string())?;
+    if is_batch {
+        if let Some(fmt) = explicit_format {
+            policy.output_format = fmt;
+        }
+        return Ok(Command::Batch(BatchOpts {
+            input_dir: in_path,
+            output_dir: out_path,
+            policy,
+            arena_mib,
+            jobs,
+            no_sandbox,
+            json,
+            quiet,
+        }));
+    }
     policy.output_format = if let Some(fmt) = explicit_format {
         fmt
     } else if let Some(ext) = out_path.rsplit('.').next()

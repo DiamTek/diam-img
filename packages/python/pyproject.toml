@@ -1,0 +1,13 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "diam-img"
+version = "0.2.0"
+description = "Security-hardened, pure-Rust image sanitizing transcoder (Python FFI)"
+requires-python = ">=3.10"
+license = { text = "AGPL-3.0-only" }
+
+[project.urls]
+Homepage = "https://github.com/DiamTek/diam-img"

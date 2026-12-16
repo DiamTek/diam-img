@@ -1,3 +1,19 @@
+# diam-img
+# Copyright (C) 2026 DiamTek / Alexéy Shishkin
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as
+# published by the Free Software Foundation, either version 3 of the
+# License, or (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU Affero General Public License for more details.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
 name: CI
 
 on:
@@ -151,3 +167,15 @@ jobs:
         with:
           name: lcov-coverage
           path: lcov.info
+
+  miri:
+    name: Miri (UB & memory safety)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Miri component
+        run: rustup component add miri
+      - name: Run Miri on diam-img-core and diam-img-ffi
+        run: |
+          cargo miri test -p diam-img-core
+          cargo miri test -p diam-img-ffi

@@ -23,9 +23,9 @@ name = "diam-img-serve"
 path = "src/main.rs"
 
 [dependencies]
-diam-img-core = { version = "0.1.0", path = "../diam-img-core" }
-diam-img-codecs = { version = "0.1.0", path = "../diam-img-codecs" }
-diam-img-sandbox = { version = "0.1.0", path = "../diam-img-sandbox" }
+diam-img-core = { version = "0.2.0", path = "../diam-img-core" }
+diam-img-codecs = { version = "0.2.0", path = "../diam-img-codecs" }
+diam-img-sandbox = { version = "0.2.0", path = "../diam-img-sandbox" }
 
 [package.metadata.docs.rs]
 all-features = true

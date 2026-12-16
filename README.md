@@ -34,11 +34,37 @@ Legacy media pipelines link millions of lines of C/C++ codec code (`libjpeg`, `l
 | Crate | Path | Purpose |
 | --- | --- | --- |
 | `diam-img-core` | [`crates/diam-img-core`](crates/diam-img-core) | `#![no_std]` fixed-RAM arena, volatile zeroizer, security policy, ICC hash allowlist, SIMD Lanczos-3/Mitchell resampler, SHA-256, BLAKE3, ChaCha20 steganography scrubber |
-| `diam-img-codecs` | [`crates/diam-img-codecs`](crates/diam-img-codecs) | `#![no_std]`, `#![forbid(unsafe_code)]` pure-Rust PNG/JPEG/WebP-`VP8L` codecs, container inspectors, and streaming pipeline |
+| `diam-img-codecs` | [`crates/diam-img-codecs`](crates/diam-img-codecs) | `#![no_std]`, `#![forbid(unsafe_code)]` pure-Rust PNG/JPEG/WebP-`VP8L`/BMP/GIF/ICO/QOI/TGA/Netpbm codecs, container/security inspectors (AVIF/TIFF/HEIC/JXL/SVG/RAW/HDR/EXR/DDS/KTX2), and streaming pipeline |
 | `diam-img-sandbox` | [`crates/diam-img-sandbox`](crates/diam-img-sandbox) | Cross-platform OS sandbox and `mlock`/`VirtualLock` pinning hooks (Linux, Windows, macOS) |
 | `diam-img-ffi` | [`crates/diam-img-ffi`](crates/diam-img-ffi) | Caller-owned C-ABI dynamic/static library ([`include/diam_img.h`](crates/diam-img-ffi/include/diam_img.h)) and Java 22+ Panama binding ([`DiamImg.java`](crates/diam-img-ffi/bindings/java/DiamImg.java)) |
-| `diam-img` | [`crates/diam-img-cli`](crates/diam-img-cli) | Hardened CLI binary (`diam-img`) supporting `sanitize`, `clean`, and `inspect` |
-| `diam-img-serve` | [`crates/diam-img-serve`](crates/diam-img-serve) | Bounded HTTP/1.1 sanitization microservice (`diam-img-serve`) with Prometheus metrics and hash-chained audit logging |
+| `diam-img` | [`crates/diam-img-cli`](crates/diam-img-cli) | Hardened CLI binary (`diam-img`) supporting `sanitize`, `clean`, `inspect`, and parallel `batch` |
+| `diam-img-serve` | [`crates/diam-img-serve`](crates/diam-img-serve) | Bounded HTTP/1.1 sanitization microservice (`diam-img-serve`) with Prometheus metrics, Bearer auth, and hash-chained audit logging |
+| `diam-img-wasm` | [`crates/diam-img-wasm`](crates/diam-img-wasm) | Zero-dependency WebAssembly (`wasm32`) bindings for client-side browser sanitization |
+
+## Supported Formats
+
+| Format | Inspect / Header Check | Full Pixel Decode | Re-encode (Sanitized) | Notes |
+| --- | --- | --- | --- | --- |
+| **PNG** | Yes | Yes | Yes | Adaptive `None`/`Sub`/`Up` row filters |
+| **JPEG** | Yes | Yes | Yes | `SOF0`, `SOF1`, `SOF2` progressive |
+| **WebP (`VP8L`)** | Yes | Yes | Yes | Pure-Rust LZ77 + canonical Huffman |
+| **WebP (`VP8` lossy)** | Yes | Header/entropy only | No | `Vp8BoolReader`, `iwht4x4`, `idct4x4_add` |
+| **BMP** | Yes | Yes | Yes | 1/4/8/16/24/32-bit + RLE4/RLE8 |
+| **QOI** | Yes | Yes | Yes | Full RGBA8 round-trip |
+| **GIF** | Yes | Yes (first frame, interlaced) | Yes | `87a`/`89a` LZW |
+| **ICO** | Yes | Yes (PNG + 24/32-bit DIB) | Yes | Single & multi-size (`16`–`256`) PNG-backed `.ico` |
+| **TGA** | Yes | Yes | Yes | 24/32-bit uncompressed + RLE (type 10) |
+| **Netpbm (`P1`–`P3`, `P5`–`P6`)** | Yes | Yes | Yes | ASCII & binary PBM/PGM/PPM (`pnm.rs`) |
+| **AVIF** | Yes | No | No | ISOBMFF + `av1.rs` OBU/Sequence Header |
+| **SVG** | Yes | N/A (XML) | Yes (XML strip) | Rejects XXE/`<script>`/`<iframe>`/`on*=`/`data:text/html`; strips comments/PIs |
+| **TIFF** | Yes | Yes (uncompressed + PackBits + Deflate + JPEG + LZW + tiles) | Yes | 8-bit RGB/RGBA + PackBits/Deflate/JPEG/LZW + tiled |
+| **HEIC / HEIF** | Yes | No | No | ISOBMFF `ftyp` validation (`heic.rs`) |
+| **JPEG XL (JXL)** | Yes | No | No | Codestream & ISOBMFF validation (`jxl.rs`) |
+| **Camera RAW (CR2/DNG/NEF/ARW)** | Yes | No | No | TIFF-based RAW header validation (`raw.rs`) |
+| **Radiance HDR** | Yes | Yes (RGBE) | Yes | `#?RADIANCE` / `#?RGBE` decode & encode (`hdr.rs`) |
+| **OpenEXR** | Yes | No | No | Magic/header validation (`exr.rs`) |
+| **DDS** | Yes | Yes (uncompressed) | Yes | Uncompressed 32-bit RGBA (no BC1–BC7/ASTC/ETC2) |
+| **KTX2** | Yes | No | No | 12-byte KTX2 identifier validation (`ktx2.rs`) |
 
 ## Installation
 
@@ -145,7 +171,7 @@ See [docs/FFI.md](docs/FFI.md) for C and Java 22+ Project Panama (`DiamImg.java`
 ## HTTP Microservice Usage
 
 ```sh
-cargo run --release -p diam-img-serve -- --bind 127.0.0.1:8080 --workers 4 --audit-log audit.log
+cargo run --release -p diam-img-serve -- --bind 127.0.0.1:8080 --workers 4 --audit-log audit.log --auth-token "$DIAM_TOKEN"
 ```
 
 Endpoints:

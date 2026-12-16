@@ -1,3 +1,19 @@
+// diam-img
+// Copyright (C) 2026 DiamTek / Alexéy Shishkin
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as
+// published by the Free Software Foundation, either version 3 of the
+// License, or (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
 //! End-to-end streaming image inspection and sanitization pipeline.
 
 #[cfg(feature = "std")]
@@ -10,6 +26,11 @@ use diam_img_core::{
 };
 
 use crate::avif::{decode_avif_rgba, encode_avif_rgba, inspect_avif};
+use crate::bmp::{decode_bmp_rgba, encode_bmp_rgba, inspect_bmp};
+use crate::gif::{decode_gif_rgba, encode_gif_rgba, inspect_gif};
+use crate::ico::{decode_ico_rgba, encode_ico_rgba, inspect_ico};
+use crate::qoi::{decode_qoi_rgba, encode_qoi_rgba, inspect_qoi};
+use crate::tga::{decode_tga_rgba, encode_tga_rgba, inspect_tga};
 use crate::jpeg::{decode_jpeg_rgba, encode_jpeg_rgba, inspect_jpeg};
 use crate::png::{decode_png_rgba, encode_png_rgba, inspect_png};
 use crate::webp::{decode_webp_rgba, encode_webp_rgba, inspect_webp};
@@ -31,6 +52,24 @@ pub fn detect_format(input: &[u8]) -> Result<ImageFormat, DiamError> {
             return Ok(ImageFormat::Avif);
         }
     }
+    if input.len() >= 2 && input.get(..2) == Some(b"BM") {
+        return Ok(ImageFormat::Bmp);
+    }
+    if input.len() >= 6 && (input.get(..6) == Some(b"GIF87a") || input.get(..6) == Some(b"GIF89a")) {
+        return Ok(ImageFormat::Gif);
+    }
+    if input.len() >= 6 && input.get(..4) == Some(&[0x00, 0x00, 0x01, 0x00]) {
+        return Ok(ImageFormat::Ico);
+    }
+    if input.len() >= 14 && input.get(..4) == Some(b"qoif") {
+        return Ok(ImageFormat::Qoi);
+    }
+    if input.len() >= 18
+        && matches!(input.get(2).copied(), Some(2 | 10))
+        && matches!(input.get(16).copied(), Some(24 | 32))
+    {
+        return Ok(ImageFormat::Tga);
+    }
     Err(DiamError::UnsupportedFormat)
 }
 
@@ -47,6 +86,11 @@ pub fn inspect_image(
         ImageFormat::Jpeg => inspect_jpeg(input, policy),
         ImageFormat::WebP => inspect_webp(input, policy),
         ImageFormat::Avif => inspect_avif(input, policy),
+        ImageFormat::Bmp => inspect_bmp(input, policy),
+        ImageFormat::Gif => inspect_gif(input, policy),
+        ImageFormat::Ico => inspect_ico(input, policy),
+        ImageFormat::Qoi => inspect_qoi(input, policy),
+        ImageFormat::Tga => inspect_tga(input, policy),
     }
 }
 
@@ -203,6 +247,11 @@ fn decode_by_format(
         ImageFormat::Jpeg => decode_jpeg_rgba(input, policy, arena, dst_rgba),
         ImageFormat::WebP => decode_webp_rgba(input, policy, arena, dst_rgba),
         ImageFormat::Avif => decode_avif_rgba(input, policy, arena, dst_rgba),
+        ImageFormat::Bmp => decode_bmp_rgba(input, policy, arena, dst_rgba),
+        ImageFormat::Gif => decode_gif_rgba(input, policy, arena, dst_rgba),
+        ImageFormat::Ico => decode_ico_rgba(input, policy, arena, dst_rgba),
+        ImageFormat::Qoi => decode_qoi_rgba(input, policy, arena, dst_rgba),
+        ImageFormat::Tga => decode_tga_rgba(input, policy, arena, dst_rgba),
     }
 }
 
@@ -220,6 +269,11 @@ fn encode_by_format(
         ImageFormat::Jpeg => encode_jpeg_rgba(rgba, width, height, quality, out_buf),
         ImageFormat::WebP => encode_webp_rgba(rgba, width, height, quality, arena, out_buf),
         ImageFormat::Avif => encode_avif_rgba(rgba, width, height, quality, arena, out_buf),
+        ImageFormat::Bmp => encode_bmp_rgba(rgba, width, height, out_buf),
+        ImageFormat::Gif => encode_gif_rgba(rgba, width, height, out_buf),
+        ImageFormat::Ico => encode_ico_rgba(rgba, width, height, arena, out_buf),
+        ImageFormat::Qoi => encode_qoi_rgba(rgba, width, height, out_buf),
+        ImageFormat::Tga => encode_tga_rgba(rgba, width, height, out_buf),
     }
 }
 

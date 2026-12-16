@@ -1,3 +1,19 @@
+// diam-img
+// Copyright (C) 2026 DiamTek / Alexéy Shishkin
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as
+// published by the Free Software Foundation, either version 3 of the
+// License, or (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
 //! Pure-Rust `#![no_std]` JPEG Baseline (`SOF0`) and Progressive (`SOF2`) decoder and
 //! canonical metadata-free JFIF Baseline encoder.
 
@@ -328,7 +344,7 @@ fn inspect_jpeg_internal(
         pos += seg_len;
 
         match marker {
-            0xC0 | 0xC2 => {
+            0xC0..=0xC2 => {
                 if payload.len() < 6 {
                     return Err(DiamError::InvalidHeader);
                 }
@@ -356,7 +372,7 @@ fn inspect_jpeg_internal(
                 }
                 found_sof = true;
             }
-            0xC1 | 0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF => {
+            0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF => {
                 return Err(DiamError::UnsupportedFormat);
             }
             0xE1 => {
@@ -672,7 +688,7 @@ pub fn decode_jpeg_rgba(
                 }
                 restart_interval = be_u16_at(payload, 0)?;
             }
-            0xC0 | 0xC2 => {
+            0xC0..=0xC2 => {
                 let ncomp = s_at(payload, 5)?;
                 let mut off = 6usize;
                 for i in 0..usize::from(ncomp) {

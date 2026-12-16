@@ -1,0 +1,15 @@
+[package]
+name = "diam-img-wasm"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "WebAssembly (wasm32) client-side image sanitization bindings for diam-img"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+diam-img-core = { version = "0.2.0", path = "../diam-img-core", features = ["std"] }
+diam-img-codecs = { version = "0.2.0", path = "../diam-img-codecs", features = ["std"] }

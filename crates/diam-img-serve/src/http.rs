@@ -1,12 +1,29 @@
+// diam-img
+// Copyright (C) 2026 DiamTek / Alexéy Shishkin
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as
+// published by the Free Software Foundation, either version 3 of the
+// License, or (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
 //! Bounded-worker HTTP/1.1 sanitization server implementation.
 
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use diam_img_codecs::sanitize_image_to_vec;
+use diam_img_codecs::{inspect_image, sanitize_image_to_vec};
 use diam_img_core::{
     DEFAULT_ARENA_BYTES, DiamError, ImageFormat, OwnedArena, SecurityPolicy, SecurityProfile,
     Sha256, encode_hex_32,
@@ -24,6 +41,8 @@ pub struct ServeState {
     pub peak_arena_bytes: AtomicUsize,
     pub workers_ready: usize,
     pub sandbox_label: &'static str,
+    pub auth_token: Option<String>,
+    pub audit_log_path: Option<std::path::PathBuf>,
     pub audit: Mutex<AuditChain>,
 }
 
@@ -37,6 +56,8 @@ impl ServeState {
             peak_arena_bytes: AtomicUsize::new(0),
             workers_ready,
             sandbox_label,
+            auth_token: None,
+            audit_log_path: None,
             audit: Mutex::new(AuditChain::new()),
         }
     }
@@ -51,6 +72,10 @@ pub struct ServeConfig {
     pub workers: usize,
     /// Per-worker arena capacity in bytes.
     pub arena_bytes: usize,
+    /// Optional Bearer token required for `POST /v1/sanitize` and `POST /v1/inspect`.
+    pub auth_token: Option<String>,
+    /// Optional path to append tamper-evident JSONL audit records.
+    pub audit_log_path: Option<std::path::PathBuf>,
 }
 
 impl Default for ServeConfig {
@@ -59,6 +84,8 @@ impl Default for ServeConfig {
             bind_addr: "127.0.0.1:8080".to_string(),
             workers: 4,
             arena_bytes: DEFAULT_ARENA_BYTES,
+            auth_token: None,
+            audit_log_path: None,
         }
     }
 }
@@ -76,7 +103,10 @@ impl ServeInstance {
     pub fn bind(cfg: &ServeConfig, sandbox_label: &'static str) -> std::io::Result<Self> {
         let listener = TcpListener::bind(&cfg.bind_addr)?;
         let addr = listener.local_addr()?;
-        let state = Arc::new(ServeState::new(cfg.workers.max(1), sandbox_label));
+        let mut state = ServeState::new(cfg.workers.max(1), sandbox_label);
+        state.auth_token = cfg.auth_token.clone();
+        state.audit_log_path = cfg.audit_log_path.clone();
+        let state = Arc::new(state);
         Ok(Self {
             listener,
             addr,
@@ -97,20 +127,111 @@ impl ServeInstance {
         Arc::clone(&self.state)
     }
 
-    /// Serves up to `max_requests` connections (`None` runs indefinitely).
+    /// Serves up to `max_requests` connections (`None` runs indefinitely) across a bounded
+    /// worker thread pool, each with its own pre-allocated [`OwnedArena`].
     pub fn serve_loop(&self, max_requests: Option<usize>) -> std::io::Result<()> {
+        let workers = self.state.workers_ready.max(1);
+        let queue_cap = workers.saturating_mul(8).max(8);
+        let queue = Arc::new((
+            Mutex::new((VecDeque::<TcpStream>::with_capacity(queue_cap), false)),
+            Condvar::new(),
+        ));
+
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let q = Arc::clone(&queue);
+            let st = Arc::clone(&self.state);
+            let arena_bytes = self.arena_bytes;
+            handles.push(std::thread::spawn(move || {
+                let mut owned_arena = OwnedArena::new(arena_bytes);
+                loop {
+                    let stream = {
+                        let (lock, cv) = &*q;
+                        let mut guard = match lock.lock() {
+                            Ok(g) => g,
+                            Err(e) => e.into_inner(),
+                        };
+                        while guard.0.is_empty() && !guard.1 {
+                            guard = match cv.wait(guard) {
+                                Ok(g) => g,
+                                Err(e) => e.into_inner(),
+                            };
+                        }
+                        if let Some(s) = guard.0.pop_front() {
+                            cv.notify_all();
+                            s
+                        } else {
+                            break;
+                        }
+                    };
+                    let _ = handle_connection(stream, &st, &mut owned_arena);
+                    owned_arena.scrub_all();
+                }
+            }));
+        }
+
         let mut handled = 0usize;
+        let stop = AtomicBool::new(false);
         for stream_res in self.listener.incoming() {
-            let stream = stream_res?;
-            let mut owned_arena = OwnedArena::new(self.arena_bytes);
-            let _ = handle_connection(stream, &self.state, &mut owned_arena);
-            owned_arena.scrub_all();
+            let stream = match stream_res {
+                Ok(s) => s,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::Interrupted
+                            | std::io::ErrorKind::ConnectionAborted
+                    ) =>
+                {
+                    continue;
+                }
+                Err(e) => {
+                    stop.store(true, Ordering::Relaxed);
+                    let (lock, cv) = &*queue;
+                    if let Ok(mut g) = lock.lock() {
+                        g.1 = true;
+                        cv.notify_all();
+                    }
+                    for h in handles {
+                        let _ = h.join();
+                    }
+                    return Err(e);
+                }
+            };
+
+            {
+                let (lock, cv) = &*queue;
+                let mut guard = match lock.lock() {
+                    Ok(g) => g,
+                    Err(e) => e.into_inner(),
+                };
+                while guard.0.len() >= queue_cap && !guard.1 {
+                    guard = match cv.wait(guard) {
+                        Ok(g) => g,
+                        Err(e) => e.into_inner(),
+                    };
+                }
+                guard.0.push_back(stream);
+                cv.notify_one();
+            }
+
             handled += 1;
             if let Some(limit) = max_requests
                 && handled >= limit
             {
                 break;
             }
+        }
+
+        {
+            let (lock, cv) = &*queue;
+            if let Ok(mut g) = lock.lock() {
+                g.1 = true;
+                cv.notify_all();
+            }
+        }
+        for h in handles {
+            let _ = h.join();
         }
         Ok(())
     }
@@ -127,39 +248,84 @@ pub fn handle_connection(
 
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut request_line = String::new();
-    if reader.read_line(&mut request_line)? == 0 {
+    if (&mut reader).take(8192).read_line(&mut request_line)? == 0 {
         return Ok(());
+    }
+    if request_line.len() >= 8192 && !request_line.ends_with('\n') {
+        return write_response(
+            &mut stream,
+            "431 Request Header Fields Too Large",
+            "text/plain",
+            b"header too large",
+            &[],
+        );
     }
 
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("");
     let path = parts.next().unwrap_or("");
 
-    let mut content_length: usize = 0;
+    let mut content_length: Option<usize> = None;
+    let mut has_transfer_encoding = false;
     let mut x_format: Option<String> = None;
     let mut x_max_dim: Option<u32> = None;
     let mut x_profile: Option<String> = None;
+    let mut auth_header: Option<String> = None;
 
     for _ in 0..128 {
         let mut line = String::new();
-        let n = reader.read_line(&mut line)?;
+        let n = (&mut reader).take(8192).read_line(&mut line)?;
         if n == 0 || line == "\r\n" || line == "\n" {
             break;
+        }
+        if line.len() >= 8192 && !line.ends_with('\n') {
+            return write_response(
+                &mut stream,
+                "431 Request Header Fields Too Large",
+                "text/plain",
+                b"header too large",
+                &[],
+            );
         }
         if let Some((k, v)) = line.split_once(':') {
             let key = k.trim();
             let val = v.trim();
             if key.eq_ignore_ascii_case("content-length") {
-                content_length = val.parse().unwrap_or(usize::MAX);
+                let parsed = val.parse::<usize>().ok();
+                if parsed.is_none() || content_length.is_some() {
+                    return write_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "text/plain",
+                        b"invalid content-length",
+                        &[],
+                    );
+                }
+                content_length = parsed;
+            } else if key.eq_ignore_ascii_case("transfer-encoding") {
+                has_transfer_encoding = true;
             } else if key.eq_ignore_ascii_case("x-diam-format") {
                 x_format = Some(val.to_string());
             } else if key.eq_ignore_ascii_case("x-diam-max-dim") {
                 x_max_dim = val.parse().ok();
             } else if key.eq_ignore_ascii_case("x-diam-profile") {
                 x_profile = Some(val.to_string());
+            } else if key.eq_ignore_ascii_case("authorization") {
+                auth_header = Some(val.to_string());
             }
         }
     }
+
+    if has_transfer_encoding {
+        return write_response(
+            &mut stream,
+            "501 Not Implemented",
+            "text/plain",
+            b"transfer-encoding not supported",
+            &[],
+        );
+    }
+    let content_length = content_length.unwrap_or(0);
 
     match (method, path) {
         ("GET", "/v1/health") => {
@@ -190,7 +356,53 @@ pub fn handle_connection(
                 &[],
             )
         }
+        ("POST", "/v1/inspect") => {
+            if !check_bearer_auth(state.auth_token.as_deref(), auth_header.as_deref()) {
+                return write_error(&mut stream, "401 Unauthorized", "unauthorized");
+            }
+            if content_length == 0 {
+                return write_error(&mut stream, "400 Bad Request", "empty body");
+            }
+            if content_length > MAX_BODY_BYTES {
+                state.requests_rejected.fetch_add(1, Ordering::Relaxed);
+                return write_error(
+                    &mut stream,
+                    "413 Payload Too Large",
+                    "payload exceeds 25 MiB",
+                );
+            }
+            let mut body = vec![0u8; content_length];
+            if reader.read_exact(&mut body).is_err() {
+                return write_error(&mut stream, "400 Bad Request", "incomplete request body");
+            }
+            let policy = SecurityPolicy::default();
+            let res = inspect_image(&body, &policy);
+            diam_img_core::volatile_zero(&mut body);
+            match res {
+                Ok(report) => {
+                    let json = format!(
+                        "{{\"format\":\"{}\",\"width\":{},\"height\":{},\"stripped_bytes\":{},\"is_animated\":{}}}",
+                        report.input_format.extension(),
+                        report.input_width,
+                        report.input_height,
+                        report.total_stripped_bytes(),
+                        report.was_animated
+                    );
+                    write_response(
+                        &mut stream,
+                        "200 OK",
+                        "application/json",
+                        json.as_bytes(),
+                        &[],
+                    )
+                }
+                Err(e) => write_error(&mut stream, "422 Unprocessable Entity", &e.to_string()),
+            }
+        }
         ("POST", "/v1/sanitize") => {
+            if !check_bearer_auth(state.auth_token.as_deref(), auth_header.as_deref()) {
+                return write_error(&mut stream, "401 Unauthorized", "unauthorized");
+            }
             if content_length == 0 {
                 return write_error(&mut stream, "400 Bad Request", "empty body");
             }
@@ -245,8 +457,9 @@ pub fn handle_connection(
                     let out_sha = Sha256::digest(&clean);
                     let out_hex = String::from_utf8_lossy(&encode_hex_32(&out_sha)).into_owned();
 
-                    if let Ok(mut guard) = state.audit.lock() {
-                        guard.record(AuditRecordInput {
+                    record_audit(
+                        state,
+                        AuditRecordInput {
                             input_sha256: in_sha,
                             output_sha256: Some(out_sha),
                             status_code: 0,
@@ -254,8 +467,8 @@ pub fn handle_connection(
                             output_bytes: clean.len() as u64,
                             processing_us: us,
                             profile_used: policy.profile as u8,
-                        });
-                    }
+                        },
+                    );
 
                     let us_str = us.to_string();
                     let extra = [
@@ -323,4 +536,51 @@ fn write_response(
     stream.write_all(hdr.as_bytes())?;
     stream.write_all(body)?;
     stream.flush()
+}
+
+fn record_audit(state: &ServeState, input: AuditRecordInput) {
+    if let Ok(mut guard) = state.audit.lock() {
+        let entry = guard.record(input);
+        if let Some(path) = &state.audit_log_path
+            && let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+        {
+            let line = format!(
+                "{{\"seq\":{},\"ts_ms\":{},\"status\":{},\"in_bytes\":{},\"out_bytes\":{},\"us\":{},\"profile\":{}}}\n",
+                entry.seq_id,
+                entry.timestamp_utc_ms,
+                entry.status_code,
+                entry.input_bytes,
+                entry.output_bytes,
+                entry.processing_us,
+                entry.profile_used
+            );
+            let _ = file.write_all(line.as_bytes());
+            let _ = file.sync_data();
+        }
+    }
+}
+
+fn check_bearer_auth(expected: Option<&str>, header: Option<&str>) -> bool {
+    let Some(exp) = expected else {
+        return true;
+    };
+    let Some(hdr) = header else {
+        return false;
+    };
+    let Some(token) = hdr.strip_prefix("Bearer ") else {
+        return false;
+    };
+    let a = exp.as_bytes();
+    let b = token.as_bytes();
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }

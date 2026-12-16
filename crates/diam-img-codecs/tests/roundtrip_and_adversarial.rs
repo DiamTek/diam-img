@@ -1,3 +1,19 @@
+// diam-img
+// Copyright (C) 2026 DiamTek / Alexéy Shishkin
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as
+// published by the Free Software Foundation, either version 3 of the
+// License, or (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
 #![cfg(feature = "std")]
 
 use diam_img_codecs::{
@@ -322,7 +338,7 @@ fn roundtrip_and_cross_format_transcoding() {
     assert_eq!((vp8_rep.input_width, vp8_rep.input_height), (w, h));
     assert_eq!(
         decode_webp_rgba(&lossy_vp8, &p_png, &mut arena, &mut decoded),
-        Err(DiamError::UnsupportedFormat)
+        Err(DiamError::UnexpectedEof)
     );
 
     // Valid AVIF container inspection succeeds while pixel decode/encode return UnsupportedFormat.

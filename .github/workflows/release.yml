@@ -1,0 +1,115 @@
+# diam-img
+# Copyright (C) 2026 DiamTek / Alexéy Shishkin
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as
+# published by the Free Software Foundation, either version 3 of the
+# License, or (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU Affero General Public License for more details.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-binaries:
+    name: Build (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            ext: ""
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            ext: ".exe"
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            ext: ""
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build release binaries
+        run: |
+          cargo build --release -p diam-img --target ${{ matrix.target }}
+          cargo build --release -p diam-img-serve --target ${{ matrix.target }}
+      - name: Package artifacts (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp target/${{ matrix.target }}/release/diam-img dist/
+          cp target/${{ matrix.target }}/release/diam-img-serve dist/
+          tar -czf diam-img-${{ matrix.target }}.tar.gz -C dist .
+          sha256sum diam-img-${{ matrix.target }}.tar.gz > diam-img-${{ matrix.target }}.tar.gz.sha256
+      - name: Package artifacts (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target/${{ matrix.target }}/release/diam-img.exe dist/
+          Copy-Item target/${{ matrix.target }}/release/diam-img-serve.exe dist/
+          Compress-Archive -Path dist/* -DestinationPath diam-img-${{ matrix.target }}.zip
+          $hash = (Get-FileHash diam-img-${{ matrix.target }}.zip -Algorithm SHA256).Hash.ToLower()
+          "$hash  diam-img-${{ matrix.target }}.zip" | Out-File -Encoding ascii diam-img-${{ matrix.target }}.zip.sha256
+      - name: Upload release assets
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            diam-img-${{ matrix.target }}.tar.gz
+            diam-img-${{ matrix.target }}.tar.gz.sha256
+            diam-img-${{ matrix.target }}.zip
+            diam-img-${{ matrix.target }}.zip.sha256
+
+  package-wasm-npm:
+    name: Package npm (@diamtek/diam-img)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Add wasm32 target and build diam-img-wasm
+        run: |
+          rustup target add wasm32-unknown-unknown
+          cargo build --release --target wasm32-unknown-unknown -p diam-img-wasm
+      - name: Assemble npm tarball
+        run: |
+          mkdir -p npm-dist
+          cp packages/npm/package.json npm-dist/
+          cp crates/diam-img-wasm/js/diam-img.mjs npm-dist/
+          cp target/wasm32-unknown-unknown/release/diam_img_wasm.wasm npm-dist/
+          tar -czf diam-img-npm.tar.gz -C npm-dist .
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: diam-img-npm.tar.gz
+
+  package-python-pip:
+    name: Package Python (diam-img)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build diam-img-ffi
+        run: cargo build --release -p diam-img-ffi
+      - name: Assemble Python package
+        run: |
+          mkdir -p py-dist/diam_img
+          cp packages/python/pyproject.toml py-dist/
+          cp crates/diam-img-ffi/bindings/python/diam_img.py py-dist/diam_img/__init__.py
+          cp target/release/libdiam_img_ffi.so py-dist/diam_img/
+          tar -czf diam-img-python.tar.gz -C py-dist .
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: diam-img-python.tar.gz

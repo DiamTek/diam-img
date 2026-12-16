@@ -1,3 +1,19 @@
+// diam-img
+// Copyright (C) 2026 DiamTek / Alexéy Shishkin
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as
+// published by the Free Software Foundation, either version 3 of the
+// License, or (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
 //! `diam-img` CLI entrypoint: engages OS sandboxing, validates untrusted streams, and
 //! produces clean, metadata-free output images.
 
@@ -130,6 +146,7 @@ fn main() -> ExitCode {
             println!("diam-img {} (AGPL-3.0-only)", env!("CARGO_PKG_VERSION"));
             ExitCode::from(EXIT_OK)
         }
+        Command::Batch(opts) => run_batch(&opts),
         Command::Inspect(opts) => {
             let start = Instant::now();
             let input = match read_input_bytes(&opts.input_path, opts.policy.max_input_bytes) {
@@ -318,5 +335,123 @@ fn main() -> ExitCode {
                 }
             }
         }
+    }
+}
+
+fn collect_images(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) -> std::io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.is_dir() {
+            collect_images(&path, out)?;
+        } else if let Some(ext) = path.extension().and_then(|e| e.to_str())
+            && matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "webp" | "avif"
+            )
+        {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn run_batch(opts: &cli::BatchOpts) -> ExitCode {
+    let in_root = std::path::Path::new(&opts.input_dir);
+    let out_root = std::path::Path::new(&opts.output_dir);
+    let mut files = Vec::new();
+    if let Err(e) = collect_images(in_root, &mut files) {
+        if !opts.quiet {
+            eprintln!("batch scan failed: {e}");
+        }
+        return ExitCode::from(2);
+    }
+    if fs::create_dir_all(out_root).is_err() {
+        return ExitCode::from(4);
+    }
+
+    let workers = if opts.jobs == 0 {
+        std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(4)
+            .min(files.len().max(1))
+    } else {
+        opts.jobs.min(files.len().max(1))
+    };
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let ok_count = std::sync::atomic::AtomicUsize::new(0);
+    let err_count = std::sync::atomic::AtomicUsize::new(0);
+    let arena_bytes = opts.arena_mib.saturating_mul(1024 * 1024).max(64 * 1024);
+
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| {
+                let Some(mut arena) = OwnedArena::try_new(arena_bytes) else {
+                    return;
+                };
+                loop {
+                    let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(src_path) = files.get(idx) else {
+                        break;
+                    };
+                    let Ok(rel) = src_path.strip_prefix(in_root) else {
+                        err_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        continue;
+                    };
+                    let mut dst_path = out_root.join(rel);
+                    let out_ext = opts.policy.output_format.extension();
+                    if dst_path.extension().and_then(|e| e.to_str()) != Some(out_ext) {
+                        let orig_name = dst_path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("image");
+                        dst_path.set_file_name(format!("{orig_name}.{out_ext}"));
+                    }
+                    if let Some(parent) = dst_path.parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    let Ok(raw) =
+                        read_input_bytes(&src_path.to_string_lossy(), opts.policy.max_input_bytes)
+                    else {
+                        err_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        continue;
+                    };
+                    let raw = Scrubbed(raw);
+                    let mut a = arena.as_arena();
+                    match diam_img_codecs::sanitize_image_to_vec(&raw.0, &mut a, &opts.policy) {
+                        Ok((out_bytes, _)) => {
+                            if fs::write(&dst_path, &out_bytes).is_ok() {
+                                ok_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            } else {
+                                err_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
+                        }
+                        Err(_) => {
+                            err_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                    drop(a);
+                    arena.scrub_all();
+                }
+            });
+        }
+    });
+
+    let ok = ok_count.load(std::sync::atomic::Ordering::Relaxed);
+    let err = err_count.load(std::sync::atomic::Ordering::Relaxed);
+    if !opts.quiet {
+        if opts.json {
+            println!("{{\"ok\":{ok},\"failed\":{err},\"total\":{}}}", files.len());
+        } else {
+            println!(
+                "batch complete: {ok} sanitized, {err} failed (total {})",
+                files.len()
+            );
+        }
+    }
+    if err > 0 {
+        ExitCode::from(3)
+    } else {
+        ExitCode::from(EXIT_OK)
     }
 }
