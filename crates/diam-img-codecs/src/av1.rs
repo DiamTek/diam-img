@@ -55,6 +55,55 @@ fn read_leb128(data: &[u8], pos: &mut usize) -> Result<usize, DiamError> {
     Err(DiamError::CorruptBitstream)
 }
 
+/// A parsed AV1 Open Bitstream Unit (OBU) slice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Av1Obu<'a> {
+    /// OBU type (`1..=15`).
+    pub obu_type: u8,
+    /// Raw OBU payload bytes (after the OBU header and optional extension/size).
+    pub payload: &'a [u8],
+}
+
+/// Splits an AV1 OBU stream into `Av1Obu` slices in `out_obus`, returning the count parsed.
+pub fn parse_av1_obus<'a>(
+    obu_stream: &'a [u8],
+    out_obus: &mut [Av1Obu<'a>],
+) -> Result<usize, DiamError> {
+    let mut pos = 0usize;
+    let mut count = 0usize;
+    while pos < obu_stream.len() && count < out_obus.len() {
+        let hdr = obu_stream
+            .get(pos)
+            .copied()
+            .ok_or(DiamError::UnexpectedEof)?;
+        pos += 1;
+        let obu_type = (hdr >> 3) & 0x0F;
+        let has_ext = (hdr & 0x04) != 0;
+        let has_size = (hdr & 0x02) != 0;
+        if has_ext {
+            if pos >= obu_stream.len() {
+                return Err(DiamError::UnexpectedEof);
+            }
+            pos += 1;
+        }
+        let obu_size = if has_size {
+            read_leb128(obu_stream, &mut pos)?
+        } else {
+            obu_stream.len().saturating_sub(pos)
+        };
+        let end = pos
+            .checked_add(obu_size)
+            .ok_or(DiamError::CorruptBitstream)?;
+        let payload = obu_stream.get(pos..end).ok_or(DiamError::UnexpectedEof)?;
+        if let Some(slot) = out_obus.get_mut(count) {
+            *slot = Av1Obu { obu_type, payload };
+        }
+        count += 1;
+        pos = end;
+    }
+    Ok(count)
+}
+
 /// Parses an AV1 `av1C` / OBU stream and extracts its `Av1SequenceHeader`.
 pub fn parse_av1_sequence_header(obu_stream: &[u8]) -> Result<Av1SequenceHeader, DiamError> {
     let mut pos = 0usize;
@@ -132,4 +181,26 @@ fn parse_seq_hdr_payload(payload: &[u8]) -> Result<Av1SequenceHeader, DiamError>
         max_frame_width,
         max_frame_height,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_av1_obus_splits_stream() {
+        // OBU 1: type=2 (TD), has_size=1 -> header = (2<<3)|2 = 0x12, size = 0
+        // OBU 2: type=1 (SeqHdr), has_size=1 -> header = (1<<3)|2 = 0x0A, size = 2, payload = [0xAA, 0xBB]
+        let stream = [0x12, 0x00, 0x0A, 0x02, 0xAA, 0xBB];
+        let mut obus = [Av1Obu {
+            obu_type: 0,
+            payload: &[],
+        }; 4];
+        let n = parse_av1_obus(&stream, &mut obus).unwrap();
+        assert_eq!(n, 2);
+        assert_eq!(obus[0].obu_type, 2);
+        assert_eq!(obus[0].payload, &[]);
+        assert_eq!(obus[1].obu_type, 1);
+        assert_eq!(obus[1].payload, &[0xAA, 0xBB]);
+    }
 }

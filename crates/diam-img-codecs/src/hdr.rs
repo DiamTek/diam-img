@@ -64,16 +64,20 @@ pub fn decode_hdr_rgba(
         .map_err(|_| DiamError::InvalidHeader)?;
     pos += res_end + 1;
     let mut parts = res_line.split_whitespace();
-    if parts.next() != Some("-Y") {
-        return Err(DiamError::UnsupportedFormat);
-    }
+    let y_flip = match parts.next() {
+        Some("-Y") => false,
+        Some("+Y") => true,
+        _ => return Err(DiamError::UnsupportedFormat),
+    };
     let h: u32 = parts
         .next()
         .and_then(|s| s.parse().ok())
         .ok_or(DiamError::InvalidHeader)?;
-    if parts.next() != Some("+X") {
-        return Err(DiamError::UnsupportedFormat);
-    }
+    let x_flip = match parts.next() {
+        Some("+X") => false,
+        Some("-X") => true,
+        _ => return Err(DiamError::UnsupportedFormat),
+    };
     let w: u32 = parts
         .next()
         .and_then(|s| s.parse().ok())
@@ -88,6 +92,86 @@ pub fn decode_hdr_rgba(
     let hi = h as usize;
     let mut scanline = [0u8; 4];
     for y in 0..hi {
+        let dst_y = if y_flip { hi - 1 - y } else { y };
+        let first4 = input.get(pos..pos + 4).ok_or(DiamError::UnexpectedEof)?;
+        let is_rle = (8..=0x7FFF).contains(&wi)
+            && first4.first() == Some(&2)
+            && first4.get(1) == Some(&2)
+            && (((u16::from(first4.get(2).copied().unwrap_or(0)) << 8)
+                | u16::from(first4.get(3).copied().unwrap_or(0))) as usize)
+                == wi;
+        if is_rle {
+            pos += 4;
+            // Decode 4 separate RLE channels (R, G, B, E) into dst_rgba row.
+            for ch in 0..4usize {
+                let mut x = 0usize;
+                while x < wi {
+                    let code = input.get(pos).copied().ok_or(DiamError::UnexpectedEof)?;
+                    pos += 1;
+                    if code > 128 {
+                        let count = usize::from(code - 128);
+                        let val = input.get(pos).copied().ok_or(DiamError::UnexpectedEof)?;
+                        pos += 1;
+                        if x + count > wi {
+                            return Err(DiamError::InvalidHeader);
+                        }
+                        for i in 0..count {
+                            let dst_x = if x_flip { wi - 1 - (x + i) } else { x + i };
+                            if let Some(slot) = dst_rgba.get_mut((dst_y * wi + dst_x) * 4 + ch) {
+                                *slot = val;
+                            }
+                        }
+                        x += count;
+                    } else {
+                        let count = usize::from(code);
+                        if count == 0 || x + count > wi {
+                            return Err(DiamError::InvalidHeader);
+                        }
+                        for i in 0..count {
+                            let val = input.get(pos).copied().ok_or(DiamError::UnexpectedEof)?;
+                            pos += 1;
+                            let dst_x = if x_flip { wi - 1 - (x + i) } else { x + i };
+                            if let Some(slot) = dst_rgba.get_mut((dst_y * wi + dst_x) * 4 + ch) {
+                                *slot = val;
+                            }
+                        }
+                        x += count;
+                    }
+                }
+            }
+            // Convert RGBE in-place in dst_rgba row to tone-mapped RGBA8.
+            for x in 0..wi {
+                let o = (dst_y * wi + x) * 4;
+                if let Some([pr, pg, pb, pe]) = dst_rgba.get_mut(o..o + 4) {
+                    let e = *pe;
+                    let (r, g, b) = if e == 0 {
+                        (0u8, 0u8, 0u8)
+                    } else {
+                        let exp = i32::from(e) - 136 + 127;
+                        let scale = if exp <= 0 {
+                            0.0f32
+                        } else if exp >= 255 {
+                            1.0f32
+                        } else {
+                            f32::from_bits((exp as u32) << 23)
+                        };
+                        let rf = (f32::from(*pr) + 0.5) * scale;
+                        let gf = (f32::from(*pg) + 0.5) * scale;
+                        let bf = (f32::from(*pb) + 0.5) * scale;
+                        (
+                            ((rf / (1.0 + rf)) * 255.0).clamp(0.0, 255.0) as u8,
+                            ((gf / (1.0 + gf)) * 255.0).clamp(0.0, 255.0) as u8,
+                            ((bf / (1.0 + bf)) * 255.0).clamp(0.0, 255.0) as u8,
+                        )
+                    };
+                    *pr = r;
+                    *pg = g;
+                    *pb = b;
+                    *pe = 255;
+                }
+            }
+            continue;
+        }
         for x in 0..wi {
             let rgbe = input.get(pos..pos + 4).ok_or(DiamError::UnexpectedEof)?;
             scanline.copy_from_slice(rgbe);
@@ -110,7 +194,10 @@ pub fn decode_hdr_rgba(
                 };
                 (tone(scanline[0]), tone(scanline[1]), tone(scanline[2]))
             };
-            if let Some(d) = dst_rgba.get_mut((y * wi + x) * 4..(y * wi + x) * 4 + 4) {
+            let dst_x = if x_flip { wi - 1 - x } else { x };
+            if let Some(d) =
+                dst_rgba.get_mut((dst_y * wi + dst_x) * 4..(dst_y * wi + dst_x) * 4 + 4)
+            {
                 d.copy_from_slice(&[r, g, b, 255]);
             }
         }
@@ -169,4 +256,34 @@ pub fn encode_hdr_rgba(
         }
     }
     Ok(w.written())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hdr_roundtrip_and_rle_orientation() {
+        let rgba = [200u8, 100, 50, 255, 0, 0, 0, 255];
+        let mut out = [0u8; 256];
+        let len = encode_hdr_rgba(&rgba, 2, 1, &mut out).unwrap();
+        let mut decoded = [0u8; 8];
+        let (w, h) =
+            decode_hdr_rgba(&out[..len], &SecurityPolicy::default(), &mut decoded).unwrap();
+        assert_eq!((w, h), (2, 1));
+        assert_eq!(decoded[3], 255);
+        assert_eq!(&decoded[4..8], &[0, 0, 0, 255]);
+
+        // Adaptive RLE 8x1 with +Y -X orientation
+        let mut rle = std::vec::Vec::from(b"#?RADIANCE\n\n+Y 1 -X 8\n".as_slice());
+        rle.extend_from_slice(&[2, 2, 0, 8]); // RLE header for width=8
+        for ch_val in [128u8, 64, 32, 128] {
+            rle.push(128 + 8); // run of 8
+            rle.push(ch_val);
+        }
+        let mut rle_dst = [0u8; 8 * 4];
+        let (rw, rh) = decode_hdr_rgba(&rle, &SecurityPolicy::default(), &mut rle_dst).unwrap();
+        assert_eq!((rw, rh), (8, 1));
+        assert_eq!(rle_dst[3], 255);
+    }
 }

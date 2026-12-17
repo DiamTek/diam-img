@@ -20,15 +20,6 @@ Legacy media pipelines link millions of lines of C/C++ codec code (`libjpeg`, `l
 - **Decompression Bomb & Resource Guards:** Header dimensions, pixel counts, progressive scan ceilings, and streaming zlib inflation ratios are verified before allocating pixel buffers.
 - **Defense-in-Depth OS Sandboxing:** `diam-img-sandbox` applies Linux `seccomp-bpf` + `Landlock`, Windows Job Objects + `VirtualLock` + ACG (`ProcessDynamicCodePolicy`), and macOS `setrlimit` memory/core-dump limits.
 
-## Supported Formats
-
-| Format | Decode Support | Canonical Encode Support | Inspection Support (`inspect`) |
-| --- | --- | --- | --- |
-| **PNG** | RGB, RGBA, Grayscale, Grayscale+Alpha, Indexed (`PLTE`/`tRNS`), Adam7 interlaced, APNG first-frame/reject | Canonical metadata-free PNG (`RGBA8` / zlib DEFLATE) | `IHDR` bounds, `acTL`, `eXIf`/`iCCP`/text chunks, trailing bytes |
-| **JPEG** | Baseline (`SOF0`) & Progressive (`SOF2`), 1/3 components (`4:4:4`, `4:2:2`, `4:2:0`), restart markers | Canonical metadata-free Baseline JFIF | `SOF0`/`SOF2` bounds, `APPn`/`COM`/ICC sizes, EXIF orientation |
-| **WebP** | Lossless `VP8L` (transforms, color cache) and `VP8X`/`ANIM`/`ANMF` first-frame/reject; lossy `VP8` returns `UnsupportedFormat` | Canonical metadata-free lossless `VP8L` | `VP8L`/`VP8`/`VP8X`/`ANIM`/`ANMF`/`ALPH`/`EXIF`/`ICCP` bounds & trailing bytes |
-| **AVIF** | Returns `UnsupportedFormat` (no AV1 pixel decoder) | Returns `UnsupportedFormat` | ISOBMFF `ftyp`/`meta`/`ispe` bounds, animation flags, `Exif`/XMP/trailing bytes |
-
 ## Workspace Crates
 
 | Crate | Path | Purpose |
@@ -48,23 +39,23 @@ Legacy media pipelines link millions of lines of C/C++ codec code (`libjpeg`, `l
 | **PNG** | Yes | Yes | Yes | Adaptive `None`/`Sub`/`Up` row filters |
 | **JPEG** | Yes | Yes | Yes | `SOF0`, `SOF1`, `SOF2` progressive |
 | **WebP (`VP8L`)** | Yes | Yes | Yes | Pure-Rust LZ77 + canonical Huffman |
-| **WebP (`VP8` lossy)** | Yes | Header/entropy only | No | `Vp8BoolReader`, `iwht4x4`, `idct4x4_add` |
+| **WebP (`VP8` lossy)** | Yes | Yes (keyframe) | Yes (keyframe) | `Vp8BoolReader`/`Writer`, `fdct4x4`, `B_PRED`, `iwht4x4`, `idct4x4_add`, `encode_vp8_webp` |
 | **BMP** | Yes | Yes | Yes | 1/4/8/16/24/32-bit + RLE4/RLE8 |
 | **QOI** | Yes | Yes | Yes | Full RGBA8 round-trip |
 | **GIF** | Yes | Yes (first frame, interlaced) | Yes | `87a`/`89a` LZW |
 | **ICO** | Yes | Yes (PNG + 24/32-bit DIB) | Yes | Single & multi-size (`16`–`256`) PNG-backed `.ico` |
 | **TGA** | Yes | Yes | Yes | 24/32-bit uncompressed + RLE (type 10) |
 | **Netpbm (`P1`–`P3`, `P5`–`P6`)** | Yes | Yes | Yes | ASCII & binary PBM/PGM/PPM (`pnm.rs`) |
-| **AVIF** | Yes | No | No | ISOBMFF + `av1.rs` OBU/Sequence Header |
+| **AVIF** | Yes | Container/OBU | No | ISOBMFF + `av1.rs` OBU/Sequence Header + `parse_av1_obus` |
 | **SVG** | Yes | N/A (XML) | Yes (XML strip) | Rejects XXE/`<script>`/`<iframe>`/`on*=`/`data:text/html`; strips comments/PIs |
 | **TIFF** | Yes | Yes (uncompressed + PackBits + Deflate + JPEG + LZW + tiles) | Yes | 8-bit RGB/RGBA + PackBits/Deflate/JPEG/LZW + tiled |
-| **HEIC / HEIF** | Yes | No | No | ISOBMFF `ftyp` validation (`heic.rs`) |
-| **JPEG XL (JXL)** | Yes | No | No | Codestream & ISOBMFF validation (`jxl.rs`) |
-| **Camera RAW (CR2/DNG/NEF/ARW)** | Yes | No | No | TIFF-based RAW header validation (`raw.rs`) |
-| **Radiance HDR** | Yes | Yes (RGBE) | Yes | `#?RADIANCE` / `#?RGBE` decode & encode (`hdr.rs`) |
-| **OpenEXR** | Yes | No | No | Magic/header validation (`exr.rs`) |
-| **DDS** | Yes | Yes (uncompressed) | Yes | Uncompressed 32-bit RGBA (no BC1–BC7/ASTC/ETC2) |
-| **KTX2** | Yes | No | No | 12-byte KTX2 identifier validation (`ktx2.rs`) |
+| **HEIC / HEIF** | Yes | Container/NAL | No | ISOBMFF `ftyp`/`meta`/`ispe`/`hvcC`/`mdat` + `parse_hevc_nal_units` (`heic.rs`; full HEVC CABAC/CTU pending) |
+| **JPEG XL (JXL)** | Yes | Container/Header | No | ISOBMFF `jxlc` unwrapping + `SizeHeader` parser (`jxl.rs`; full ANS/VarDCT pending) |
+| **Camera RAW (CR2/DNG/NEF/ARW)** | Yes | Yes (TIFF/Bayer) | No | CR2/TIFF-RAW detection, RGGB Bayer demosaicing, TIFF-RAW decode (`raw.rs`) |
+| **Radiance HDR** | Yes | Yes (RGBE) | Yes | `#?RADIANCE` / `#?RGBE` decode (uncompressed + adaptive RLE, `±Y`/`±X`) & encode (`hdr.rs`) |
+| **OpenEXR** | Yes | Yes (scanline/tiled) | Yes | Uncompressed, RLE, ZIPS, and ZIP scanline & tiled decoding; uncompressed `HALF` RGBA encoding |
+| **DDS** | Yes | Yes | Yes | Uncompressed 32-bit RGBA + BC1–BC5 + DX10 BC6H/BC7 block decompression |
+| **KTX2** | Yes | Yes | Yes | Uncompressed `R8G8B8A8` + BC1–BC7 (`VK_FORMAT_BC1_*`–`BC7_*`) decoding; RGBA8 encoding |
 
 ## Installation
 
