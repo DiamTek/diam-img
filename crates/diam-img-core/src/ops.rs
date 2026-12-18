@@ -162,3 +162,146 @@ pub fn box_blur_rgba(src: &[u8], w: u32, h: u32, dst: &mut [u8]) -> Result<(), D
     }
     Ok(())
 }
+
+/// Flips an RGBA8 image horizontally in place.
+pub fn flip_horizontal_rgba(buf: &mut [u8], width: u32, height: u32) -> Result<(), DiamError> {
+    let wi = width as usize;
+    let hi = height as usize;
+    let req = wi
+        .checked_mul(hi)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or(DiamError::OutputBufferTooSmall)?;
+    if buf.len() < req {
+        return Err(DiamError::OutputBufferTooSmall);
+    }
+    for y in 0..hi {
+        for x in 0..(wi / 2) {
+            let l = (y * wi + x) * 4;
+            let r = (y * wi + (wi - 1 - x)) * 4;
+            for c in 0..4usize {
+                buf.swap(l + c, r + c);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Flips an RGBA8 image vertically in place.
+pub fn flip_vertical_rgba(buf: &mut [u8], width: u32, height: u32) -> Result<(), DiamError> {
+    let wi = width as usize;
+    let hi = height as usize;
+    let row_bytes = wi.checked_mul(4).ok_or(DiamError::OutputBufferTooSmall)?;
+    let req = row_bytes
+        .checked_mul(hi)
+        .ok_or(DiamError::OutputBufferTooSmall)?;
+    if buf.len() < req {
+        return Err(DiamError::OutputBufferTooSmall);
+    }
+    for y in 0..(hi / 2) {
+        let top = y * row_bytes;
+        let bot = (hi - 1 - y) * row_bytes;
+        for c in 0..row_bytes {
+            buf.swap(top + c, bot + c);
+        }
+    }
+    Ok(())
+}
+
+/// Rotates an RGBA8 image 90 degrees clockwise from `src` (`width x height`) into `dst` (`height x width`).
+pub fn rotate_90_rgba(
+    src: &[u8],
+    width: u32,
+    height: u32,
+    dst: &mut [u8],
+) -> Result<(), DiamError> {
+    let wi = width as usize;
+    let hi = height as usize;
+    let req = wi
+        .checked_mul(hi)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or(DiamError::OutputBufferTooSmall)?;
+    if src.len() < req || dst.len() < req {
+        return Err(DiamError::OutputBufferTooSmall);
+    }
+    for y in 0..hi {
+        for x in 0..wi {
+            let si = (y * wi + x) * 4;
+            let di = (x * hi + (hi - 1 - y)) * 4;
+            if let (Some(sp), Some(dp)) = (src.get(si..si + 4), dst.get_mut(di..di + 4)) {
+                dp.copy_from_slice(sp);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Rotates an RGBA8 image 180 degrees in place.
+pub fn rotate_180_rgba(buf: &mut [u8], width: u32, height: u32) -> Result<(), DiamError> {
+    flip_horizontal_rgba(buf, width, height)?;
+    flip_vertical_rgba(buf, width, height)
+}
+
+/// Rotates an RGBA8 image 270 degrees clockwise (90 degrees counter-clockwise) from `src` into `dst`.
+pub fn rotate_270_rgba(
+    src: &[u8],
+    width: u32,
+    height: u32,
+    dst: &mut [u8],
+) -> Result<(), DiamError> {
+    let wi = width as usize;
+    let hi = height as usize;
+    let req = wi
+        .checked_mul(hi)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or(DiamError::OutputBufferTooSmall)?;
+    if src.len() < req || dst.len() < req {
+        return Err(DiamError::OutputBufferTooSmall);
+    }
+    for y in 0..hi {
+        for x in 0..wi {
+            let si = (y * wi + x) * 4;
+            let di = ((wi - 1 - x) * hi + y) * 4;
+            if let (Some(sp), Some(dp)) = (src.get(si..si + 4), dst.get_mut(di..di + 4)) {
+                dp.copy_from_slice(sp);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Converts an RGBA8 buffer to BT.601 luma grayscale in place, preserving alpha.
+pub fn grayscale_rgba(buf: &mut [u8], width: u32, height: u32) -> Result<(), DiamError> {
+    let req = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or(DiamError::OutputBufferTooSmall)?;
+    if buf.len() < req {
+        return Err(DiamError::OutputBufferTooSmall);
+    }
+    for [r, g, b, _a] in buf.get_mut(..req).unwrap_or(&mut []).as_chunks_mut::<4>().0 {
+        let y = ((66 * u32::from(*r) + 129 * u32::from(*g) + 25 * u32::from(*b) + 128) >> 8)
+            .saturating_add(16)
+            .min(255) as u8;
+        *r = y;
+        *g = y;
+        *b = y;
+    }
+    Ok(())
+}
+
+/// Inverts RGB channels of an RGBA8 buffer in place, preserving alpha.
+pub fn invert_rgba(buf: &mut [u8], width: u32, height: u32) -> Result<(), DiamError> {
+    let req = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or(DiamError::OutputBufferTooSmall)?;
+    if buf.len() < req {
+        return Err(DiamError::OutputBufferTooSmall);
+    }
+    for [r, g, b, _a] in buf.get_mut(..req).unwrap_or(&mut []).as_chunks_mut::<4>().0 {
+        *r = 255 - *r;
+        *g = 255 - *g;
+        *b = 255 - *b;
+    }
+    Ok(())
+}
