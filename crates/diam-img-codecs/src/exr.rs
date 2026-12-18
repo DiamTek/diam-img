@@ -643,70 +643,71 @@ pub fn encode_exr_rgba(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::vec::Vec;
 
     #[test]
     fn decode_uncompressed_half_rgba() {
-        let mut exr = Vec::new();
+        let mut exr = [0u8; 256];
+        let mut p = 0usize;
+        let push = |exr: &mut [u8], p: &mut usize, s: &[u8]| {
+            exr[*p..*p + s.len()].copy_from_slice(s);
+            *p += s.len();
+        };
         // Magic + version 2 scanline
-        exr.extend_from_slice(&[0x76, 0x2F, 0x31, 0x01]);
-        exr.extend_from_slice(&2u32.to_le_bytes());
+        push(&mut exr, &mut p, &[0x76, 0x2F, 0x31, 0x01]);
+        push(&mut exr, &mut p, &2u32.to_le_bytes());
 
-        // Attribute: channels (chlist)
-        exr.extend_from_slice(b"channels\0chlist\0");
-        // 4 channels: A, B, G, R (alphabetical)
-        let mut chlist = Vec::new();
+        // Attribute: channels (chlist) - 4 channels * 18 bytes + 1 nul = 73 bytes
+        push(&mut exr, &mut p, b"channels\0chlist\0");
+        push(&mut exr, &mut p, &73u32.to_le_bytes());
         for name in [b"A\0", b"B\0", b"G\0", b"R\0"] {
-            chlist.extend_from_slice(name);
-            chlist.extend_from_slice(&1i32.to_le_bytes()); // HALF
-            chlist.extend_from_slice(&[0u8; 4]); // pLinear + reserved
-            chlist.extend_from_slice(&1i32.to_le_bytes()); // xSampling
-            chlist.extend_from_slice(&1i32.to_le_bytes()); // ySampling
+            push(&mut exr, &mut p, name);
+            push(&mut exr, &mut p, &1i32.to_le_bytes()); // HALF
+            push(&mut exr, &mut p, &[0u8; 4]); // pLinear + reserved
+            push(&mut exr, &mut p, &1i32.to_le_bytes()); // xSampling
+            push(&mut exr, &mut p, &1i32.to_le_bytes()); // ySampling
         }
-        chlist.push(0); // end of chlist
-        exr.extend_from_slice(&(chlist.len() as u32).to_le_bytes());
-        exr.extend_from_slice(&chlist);
+        push(&mut exr, &mut p, &[0u8]); // end of chlist
 
         // Attribute: compression (0 = NO_COMPRESSION)
-        exr.extend_from_slice(b"compression\0compression\0");
-        exr.extend_from_slice(&1u32.to_le_bytes());
-        exr.push(0);
+        push(&mut exr, &mut p, b"compression\0compression\0");
+        push(&mut exr, &mut p, &1u32.to_le_bytes());
+        push(&mut exr, &mut p, &[0u8]);
 
         // Attribute: dataWindow (0, 0, 1, 0) -> 2x1
-        exr.extend_from_slice(b"dataWindow\0box2i\0");
-        exr.extend_from_slice(&16u32.to_le_bytes());
-        exr.extend_from_slice(&0i32.to_le_bytes());
-        exr.extend_from_slice(&0i32.to_le_bytes());
-        exr.extend_from_slice(&1i32.to_le_bytes());
-        exr.extend_from_slice(&0i32.to_le_bytes());
+        push(&mut exr, &mut p, b"dataWindow\0box2i\0");
+        push(&mut exr, &mut p, &16u32.to_le_bytes());
+        push(&mut exr, &mut p, &0i32.to_le_bytes());
+        push(&mut exr, &mut p, &0i32.to_le_bytes());
+        push(&mut exr, &mut p, &1i32.to_le_bytes());
+        push(&mut exr, &mut p, &0i32.to_le_bytes());
 
         // End of header
-        exr.push(0);
+        push(&mut exr, &mut p, &[0u8]);
 
         // Offset table (1 chunk)
-        let chunk_offset = exr.len() + 8;
-        exr.extend_from_slice(&(chunk_offset as u64).to_le_bytes());
+        let chunk_offset = p + 8;
+        push(&mut exr, &mut p, &(chunk_offset as u64).to_le_bytes());
 
         // Chunk 0: y=0, packed_size = 2 * 4 * 2 = 16
-        exr.extend_from_slice(&0i32.to_le_bytes());
-        exr.extend_from_slice(&16u32.to_le_bytes());
+        push(&mut exr, &mut p, &0i32.to_le_bytes());
+        push(&mut exr, &mut p, &16u32.to_le_bytes());
         let one_half = 0x3C00u16.to_le_bytes(); // 1.0 in f16
         let zero_half = 0x0000u16.to_le_bytes(); // 0.0 in f16
         // A: [1.0, 1.0]
-        exr.extend_from_slice(&one_half);
-        exr.extend_from_slice(&one_half);
+        push(&mut exr, &mut p, &one_half);
+        push(&mut exr, &mut p, &one_half);
         // B: [0.0, 1.0]
-        exr.extend_from_slice(&zero_half);
-        exr.extend_from_slice(&one_half);
+        push(&mut exr, &mut p, &zero_half);
+        push(&mut exr, &mut p, &one_half);
         // G: [0.0, 0.0]
-        exr.extend_from_slice(&zero_half);
-        exr.extend_from_slice(&zero_half);
+        push(&mut exr, &mut p, &zero_half);
+        push(&mut exr, &mut p, &zero_half);
         // R: [1.0, 0.0]
-        exr.extend_from_slice(&one_half);
-        exr.extend_from_slice(&zero_half);
+        push(&mut exr, &mut p, &one_half);
+        push(&mut exr, &mut p, &zero_half);
 
         let mut dst = [0u8; 8];
-        let (w, h) = decode_exr_rgba(&exr, &SecurityPolicy::default(), &mut dst).unwrap();
+        let (w, h) = decode_exr_rgba(&exr[..p], &SecurityPolicy::default(), &mut dst).unwrap();
         assert_eq!((w, h), (2, 1));
         assert_eq!(dst, [128, 0, 0, 255, 0, 0, 128, 255]);
     }

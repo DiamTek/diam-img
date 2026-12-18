@@ -275,11 +275,13 @@ mod tests {
         assert_eq!(&decoded[4..8], &[0, 0, 0, 255]);
 
         // Adaptive RLE 8x1 with +Y -X orientation
-        let mut rle = std::vec::Vec::from(b"#?RADIANCE\n\n+Y 1 -X 8\n".as_slice());
-        rle.extend_from_slice(&[2, 2, 0, 8]); // RLE header for width=8
-        for ch_val in [128u8, 64, 32, 128] {
-            rle.push(128 + 8); // run of 8
-            rle.push(ch_val);
+        let hdr_hdr = b"#?RADIANCE\n\n+Y 1 -X 8\n";
+        let mut rle = [0u8; 34];
+        rle[..22].copy_from_slice(hdr_hdr);
+        rle[22..26].copy_from_slice(&[2, 2, 0, 8]); // RLE header for width=8
+        for (idx, ch_val) in [128u8, 64, 32, 128].iter().enumerate() {
+            rle[26 + idx * 2] = 128 + 8; // run of 8
+            rle[26 + idx * 2 + 1] = *ch_val;
         }
         let mut rle_dst = [0u8; 8 * 4];
         let (rw, rh) = decode_hdr_rgba(&rle, &SecurityPolicy::default(), &mut rle_dst).unwrap();
