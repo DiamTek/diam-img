@@ -305,3 +305,45 @@ pub fn invert_rgba(buf: &mut [u8], width: u32, height: u32) -> Result<(), DiamEr
     }
     Ok(())
 }
+
+/// Premultiplies RGB channels by alpha in place (`c = (c * a + 127) / 255`).
+pub fn premultiply_alpha_rgba(buf: &mut [u8], width: u32, height: u32) -> Result<(), DiamError> {
+    let req = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or(DiamError::OutputBufferTooSmall)?;
+    if buf.len() < req {
+        return Err(DiamError::OutputBufferTooSmall);
+    }
+    for [r, g, b, a] in buf.get_mut(..req).unwrap_or(&mut []).as_chunks_mut::<4>().0 {
+        let av = u16::from(*a);
+        *r = ((u16::from(*r) * av + 127) / 255) as u8;
+        *g = ((u16::from(*g) * av + 127) / 255) as u8;
+        *b = ((u16::from(*b) * av + 127) / 255) as u8;
+    }
+    Ok(())
+}
+
+/// Unpremultiplies RGB channels by alpha in place (`c = min(255, (c * 255 + a / 2) / a)`).
+pub fn unpremultiply_alpha_rgba(buf: &mut [u8], width: u32, height: u32) -> Result<(), DiamError> {
+    let req = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or(DiamError::OutputBufferTooSmall)?;
+    if buf.len() < req {
+        return Err(DiamError::OutputBufferTooSmall);
+    }
+    for [r, g, b, a] in buf.get_mut(..req).unwrap_or(&mut []).as_chunks_mut::<4>().0 {
+        let av = u16::from(*a);
+        if let Some(r_un) = (u16::from(*r) * 255 + av / 2).checked_div(av) {
+            *r = r_un.min(255) as u8;
+            *g = ((u16::from(*g) * 255 + av / 2) / av).min(255) as u8;
+            *b = ((u16::from(*b) * 255 + av / 2) / av).min(255) as u8;
+        } else {
+            *r = 0;
+            *g = 0;
+            *b = 0;
+        }
+    }
+    Ok(())
+}
