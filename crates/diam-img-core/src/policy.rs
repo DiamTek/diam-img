@@ -42,6 +42,14 @@ pub enum ImageFormat {
     Qoi = 7,
     /// Truevision TGA (`.tga` uncompressed 24/32-bit).
     Tga = 8,
+    /// JPEG XL (`.jxl` bare codestream or ISOBMFF container).
+    Jxl = 9,
+    /// HEIC / HEIF (`.heic` / `.heif` ISOBMFF container).
+    Heic = 10,
+    /// OpenEXR (`.exr` scanline/tiled floating-point container).
+    Exr = 11,
+    /// TIFF-backed camera RAW (`.dng` / `.cr2` / `.nef` / `.arw`).
+    Raw = 12,
 }
 
 impl ImageFormat {
@@ -57,6 +65,10 @@ impl ImageFormat {
             6 => Ok(Self::Ico),
             7 => Ok(Self::Qoi),
             8 => Ok(Self::Tga),
+            9 => Ok(Self::Jxl),
+            10 => Ok(Self::Heic),
+            11 => Ok(Self::Exr),
+            12 => Ok(Self::Raw),
             _ => Err(DiamError::UnsupportedFormat),
         }
     }
@@ -74,6 +86,10 @@ impl ImageFormat {
             Self::Ico => "ico",
             Self::Qoi => "qoi",
             Self::Tga => "tga",
+            Self::Jxl => "jxl",
+            Self::Heic => "heic",
+            Self::Exr => "exr",
+            Self::Raw => "dng",
         }
     }
 
@@ -90,10 +106,14 @@ impl ImageFormat {
             Self::Ico => "image/x-icon",
             Self::Qoi => "image/qoi",
             Self::Tga => "image/x-tga",
+            Self::Jxl => "image/jxl",
+            Self::Heic => "image/heic",
+            Self::Exr => "image/x-exr",
+            Self::Raw => "image/x-adobe-dng",
         }
     }
 
-    /// Parses a case-insensitive format name (`"webp"`, `"avif"`, `"png"`, `"jpg"`, `"jpeg"`).
+    /// Parses a case-insensitive format name (`"webp"`, `"avif"`, `"png"`, `"jpg"`, `"jpeg"`, `"jxl"`, `"heic"`, `"exr"`, `"dng"`, `"raw"`).
     pub fn from_name(name: &str) -> Result<Self, DiamError> {
         if name.eq_ignore_ascii_case("webp") {
             Ok(Self::WebP)
@@ -113,6 +133,14 @@ impl ImageFormat {
             Ok(Self::Qoi)
         } else if name.eq_ignore_ascii_case("tga") {
             Ok(Self::Tga)
+        } else if name.eq_ignore_ascii_case("jxl") {
+            Ok(Self::Jxl)
+        } else if name.eq_ignore_ascii_case("heic") || name.eq_ignore_ascii_case("heif") {
+            Ok(Self::Heic)
+        } else if name.eq_ignore_ascii_case("exr") {
+            Ok(Self::Exr)
+        } else if name.eq_ignore_ascii_case("raw") || name.eq_ignore_ascii_case("dng") {
+            Ok(Self::Raw)
         } else {
             Err(DiamError::UnsupportedFormat)
         }

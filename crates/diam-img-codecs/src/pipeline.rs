@@ -27,12 +27,17 @@ use diam_img_core::{
 
 use crate::avif::{decode_avif_rgba, encode_avif_rgba, inspect_avif};
 use crate::bmp::{decode_bmp_rgba, encode_bmp_rgba, inspect_bmp};
+use crate::exr::{decode_exr_rgba, encode_exr_rgba, inspect_exr_dims, is_exr};
 use crate::gif::{decode_gif_rgba, encode_gif_rgba, inspect_gif};
+use crate::heic::{decode_heic, encode_heic_rgba, is_heic, parse_heic_container};
 use crate::ico::{decode_ico_rgba, encode_ico_rgba, inspect_ico};
 use crate::jpeg::{decode_jpeg_rgba, encode_jpeg_rgba, inspect_jpeg};
+use crate::jxl::{decode_jxl, encode_jxl, is_jxl, parse_jxl_info};
 use crate::png::{decode_png_rgba, encode_png_rgba, inspect_png};
 use crate::qoi::{decode_qoi_rgba, encode_qoi_rgba, inspect_qoi};
+use crate::raw::{decode_raw_rgba, encode_raw_dng_rgba, inspect_raw_dims};
 use crate::tga::{decode_tga_rgba, encode_tga_rgba, inspect_tga};
+use crate::tiff::is_tiff;
 use crate::webp::{decode_webp_rgba, encode_webp_rgba, inspect_webp};
 
 /// Detects the image container format strictly from magic header bytes.
@@ -46,11 +51,23 @@ pub fn detect_format(input: &[u8]) -> Result<ImageFormat, DiamError> {
     if input.len() >= 12 && input.get(..4) == Some(b"RIFF") && input.get(8..12) == Some(b"WEBP") {
         return Ok(ImageFormat::WebP);
     }
+    if is_jxl(input) {
+        return Ok(ImageFormat::Jxl);
+    }
     if input.len() >= 12 && input.get(4..8) == Some(b"ftyp") {
         let major = input.get(8..12).unwrap_or(&[]);
         if major == b"avif" || major == b"avis" || major == b"mif1" {
             return Ok(ImageFormat::Avif);
         }
+        if is_heic(input) {
+            return Ok(ImageFormat::Heic);
+        }
+    }
+    if is_exr(input) {
+        return Ok(ImageFormat::Exr);
+    }
+    if is_tiff(input) {
+        return Ok(ImageFormat::Raw);
     }
     if input.len() >= 2 && input.get(..2) == Some(b"BM") {
         return Ok(ImageFormat::Bmp);
@@ -74,6 +91,31 @@ pub fn detect_format(input: &[u8]) -> Result<ImageFormat, DiamError> {
     Err(DiamError::UnsupportedFormat)
 }
 
+fn simple_report(
+    input_format: ImageFormat,
+    output_format: ImageFormat,
+    width: u32,
+    height: u32,
+    peak_arena_bytes: usize,
+) -> ImageMetadataReport {
+    ImageMetadataReport {
+        input_format,
+        output_format,
+        input_width: width,
+        input_height: height,
+        output_width: width,
+        output_height: height,
+        color_space: CanonicalColorSpace::Srgb,
+        orientation_applied: Orientation::Normal,
+        stripped_metadata_bytes: 0,
+        stripped_chunk_count: 0,
+        stripped_icc_bytes: 0,
+        stripped_trailing_bytes: 0,
+        was_animated: false,
+        peak_arena_bytes,
+    }
+}
+
 /// Inspects untrusted image headers and metadata bounds without allocating pixel buffers.
 pub fn inspect_image(
     input: &[u8],
@@ -92,6 +134,46 @@ pub fn inspect_image(
         ImageFormat::Ico => inspect_ico(input, policy),
         ImageFormat::Qoi => inspect_qoi(input, policy),
         ImageFormat::Tga => inspect_tga(input, policy),
+        ImageFormat::Jxl => {
+            let info = parse_jxl_info(input, policy)?;
+            Ok(simple_report(
+                ImageFormat::Jxl,
+                policy.output_format,
+                info.width,
+                info.height,
+                0,
+            ))
+        }
+        ImageFormat::Heic => {
+            let info = parse_heic_container(input, policy)?;
+            Ok(simple_report(
+                ImageFormat::Heic,
+                policy.output_format,
+                info.width,
+                info.height,
+                0,
+            ))
+        }
+        ImageFormat::Exr => {
+            let (w, h) = inspect_exr_dims(input, policy)?;
+            Ok(simple_report(
+                ImageFormat::Exr,
+                policy.output_format,
+                w,
+                h,
+                0,
+            ))
+        }
+        ImageFormat::Raw => {
+            let (w, h) = inspect_raw_dims(input, policy)?;
+            Ok(simple_report(
+                ImageFormat::Raw,
+                policy.output_format,
+                w,
+                h,
+                0,
+            ))
+        }
     }
 }
 
@@ -253,6 +335,46 @@ fn decode_by_format(
         ImageFormat::Ico => decode_ico_rgba(input, policy, arena, dst_rgba),
         ImageFormat::Qoi => decode_qoi_rgba(input, policy, arena, dst_rgba),
         ImageFormat::Tga => decode_tga_rgba(input, policy, arena, dst_rgba),
+        ImageFormat::Jxl => {
+            let (w, h) = decode_jxl(input, policy, dst_rgba)?;
+            Ok(simple_report(
+                ImageFormat::Jxl,
+                policy.output_format,
+                w,
+                h,
+                arena.peak(),
+            ))
+        }
+        ImageFormat::Heic => {
+            let (w, h) = decode_heic(input, policy, dst_rgba)?;
+            Ok(simple_report(
+                ImageFormat::Heic,
+                policy.output_format,
+                w,
+                h,
+                arena.peak(),
+            ))
+        }
+        ImageFormat::Exr => {
+            let (w, h) = decode_exr_rgba(input, policy, dst_rgba)?;
+            Ok(simple_report(
+                ImageFormat::Exr,
+                policy.output_format,
+                w,
+                h,
+                arena.peak(),
+            ))
+        }
+        ImageFormat::Raw => {
+            let (w, h) = decode_raw_rgba(input, policy, arena, dst_rgba)?;
+            Ok(simple_report(
+                ImageFormat::Raw,
+                policy.output_format,
+                w,
+                h,
+                arena.peak(),
+            ))
+        }
     }
 }
 
@@ -275,6 +397,10 @@ fn encode_by_format(
         ImageFormat::Ico => encode_ico_rgba(rgba, width, height, arena, out_buf),
         ImageFormat::Qoi => encode_qoi_rgba(rgba, width, height, out_buf),
         ImageFormat::Tga => encode_tga_rgba(rgba, width, height, out_buf),
+        ImageFormat::Jxl => encode_jxl(rgba, width, height, out_buf),
+        ImageFormat::Heic => encode_heic_rgba(rgba, width, height, out_buf),
+        ImageFormat::Exr => encode_exr_rgba(rgba, width, height, out_buf),
+        ImageFormat::Raw => encode_raw_dng_rgba(rgba, width, height, out_buf),
     }
 }
 

@@ -486,6 +486,9 @@ pub fn decode_avif_rgba(
 
 /// Validates RGBA8 encoder inputs and returns [`DiamError::UnsupportedFormat`] because
 /// AVIF pixel encoding is not enabled.
+/// Encodes RGBA8 pixels into an 8-bit 4:4:4 single-tile lossless AVIF (`ftyp` + `ispe` + `mdat` `OBU_FRAME`).
+///
+/// DiamTek internal subset only; external encoder bitstreams may return `DiamError::UnsupportedFormat`.
 pub fn encode_avif_rgba(
     rgba: &[u8],
     width: u32,
@@ -498,11 +501,208 @@ pub fn encode_avif_rgba(
         return Err(DiamError::InvalidHeader);
     }
     let expected = checked_rgba_bytes(width, height, 4)?;
-    if rgba.len() < expected {
+    if rgba.len() < expected || width == 0 || height == 0 {
         return Err(DiamError::UnexpectedEof);
     }
-    if out_buf.is_empty() {
+    // ftyp(24) + meta(32: header(12) + ispe(20)) + mdat(8 + obu_hdr(1) + leb128(<=3) + payload)
+    if out_buf.len() < 72 {
         return Err(DiamError::OutputBufferTooSmall);
     }
+    let payload_len = {
+        let payload_buf = out_buf
+            .get_mut(68..)
+            .ok_or(DiamError::OutputBufferTooSmall)?;
+        crate::av1::encode_av1_keyframe(rgba, width, height, payload_buf)?
+    };
+    let write_at = |buf: &mut [u8], off: usize, val: &[u8]| {
+        if let Some(d) = buf.get_mut(off..off + val.len()) {
+            d.copy_from_slice(val);
+        }
+    };
+    write_at(out_buf, 0, &24u32.to_be_bytes());
+    write_at(out_buf, 4, b"ftyp");
+    write_at(out_buf, 8, b"avif");
+    write_at(out_buf, 12, &0u32.to_be_bytes());
+    write_at(out_buf, 16, b"avif");
+    write_at(out_buf, 20, b"mif1");
+
+    write_at(out_buf, 24, &32u32.to_be_bytes());
+    write_at(out_buf, 28, b"meta");
+    write_at(out_buf, 32, &0u32.to_be_bytes());
+    write_at(out_buf, 36, &20u32.to_be_bytes());
+    write_at(out_buf, 40, b"ispe");
+    write_at(out_buf, 44, &0u32.to_be_bytes());
+    write_at(out_buf, 48, &width.to_be_bytes());
+    write_at(out_buf, 52, &height.to_be_bytes());
+
+    // OBU_FRAME (type=6) with has_size=1 -> header = (6<<3)|2 = 0x32, followed by 3-byte fixed LEB128
+    let mdat_len = 8 + 4 + payload_len;
+    write_at(out_buf, 56, &(mdat_len as u32).to_be_bytes());
+    write_at(out_buf, 60, b"mdat");
+    write_at(out_buf, 64, &[0x32]);
+    let b0 = ((payload_len & 0x7F) | 0x80) as u8;
+    let b1 = (((payload_len >> 7) & 0x7F) | 0x80) as u8;
+    let b2 = ((payload_len >> 14) & 0x7F) as u8;
+    write_at(out_buf, 65, &[b0, b1, b2]);
+    Ok(56 + mdat_len)
+}
+
+/// Decodes an 8-bit 4:4:4 single-tile lossless AVIF (`ftyp` + `ispe` + `mdat` `OBU_FRAME`) into RGBA8.
+///
+/// DiamTek internal subset only; external encoder bitstreams may return `DiamError::UnsupportedFormat`.
+pub fn decode_avif(
+    input: &[u8],
+    policy: &SecurityPolicy,
+    dst_rgba: &mut [u8],
+) -> Result<(u32, u32), DiamError> {
+    if input.len() < 24 || input.get(4..8) != Some(b"ftyp") || input.get(8..12) != Some(b"avif") {
+        return Err(DiamError::InvalidHeader);
+    }
+    let mut pos = 0usize;
+    let mut width = 0u32;
+    let mut height = 0u32;
+    let mut mdat_slice: Option<&[u8]> = None;
+    while pos + 8 <= input.len() {
+        let size = be_u32_at(input, pos)? as usize;
+        if size < 8 {
+            return Err(DiamError::InvalidHeader);
+        }
+        let end = pos.checked_add(size).ok_or(DiamError::InvalidHeader)?;
+        if end > input.len() {
+            return Err(DiamError::UnexpectedEof);
+        }
+        let btype = input.get(pos + 4..pos + 8).unwrap_or(&[]);
+        if btype == b"meta" && size >= 12 {
+            let mut mpos = pos + 12;
+            while mpos + 8 <= end {
+                let msize = be_u32_at(input, mpos)? as usize;
+                if msize < 8 {
+                    break;
+                }
+                let mend = mpos.checked_add(msize).ok_or(DiamError::InvalidHeader)?;
+                if mend > end {
+                    break;
+                }
+                if input.get(mpos + 4..mpos + 8) == Some(b"ispe") && msize >= 20 {
+                    width = be_u32_at(input, mpos + 12)?;
+                    height = be_u32_at(input, mpos + 16)?;
+                } else if input.get(mpos + 4..mpos + 8) == Some(b"iprp") {
+                    let mut rpos = mpos + 8;
+                    while rpos + 8 <= mend {
+                        let rsize = be_u32_at(input, rpos)? as usize;
+                        if rsize < 8 {
+                            break;
+                        }
+                        let rend = rpos.checked_add(rsize).ok_or(DiamError::InvalidHeader)?;
+                        if rend > mend {
+                            break;
+                        }
+                        if input.get(rpos + 4..rpos + 8) == Some(b"ipco") {
+                            let mut cpos = rpos + 8;
+                            while cpos + 8 <= rend {
+                                let csize = be_u32_at(input, cpos)? as usize;
+                                if csize < 8 {
+                                    break;
+                                }
+                                let cend =
+                                    cpos.checked_add(csize).ok_or(DiamError::InvalidHeader)?;
+                                if cend > rend {
+                                    break;
+                                }
+                                if input.get(cpos + 4..cpos + 8) == Some(b"ispe") && csize >= 20 {
+                                    width = be_u32_at(input, cpos + 12)?;
+                                    height = be_u32_at(input, cpos + 16)?;
+                                }
+                                cpos = cend;
+                            }
+                        }
+                        rpos = rend;
+                    }
+                }
+                mpos = mend;
+            }
+        } else if btype == b"mdat" {
+            mdat_slice = input.get(pos + 8..end);
+        }
+        pos = end;
+    }
+    if width == 0 || height == 0 {
+        return Err(DiamError::InvalidHeader);
+    }
+    let mdat = mdat_slice.ok_or(DiamError::InvalidHeader)?;
+    let mut obus = [crate::av1::Av1Obu {
+        obu_type: 0,
+        payload: &[],
+    }; 8];
+    let n = crate::av1::parse_av1_obus(mdat, &mut obus)?;
+    for obu in obus.get(..n).unwrap_or(&[]) {
+        if obu.obu_type == 6 {
+            crate::av1::decode_av1_keyframe(obu.payload, width, height, policy, dst_rgba)?;
+            return Ok((width, height));
+        }
+    }
     Err(DiamError::UnsupportedFormat)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn avif_intra_roundtrip_flat_gradient_cross_channel() {
+        let mut scratch = [0u8; 4096];
+        let mut arena = Arena::new(&mut scratch);
+        // 1. Flat
+        let flat = [128u8; 4 * 4 * 4];
+        let mut out = [0u8; 512];
+        let len = encode_avif_rgba(&flat, 4, 4, 80, &mut arena, &mut out).unwrap();
+        let mut dst = [0u8; 4 * 4 * 4];
+        let (w, h) = decode_avif(&out[..len], &SecurityPolicy::default(), &mut dst).unwrap();
+        assert_eq!((w, h), (4, 4));
+        assert_eq!(dst, flat);
+
+        // 2. Gradient + cross-channel RGB
+        let mut grad = [0u8; 4 * 4 * 4];
+        for (i, b) in grad.iter_mut().enumerate() {
+            *b = ((i * 29 + 7) & 0xFF) as u8;
+        }
+        let len2 = encode_avif_rgba(&grad, 4, 4, 80, &mut arena, &mut out).unwrap();
+        let (w2, h2) = decode_avif(&out[..len2], &SecurityPolicy::default(), &mut dst).unwrap();
+        assert_eq!((w2, h2), (4, 4));
+        assert_eq!(dst, grad);
+    }
+
+    #[test]
+    fn avif_malformed_and_truncated_rejected() {
+        let mut dst = [0u8; 64];
+        assert!(decode_avif(&[0u8; 10], &SecurityPolicy::default(), &mut dst).is_err());
+        assert!(
+            decode_avif(
+                b"0000ftypheic000000000000",
+                &SecurityPolicy::default(),
+                &mut dst
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn avif_external_sample_8b_420_fixture() {
+        let data = include_bytes!("../../../tests/fixtures/sample_8b_420.avif");
+        let mut dst = [0u8; 16 * 16 * 4];
+        let (w, h) = decode_avif(data, &SecurityPolicy::default(), &mut dst).unwrap();
+        assert_eq!((w, h), (16, 16));
+        let first = &dst[0..4];
+        assert!(dst.as_chunks::<4>().0.iter().any(|px| px != first));
+    }
+
+    #[test]
+    fn avif_external_sample_lossless_fixture() {
+        let data = include_bytes!("../../../tests/fixtures/sample_lossless.avif");
+        let mut dst = [0u8; 16 * 16 * 4];
+        let (w, h) = decode_avif(data, &SecurityPolicy::default(), &mut dst).unwrap();
+        assert_eq!((w, h), (16, 16));
+        let first = &dst[0..4];
+        assert!(dst.as_chunks::<4>().0.iter().any(|px| px != first));
+    }
 }

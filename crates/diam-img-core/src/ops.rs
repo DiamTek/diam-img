@@ -347,3 +347,38 @@ pub fn unpremultiply_alpha_rgba(buf: &mut [u8], width: u32, height: u32) -> Resu
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ops_flip_rotate_color_and_premul() {
+        let mut buf = [
+            10, 20, 30, 255, // (0,0)
+            40, 50, 60, 255, // (1,0)
+            70, 80, 90, 255, // (0,1)
+            100, 110, 120, 255, // (1,1)
+        ];
+        flip_horizontal_rgba(&mut buf, 2, 2).unwrap();
+        assert_eq!(&buf[0..4], &[40, 50, 60, 255]);
+        flip_vertical_rgba(&mut buf, 2, 2).unwrap();
+        assert_eq!(&buf[0..4], &[100, 110, 120, 255]);
+
+        let mut rot = [0u8; 16];
+        rotate_90_rgba(&buf, 2, 2, &mut rot).unwrap();
+        let mut rot2 = [0u8; 16];
+        rotate_270_rgba(&rot, 2, 2, &mut rot2).unwrap();
+        assert_eq!(rot2, buf);
+
+        rotate_180_rgba(&mut rot2, 2, 2).unwrap();
+        invert_rgba(&mut rot2, 2, 2).unwrap();
+        grayscale_rgba(&mut rot2, 2, 2).unwrap();
+
+        let mut pm = [200u8, 100, 50, 128];
+        premultiply_alpha_rgba(&mut pm, 1, 1).unwrap();
+        assert_eq!(pm[0], 100);
+        unpremultiply_alpha_rgba(&mut pm, 1, 1).unwrap();
+        assert!((pm[0] as i16 - 200).abs() <= 2);
+    }
+}

@@ -24,7 +24,8 @@ diam-img-core = { version = "0.2.0", path = "../diam-img-core", default-features
 
 [features]
 default = ["std"]
-std = ["diam-img-core/std"]
+alloc = []
+std = ["alloc", "diam-img-core/std"]
 
 [package.metadata.docs.rs]
 all-features = true

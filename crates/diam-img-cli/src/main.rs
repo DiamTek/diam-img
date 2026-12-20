@@ -347,7 +347,22 @@ fn collect_images(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) -> s
         } else if let Some(ext) = path.extension().and_then(|e| e.to_str())
             && matches!(
                 ext.to_ascii_lowercase().as_str(),
-                "png" | "jpg" | "jpeg" | "webp" | "avif"
+                "png"
+                    | "jpg"
+                    | "jpeg"
+                    | "webp"
+                    | "avif"
+                    | "bmp"
+                    | "gif"
+                    | "ico"
+                    | "qoi"
+                    | "tga"
+                    | "jxl"
+                    | "heic"
+                    | "heif"
+                    | "exr"
+                    | "dng"
+                    | "raw"
             )
         {
             out.push(path);

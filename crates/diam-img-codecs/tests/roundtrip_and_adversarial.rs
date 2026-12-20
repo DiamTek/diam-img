@@ -265,11 +265,10 @@ fn roundtrip_and_cross_format_transcoding() {
     let jpeg_bytes = enc_buf[..jpeg_len].to_vec();
     assert_eq!(detect_format(&jpeg_bytes).unwrap(), ImageFormat::Jpeg);
 
-    // AVIF pixel encoding is intentionally unsupported (container inspection only).
-    assert_eq!(
-        encode_avif_rgba(&rgba_opaque, w, h, 90, &mut arena, &mut enc_buf),
-        Err(DiamError::UnsupportedFormat)
-    );
+    // AVIF 8-bit lossless intra keyframe encoding.
+    let avif_len =
+        encode_avif_rgba(&rgba_opaque, w, h, 90, &mut arena, &mut enc_buf).expect("encode avif");
+    assert!(avif_len > 64);
 
     // 2. Exact pixel + alpha verification for lossless round-trips (PNG and VP8L),
     // noting that transparent pixels (alpha == 0) always have RGB channels scrubbed to zero.
@@ -397,10 +396,10 @@ fn roundtrip_and_cross_format_transcoding() {
         output_format: ImageFormat::Avif,
         ..SecurityPolicy::default()
     };
-    assert_eq!(
-        sanitize_image_to_vec(&png_bytes, &mut arena, &p_avif),
-        Err(DiamError::UnsupportedFormat)
-    );
+    let (avif_out, avif_rep) =
+        sanitize_image_to_vec(&png_bytes, &mut arena, &p_avif).expect("sanitize to avif");
+    assert_eq!(avif_rep.output_format, ImageFormat::Avif);
+    assert!(!avif_out.is_empty());
 
     // 5. Progressive JPEG (SOF2) decode & sanitize
     let prog_jpeg = build_progressive_8x8_gray_jpeg();
@@ -904,4 +903,77 @@ fn truncated_and_corrupted_inputs_return_errors_without_panicking() {
             let _ = sanitize_image_to_vec(&mutated, &mut arena, &policy);
         }
     }
+}
+
+#[test]
+fn pipeline_dispatches_jxl_heic_exr_raw_roundtrip_and_rejects_malformed() {
+    let mut owned = OwnedArena::default_4mib();
+    let mut arena = owned.as_arena();
+    let (w, h) = (4u32, 4u32);
+    let rgba = sample_rgba(w, h, false);
+
+    let mut enc_buf = vec![0u8; 4096];
+    let p_png = SecurityPolicy {
+        output_format: ImageFormat::Png,
+        ..SecurityPolicy::default()
+    };
+
+    // 1. JXL
+    let jxl_len = diam_img_codecs::jxl::encode_jxl(&rgba, w, h, &mut enc_buf).expect("encode jxl");
+    let jxl_bytes = &enc_buf[..jxl_len];
+    assert_eq!(detect_format(jxl_bytes).unwrap(), ImageFormat::Jxl);
+    let jxl_rep = inspect_image(jxl_bytes, &p_png).expect("inspect jxl");
+    assert_eq!((jxl_rep.input_width, jxl_rep.input_height), (w, h));
+    let (out, rep) = sanitize_image_to_vec(jxl_bytes, &mut arena, &p_png).expect("sanitize jxl");
+    assert_eq!(
+        (rep.input_format, rep.output_width, rep.output_height),
+        (ImageFormat::Jxl, w, h)
+    );
+    assert!(!out.is_empty());
+    assert!(inspect_image(&jxl_bytes[..3], &p_png).is_err());
+
+    // 2. HEIC
+    let heic_len =
+        diam_img_codecs::heic::encode_heic_rgba(&rgba, w, h, &mut enc_buf).expect("encode heic");
+    let heic_bytes = &enc_buf[..heic_len];
+    assert_eq!(detect_format(heic_bytes).unwrap(), ImageFormat::Heic);
+    let heic_rep = inspect_image(heic_bytes, &p_png).expect("inspect heic");
+    assert_eq!((heic_rep.input_width, heic_rep.input_height), (w, h));
+    let (out, rep) = sanitize_image_to_vec(heic_bytes, &mut arena, &p_png).expect("sanitize heic");
+    assert_eq!(
+        (rep.input_format, rep.output_width, rep.output_height),
+        (ImageFormat::Heic, w, h)
+    );
+    assert!(!out.is_empty());
+    assert!(inspect_image(&heic_bytes[..12], &p_png).is_err());
+
+    // 3. EXR
+    let exr_len =
+        diam_img_codecs::exr::encode_exr_rgba(&rgba, w, h, &mut enc_buf).expect("encode exr");
+    let exr_bytes = &enc_buf[..exr_len];
+    assert_eq!(detect_format(exr_bytes).unwrap(), ImageFormat::Exr);
+    let exr_rep = inspect_image(exr_bytes, &p_png).expect("inspect exr");
+    assert_eq!((exr_rep.input_width, exr_rep.input_height), (w, h));
+    let (out, rep) = sanitize_image_to_vec(exr_bytes, &mut arena, &p_png).expect("sanitize exr");
+    assert_eq!(
+        (rep.input_format, rep.output_width, rep.output_height),
+        (ImageFormat::Exr, w, h)
+    );
+    assert!(!out.is_empty());
+    assert!(inspect_image(&exr_bytes[..8], &p_png).is_err());
+
+    // 4. RAW (TIFF/DNG)
+    let raw_len =
+        diam_img_codecs::raw::encode_raw_dng_rgba(&rgba, w, h, &mut enc_buf).expect("encode raw");
+    let raw_bytes = &enc_buf[..raw_len];
+    assert_eq!(detect_format(raw_bytes).unwrap(), ImageFormat::Raw);
+    let raw_rep = inspect_image(raw_bytes, &p_png).expect("inspect raw");
+    assert_eq!((raw_rep.input_width, raw_rep.input_height), (w, h));
+    let (out, rep) = sanitize_image_to_vec(raw_bytes, &mut arena, &p_png).expect("sanitize raw");
+    assert_eq!(
+        (rep.input_format, rep.output_width, rep.output_height),
+        (ImageFormat::Raw, w, h)
+    );
+    assert!(!out.is_empty());
+    assert!(inspect_image(&raw_bytes[..8], &p_png).is_err());
 }

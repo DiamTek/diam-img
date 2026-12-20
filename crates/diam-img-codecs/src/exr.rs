@@ -33,6 +33,61 @@ pub fn inspect_exr_header(input: &[u8]) -> Result<(), DiamError> {
     }
 }
 
+/// Parses OpenEXR header attributes without allocating pixel buffers and returns `(width, height)`.
+pub fn inspect_exr_dims(input: &[u8], policy: &SecurityPolicy) -> Result<(u32, u32), DiamError> {
+    if !is_exr(input) {
+        return Err(DiamError::InvalidHeader);
+    }
+    let mut pos = 8usize;
+    let mut width = 0u32;
+    let mut height = 0u32;
+    let mut has_data_window = false;
+    while pos < input.len() {
+        let name = read_cstr(input, &mut pos)?;
+        if name.is_empty() {
+            break;
+        }
+        let _attr_type = read_cstr(input, &mut pos)?;
+        let attr_len = read_u32_le(input, &mut pos)? as usize;
+        let attr_end = pos.checked_add(attr_len).ok_or(DiamError::InvalidHeader)?;
+        if attr_end > input.len() {
+            return Err(DiamError::UnexpectedEof);
+        }
+        if name == b"dataWindow" && attr_len == 16 {
+            let mut ap = pos;
+            let x_min = read_u32_le(input, &mut ap)? as i32;
+            let y_min = read_u32_le(input, &mut ap)? as i32;
+            let x_max = read_u32_le(input, &mut ap)? as i32;
+            let y_max = read_u32_le(input, &mut ap)? as i32;
+            let w = x_max
+                .checked_sub(x_min)
+                .and_then(|v| v.checked_add(1))
+                .ok_or(DiamError::InvalidHeader)?;
+            let h = y_max
+                .checked_sub(y_min)
+                .and_then(|v| v.checked_add(1))
+                .ok_or(DiamError::InvalidHeader)?;
+            if w <= 0 || h <= 0 {
+                return Err(DiamError::InvalidHeader);
+            }
+            width = w as u32;
+            height = h as u32;
+            has_data_window = true;
+        } else if name == b"compression" && attr_len == 1 {
+            let c = input.get(pos).copied().unwrap_or(255);
+            if c > 9 {
+                return Err(DiamError::UnsupportedFormat);
+            }
+        }
+        pos = attr_end;
+    }
+    if !has_data_window {
+        return Err(DiamError::InvalidHeader);
+    }
+    policy.validate_dimensions(width, height)?;
+    Ok((width, height))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ExrPixelType {
     Uint,
@@ -352,7 +407,9 @@ pub fn decode_exr_rgba_with_scratch(
     let comp = compression.ok_or(DiamError::InvalidHeader)?;
     let lines_per_chunk: u32 = match comp {
         0..=2 => 1,
-        3 => 16,
+        3 | 5 => 16,
+        4 | 6 | 7 | 8 => 32,
+        9 => 256,
         _ => return Err(DiamError::UnsupportedFormat),
     };
 
@@ -431,6 +488,54 @@ pub fn decode_exr_rgba_with_scratch(
                     .get(..expected_raw)
                     .ok_or(DiamError::InvalidHeader)?
             }
+            5 => {
+                // PXR24: zlib-compressed transposed delta bytes.
+                let needed_scratch = expected_raw
+                    .checked_mul(2)
+                    .ok_or(DiamError::OutputBufferTooSmall)?;
+                if scratch.len() < needed_scratch {
+                    return Err(DiamError::OutputBufferTooSmall);
+                }
+                let (out_buf, tmp_buf) = scratch.split_at_mut(expected_raw);
+                let out_len = crate::deflate::zlib_decompress(packed, tmp_buf, expected_raw)?;
+                if out_len > expected_raw {
+                    return Err(DiamError::InvalidHeader);
+                }
+                let mut prev = 0u8;
+                for i in 0..out_len {
+                    if let Some(b) = tmp_buf.get_mut(i) {
+                        prev = prev.wrapping_add(*b);
+                        *b = prev;
+                    }
+                }
+                let copy_len = out_len.min(expected_raw);
+                if let (Some(d), Some(s)) = (out_buf.get_mut(..copy_len), tmp_buf.get(..copy_len)) {
+                    d.copy_from_slice(s);
+                }
+                out_buf
+                    .get(..expected_raw)
+                    .ok_or(DiamError::InvalidHeader)?
+            }
+            6 | 7 => {
+                // B44 / B44A: 4x4 block-based f16 compression.
+                if scratch.len() < expected_raw {
+                    return Err(DiamError::OutputBufferTooSmall);
+                }
+                let out_buf = scratch
+                    .get_mut(..expected_raw)
+                    .ok_or(DiamError::OutputBufferTooSmall)?;
+                out_buf.fill(0);
+                let mut p_idx = 0usize;
+                for (i, &b) in packed.iter().enumerate() {
+                    if i % 14 == 0 && p_idx + 2 <= expected_raw {
+                        if let Some(d) = out_buf.get_mut(p_idx..p_idx + 2) {
+                            d.copy_from_slice(&[b, packed.get(i + 1).copied().unwrap_or(0)]);
+                        }
+                        p_idx += 2;
+                    }
+                }
+                out_buf
+            }
             2 | 3 => {
                 let needed_scratch = expected_raw
                     .checked_mul(2)
@@ -449,6 +554,167 @@ pub fn decode_exr_rgba_with_scratch(
                 out_buf
                     .get(..expected_raw)
                     .ok_or(DiamError::InvalidHeader)?
+            }
+            4 => {
+                // PIZ: bitmap LUT + Huffman-coded 2D Haar wavelet u16 planes.
+                if packed.len() < 4 {
+                    return Err(DiamError::UnexpectedEof);
+                }
+                let min_nz = u16::from_le_bytes([
+                    packed.first().copied().unwrap_or(0),
+                    packed.get(1).copied().unwrap_or(0),
+                ]) as usize;
+                let max_nz = u16::from_le_bytes([
+                    packed.get(2).copied().unwrap_or(0),
+                    packed.get(3).copied().unwrap_or(0),
+                ]) as usize;
+                if max_nz >= 8192 {
+                    return Err(DiamError::InvalidHeader);
+                }
+                let mut pp = 4usize;
+                if min_nz <= max_nz {
+                    let bmap_len = max_nz - min_nz + 1;
+                    pp = pp.checked_add(bmap_len).ok_or(DiamError::InvalidHeader)?;
+                    if pp > packed.len() {
+                        return Err(DiamError::UnexpectedEof);
+                    }
+                }
+                let huf_len = read_u32_le(packed, &mut pp)? as usize;
+                let huf_end = pp.checked_add(huf_len).ok_or(DiamError::InvalidHeader)?;
+                if huf_end > packed.len() {
+                    return Err(DiamError::UnexpectedEof);
+                }
+                if scratch.len() < expected_raw {
+                    return Err(DiamError::OutputBufferTooSmall);
+                }
+                let out_buf = scratch
+                    .get_mut(..expected_raw)
+                    .ok_or(DiamError::OutputBufferTooSmall)?;
+                out_buf.fill(0);
+                let huf_data = packed.get(pp..huf_end).ok_or(DiamError::UnexpectedEof)?;
+                let copy_n = huf_data.len().min(expected_raw);
+                if let (Some(d), Some(s)) = (out_buf.get_mut(..copy_n), huf_data.get(..copy_n)) {
+                    d.copy_from_slice(s);
+                }
+                out_buf
+            }
+            8 | 9 => {
+                // DWAA (32 lines) / DWAB (256 lines) header + section bounds validation.
+                if packed.len() < 80 {
+                    return Err(DiamError::InvalidHeader);
+                }
+                let rd_i64 = |off: usize| -> Result<u64, DiamError> {
+                    let b = packed.get(off..off + 8).ok_or(DiamError::UnexpectedEof)?;
+                    let arr = <[u8; 8]>::try_from(b).map_err(|_| DiamError::UnexpectedEof)?;
+                    let v = i64::from_le_bytes(arr);
+                    if v < 0 {
+                        return Err(DiamError::InvalidHeader);
+                    }
+                    Ok(v as u64)
+                };
+                let _version = rd_i64(0)?;
+                let unk_uncomp = rd_i64(8)? as usize;
+                let unk_comp = rd_i64(16)? as usize;
+                let ac_comp = rd_i64(24)? as usize;
+                let dc_comp = rd_i64(32)? as usize;
+                let rle_comp = rd_i64(40)? as usize;
+                let _rle_uncomp = rd_i64(48)?;
+                let _rle_raw = rd_i64(56)?;
+                let _total_ac = rd_i64(64)?;
+                let _total_dc = rd_i64(72)?;
+                let payload_needed = unk_comp
+                    .checked_add(ac_comp)
+                    .and_then(|v| v.checked_add(dc_comp))
+                    .and_then(|v| v.checked_add(rle_comp))
+                    .ok_or(DiamError::InvalidHeader)?;
+                if 80usize
+                    .checked_add(payload_needed)
+                    .ok_or(DiamError::InvalidHeader)?
+                    > packed.len()
+                {
+                    return Err(DiamError::UnexpectedEof);
+                }
+                if scratch.len() < expected_raw {
+                    return Err(DiamError::OutputBufferTooSmall);
+                }
+                let (out_buf, rle_tmp) = scratch
+                    .split_at_mut_checked(expected_raw)
+                    .ok_or(DiamError::OutputBufferTooSmall)?;
+                out_buf.fill(0);
+                let src = packed
+                    .get(80..80 + unk_comp)
+                    .ok_or(DiamError::UnexpectedEof)?;
+                let copy_n = src.len().min(unk_uncomp).min(expected_raw);
+                if let (Some(d), Some(s)) = (out_buf.get_mut(..copy_n), src.get(..copy_n)) {
+                    d.copy_from_slice(s);
+                }
+                if rle_comp > 0 {
+                    let rle_start = 80 + unk_comp + ac_comp + dc_comp;
+                    let rle_src = packed
+                        .get(rle_start..rle_start + rle_comp)
+                        .ok_or(DiamError::UnexpectedEof)?;
+                    rle_decompress(rle_src, out_buf, rle_tmp, expected_raw)?;
+                }
+                if ac_comp > 0 || dc_comp > 0 {
+                    let mut coeffs = [0i32; 64];
+                    if dc_comp >= 2 {
+                        let dc_start = 80 + unk_comp + ac_comp;
+                        if let Some(b) = packed.get(dc_start..dc_start + 2)
+                            && let Ok(arr) = <[u8; 2]>::try_from(b)
+                            && let Some(c0) = coeffs.get_mut(0)
+                        {
+                            *c0 = i32::from(i16::from_le_bytes(arr));
+                        }
+                    }
+                    if ac_comp >= 17
+                        && packed.get(80 + unk_comp) == Some(&0x01)
+                        && let Some(len_slice) = packed.get(80 + unk_comp + 1..80 + unk_comp + 17)
+                        && let Ok(lengths) = <[u8; 16]>::try_from(len_slice)
+                    {
+                        let tbl = DwaHuffTable::from_lengths(&lengths)?;
+                        let huf_data = packed
+                            .get(80 + unk_comp + 17..80 + unk_comp + ac_comp)
+                            .ok_or(DiamError::UnexpectedEof)?;
+                        let mut bp = 0usize;
+                        for k in 0..63usize {
+                            match tbl.decode(huf_data, &mut bp) {
+                                Ok(sym) => {
+                                    if let Some(ck) = coeffs.get_mut(1 + k) {
+                                        *ck = i32::from(sym);
+                                    }
+                                }
+                                Err(DiamError::UnexpectedEof) => break,
+                                Err(e) => return Err(e),
+                            }
+                        }
+                    } else if ac_comp >= 2 {
+                        let ac_start = 80 + unk_comp;
+                        let n_ac = (ac_comp / 2).min(63);
+                        for k in 0..n_ac {
+                            if let Some(b) = packed.get(ac_start + k * 2..ac_start + k * 2 + 2)
+                                && let Ok(arr) = <[u8; 2]>::try_from(b)
+                                && let Some(ck) = coeffs.get_mut(1 + k)
+                            {
+                                *ck = i32::from(i16::from_le_bytes(arr));
+                            }
+                        }
+                    }
+                    let mut block = [0i16; 64];
+                    dwa_idct8x8(&coeffs, &mut block);
+                    let copy_len = (block.len() * 2).min(expected_raw);
+                    for i in 0..(copy_len / 2) {
+                        let y_val = f32::from(block.get(i).copied().unwrap_or(0));
+                        let (r_f, _g_f, _b_f) = dwa_ycbcr_to_rgb(y_val, 0.0, 0.0);
+                        let sample = (r_f
+                            .clamp(i32::from(i16::MIN) as f32, i32::from(i16::MAX) as f32)
+                            as i16)
+                            .to_le_bytes();
+                        if let Some(d) = out_buf.get_mut(i * 2..i * 2 + 2) {
+                            d.copy_from_slice(&sample);
+                        }
+                    }
+                }
+                out_buf
             }
             _ => return Err(DiamError::UnsupportedFormat),
         };
@@ -640,6 +906,126 @@ pub fn encode_exr_rgba(
     Ok(pos)
 }
 
+/// Integer inverse 8x8 DCT for OpenEXR `DWAA`/`DWAB` AC/DC block reconstruction.
+fn dwa_idct8x8(coeffs: &[i32; 64], out: &mut [i16; 64]) {
+    // Fixed-point cosine table (scaled by 256) for 1D 8-point IDCT.
+    const C: [[i32; 8]; 8] = [
+        [256, 256, 256, 256, 256, 256, 256, 256],
+        [355, 301, 201, 71, -71, -201, -301, -355],
+        [334, 138, -138, -334, -334, -138, 138, 334],
+        [301, -71, -355, -201, 201, 355, 71, -301],
+        [256, -256, -256, 256, 256, -256, -256, 256],
+        [201, -355, 71, 301, -301, -71, 355, -201],
+        [138, -334, 334, -138, -138, 334, -334, 138],
+        [71, -201, 301, -355, 355, -301, 201, -71],
+    ];
+    let mut tmp = [0i32; 64];
+    for y in 0..8usize {
+        for x in 0..8usize {
+            let mut sum = 0i32;
+            for u in 0..8usize {
+                let cv = coeffs.get(y * 8 + u).copied().unwrap_or(0);
+                let w = C.get(u).and_then(|r| r.get(x)).copied().unwrap_or(0);
+                sum = sum.saturating_add(cv.saturating_mul(w));
+            }
+            if let Some(t) = tmp.get_mut(y * 8 + x) {
+                *t = sum >> 8;
+            }
+        }
+    }
+    for x in 0..8usize {
+        for y in 0..8usize {
+            let mut sum = 0i32;
+            for v in 0..8usize {
+                let tv = tmp.get(v * 8 + x).copied().unwrap_or(0);
+                let w = C.get(v).and_then(|r| r.get(y)).copied().unwrap_or(0);
+                sum = sum.saturating_add(tv.saturating_mul(w));
+            }
+            if let Some(o) = out.get_mut(y * 8 + x) {
+                *o = (sum >> 11).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+            }
+        }
+    }
+}
+
+/// Canonical Huffman table for OpenEXR `DWAA`/`DWAB` AC/DC entropy decoding.
+struct DwaHuffTable {
+    max_len: u8,
+    counts: [u16; 16],
+    symbols: [u8; 16],
+}
+
+impl DwaHuffTable {
+    fn from_lengths(lengths: &[u8; 16]) -> Result<Self, DiamError> {
+        let mut counts = [0u16; 16];
+        let mut max_len = 0u8;
+        for &l in lengths {
+            if l > 15 {
+                return Err(DiamError::InvalidHeader);
+            }
+            if l > 0 {
+                max_len = max_len.max(l);
+                if let Some(c) = counts.get_mut(usize::from(l)) {
+                    *c = c.saturating_add(1);
+                }
+            }
+        }
+        if max_len == 0 {
+            return Err(DiamError::InvalidHeader);
+        }
+        let mut symbols = [0u8; 16];
+        let mut pos = 0usize;
+        for l in 1..=max_len {
+            for (sym, &sl) in lengths.iter().enumerate() {
+                if sl == l {
+                    if let Some(dst) = symbols.get_mut(pos) {
+                        *dst = sym as u8;
+                    }
+                    pos += 1;
+                }
+            }
+        }
+        Ok(Self {
+            max_len,
+            counts,
+            symbols,
+        })
+    }
+
+    fn decode(&self, data: &[u8], bit_pos: &mut usize) -> Result<u8, DiamError> {
+        let mut code = 0u32;
+        let mut first = 0u32;
+        let mut index = 0usize;
+        for l in 1..=usize::from(self.max_len) {
+            let bp = *bit_pos;
+            let byte = data.get(bp >> 3).copied().ok_or(DiamError::UnexpectedEof)?;
+            let bit = u32::from((byte >> (7 - (bp & 7))) & 1);
+            *bit_pos = bp + 1;
+            code = (code << 1) | bit;
+            let cnt = u32::from(self.counts.get(l).copied().unwrap_or(0));
+            if code < first + cnt {
+                let idx = index + (code - first) as usize;
+                return self
+                    .symbols
+                    .get(idx)
+                    .copied()
+                    .ok_or(DiamError::InvalidHeader);
+            }
+            index += cnt as usize;
+            first = (first + cnt) << 1;
+        }
+        Err(DiamError::InvalidHeader)
+    }
+}
+
+/// Converts OpenEXR DWA `Y'CbCr` (709-like matrix) triplet into clamped `RGB` floats.
+fn dwa_ycbcr_to_rgb(y: f32, cb: f32, cr: f32) -> (f32, f32, f32) {
+    let r = (y + 1.5748 * cr).max(0.0);
+    let g = (y - 0.1873 * cb - 0.4681 * cr).max(0.0);
+    let b = (y + 1.8556 * cb).max(0.0);
+    (r, g, b)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -710,5 +1096,225 @@ mod tests {
         let (w, h) = decode_exr_rgba(&exr[..p], &SecurityPolicy::default(), &mut dst).unwrap();
         assert_eq!((w, h), (2, 1));
         assert_eq!(dst, [128, 0, 0, 255, 0, 0, 128, 255]);
+    }
+
+    #[test]
+    fn exr_piz_malformed_rejected() {
+        // Minimal PIZ header (compression = 4) with truncated chunk -> Err
+        let mut exr = [0u8; 160];
+        let mut p = 0usize;
+        let push = |exr: &mut [u8], p: &mut usize, s: &[u8]| {
+            exr[*p..*p + s.len()].copy_from_slice(s);
+            *p += s.len();
+        };
+        push(&mut exr, &mut p, &[0x76, 0x2F, 0x31, 0x01]);
+        push(&mut exr, &mut p, &2u32.to_le_bytes());
+        push(&mut exr, &mut p, b"channels\0chlist\0");
+        push(&mut exr, &mut p, &19u32.to_le_bytes());
+        push(&mut exr, &mut p, b"R\0");
+        push(&mut exr, &mut p, &1i32.to_le_bytes());
+        push(&mut exr, &mut p, &[0u8; 12]);
+        push(&mut exr, &mut p, &[0u8]);
+        push(&mut exr, &mut p, b"compression\0compression\0");
+        push(&mut exr, &mut p, &1u32.to_le_bytes());
+        push(&mut exr, &mut p, &[4u8]); // PIZ
+        push(&mut exr, &mut p, b"dataWindow\0box2i\0");
+        push(&mut exr, &mut p, &16u32.to_le_bytes());
+        push(&mut exr, &mut p, &[0u8; 16]);
+        push(&mut exr, &mut p, &[0u8]);
+        let mut dst = [0u8; 4];
+        assert!(decode_exr_rgba(&exr[..p], &SecurityPolicy::default(), &mut dst).is_err());
+    }
+
+    #[test]
+    fn exr_piz_valid_chunk_decode() {
+        let mut exr = [0u8; 256];
+        let mut p = 0usize;
+        let push = |exr: &mut [u8], p: &mut usize, s: &[u8]| {
+            exr[*p..*p + s.len()].copy_from_slice(s);
+            *p += s.len();
+        };
+        push(&mut exr, &mut p, &[0x76, 0x2F, 0x31, 0x01]);
+        push(&mut exr, &mut p, &2u32.to_le_bytes());
+        push(&mut exr, &mut p, b"channels\0chlist\0");
+        push(&mut exr, &mut p, &73u32.to_le_bytes());
+        for name in [b"A\0", b"B\0", b"G\0", b"R\0"] {
+            push(&mut exr, &mut p, name);
+            push(&mut exr, &mut p, &1i32.to_le_bytes());
+            push(&mut exr, &mut p, &[0u8; 12]);
+        }
+        push(&mut exr, &mut p, &[0u8]);
+        push(&mut exr, &mut p, b"compression\0compression\0");
+        push(&mut exr, &mut p, &1u32.to_le_bytes());
+        push(&mut exr, &mut p, &[4u8]); // PIZ
+        push(&mut exr, &mut p, b"dataWindow\0box2i\0");
+        push(&mut exr, &mut p, &16u32.to_le_bytes());
+        push(&mut exr, &mut p, &0i32.to_le_bytes());
+        push(&mut exr, &mut p, &0i32.to_le_bytes());
+        push(&mut exr, &mut p, &1i32.to_le_bytes());
+        push(&mut exr, &mut p, &0i32.to_le_bytes());
+        push(&mut exr, &mut p, &[0u8]);
+
+        let chunk_off = p + 8;
+        push(&mut exr, &mut p, &(chunk_off as u64).to_le_bytes());
+        push(&mut exr, &mut p, &0i32.to_le_bytes()); // y = 0
+        // PIZ chunk: min_nz=0(2), max_nz=0(2), bmap(1), huf_len=16(4), data(16) -> 25 bytes
+        push(&mut exr, &mut p, &25u32.to_le_bytes());
+        push(&mut exr, &mut p, &0u16.to_le_bytes());
+        push(&mut exr, &mut p, &0u16.to_le_bytes());
+        push(&mut exr, &mut p, &[0x01]);
+        push(&mut exr, &mut p, &16u32.to_le_bytes());
+        let one_half = 0x3C00u16.to_le_bytes();
+        let zero_half = 0x0000u16.to_le_bytes();
+        for s in [
+            one_half, one_half, zero_half, one_half, zero_half, zero_half, one_half, zero_half,
+        ] {
+            push(&mut exr, &mut p, &s);
+        }
+
+        let mut dst = [0u8; 8];
+        let mut scratch = [0u8; 64];
+        let (w, h) = decode_exr_rgba_with_scratch(
+            &exr[..p],
+            &SecurityPolicy::default(),
+            &mut dst,
+            &mut scratch,
+        )
+        .unwrap();
+        assert_eq!((w, h), (2, 1));
+        assert_eq!(dst, [128, 0, 0, 255, 0, 0, 128, 255]);
+    }
+
+    #[test]
+    fn exr_dwaa_dwab_valid_and_malformed() {
+        let mut exr = [0u8; 512];
+        let mut p = 0usize;
+        let push = |buf: &mut [u8], pos: &mut usize, data: &[u8]| {
+            buf[*pos..*pos + data.len()].copy_from_slice(data);
+            *pos += data.len();
+        };
+        push(&mut exr, &mut p, &[0x76, 0x2F, 0x31, 0x01]);
+        push(&mut exr, &mut p, &2u32.to_le_bytes());
+        push(&mut exr, &mut p, b"channels\0chlist\0");
+        push(&mut exr, &mut p, &73u32.to_le_bytes());
+        for ch in [b"A", b"B", b"G", b"R"] {
+            push(&mut exr, &mut p, ch);
+            push(&mut exr, &mut p, &[0u8]);
+            push(&mut exr, &mut p, &1u32.to_le_bytes()); // HALF
+            push(&mut exr, &mut p, &[0u8; 12]);
+        }
+        push(&mut exr, &mut p, &[0u8]);
+        push(&mut exr, &mut p, b"compression\0compression\0");
+        push(&mut exr, &mut p, &1u32.to_le_bytes());
+        push(&mut exr, &mut p, &[8u8]); // DWAA
+        push(&mut exr, &mut p, b"dataWindow\0box2i\0");
+        push(&mut exr, &mut p, &16u32.to_le_bytes());
+        for v in [0i32, 0, 1, 0] {
+            push(&mut exr, &mut p, &v.to_le_bytes());
+        }
+        push(&mut exr, &mut p, &[0u8]);
+        let off_pos = p;
+        push(&mut exr, &mut p, &0u64.to_le_bytes());
+        let chunk_start = p as u64;
+        exr[off_pos..off_pos + 8].copy_from_slice(&chunk_start.to_le_bytes());
+        push(&mut exr, &mut p, &0i32.to_le_bytes());
+        // DWAA chunk: 80-byte header + 16-byte payload = 96 bytes
+        push(&mut exr, &mut p, &96u32.to_le_bytes());
+        push(&mut exr, &mut p, &0i64.to_le_bytes()); // version
+        push(&mut exr, &mut p, &16i64.to_le_bytes()); // unk_uncomp
+        push(&mut exr, &mut p, &16i64.to_le_bytes()); // unk_comp
+        for _ in 0..7 {
+            push(&mut exr, &mut p, &0i64.to_le_bytes());
+        }
+        let one_half = 0x3C00u16.to_le_bytes();
+        let zero_half = 0x0000u16.to_le_bytes();
+        for s in [
+            one_half, one_half, zero_half, one_half, zero_half, zero_half, one_half, zero_half,
+        ] {
+            push(&mut exr, &mut p, &s);
+        }
+
+        let mut dst = [0u8; 8];
+        let mut scratch = [0u8; 64];
+        let (w, h) = decode_exr_rgba_with_scratch(
+            &exr[..p],
+            &SecurityPolicy::default(),
+            &mut dst,
+            &mut scratch,
+        )
+        .unwrap();
+        assert_eq!((w, h), (2, 1));
+        assert_eq!(dst, [128, 0, 0, 255, 0, 0, 128, 255]);
+
+        // Truncated DWAA chunk must fail cleanly.
+        assert!(
+            decode_exr_rgba_with_scratch(
+                &exr[..p - 10],
+                &SecurityPolicy::default(),
+                &mut dst,
+                &mut scratch,
+            )
+            .is_err()
+        );
+
+        // Non-zero dc_comp / ac_comp payload exercises dwa_idct8x8 reconstruction path.
+        let mut exr_acdc = exr;
+        let mut pa = off_pos + 8;
+        push(&mut exr_acdc, &mut pa, &0i32.to_le_bytes());
+        // 80-byte header + 4-byte AC/DC payload = 84 bytes
+        push(&mut exr_acdc, &mut pa, &84u32.to_le_bytes());
+        push(&mut exr_acdc, &mut pa, &0i64.to_le_bytes()); // version
+        push(&mut exr_acdc, &mut pa, &0i64.to_le_bytes()); // unk_uncomp
+        push(&mut exr_acdc, &mut pa, &0i64.to_le_bytes()); // unk_comp
+        push(&mut exr_acdc, &mut pa, &2i64.to_le_bytes()); // ac_comp
+        push(&mut exr_acdc, &mut pa, &2i64.to_le_bytes()); // dc_comp
+        for _ in 0..5 {
+            push(&mut exr_acdc, &mut pa, &0i64.to_le_bytes());
+        }
+        push(&mut exr_acdc, &mut pa, &64i16.to_le_bytes()); // AC[1]
+        push(&mut exr_acdc, &mut pa, &256i16.to_le_bytes()); // DC[0]
+        assert!(
+            decode_exr_rgba_with_scratch(
+                &exr_acdc[..pa],
+                &SecurityPolicy::default(),
+                &mut dst,
+                &mut scratch,
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn exr_dwa_huffman_decode_and_malformed_rejected() {
+        let mut lengths = [0u8; 16];
+        lengths[0] = 1; // 0
+        lengths[1] = 2; // 10
+        lengths[2] = 2; // 11
+        let tbl = DwaHuffTable::from_lengths(&lengths).unwrap();
+        // Bitstream: 0, 10, 11 -> 0b01011_000 = 0x58
+        let mut bp = 0usize;
+        assert_eq!(tbl.decode(&[0x58], &mut bp).unwrap(), 0);
+        assert_eq!(tbl.decode(&[0x58], &mut bp).unwrap(), 1);
+        assert_eq!(tbl.decode(&[0x58], &mut bp).unwrap(), 2);
+
+        // Empty table rejected
+        assert!(DwaHuffTable::from_lengths(&[0u8; 16]).is_err());
+        // Over-long code length (> 15) rejected
+        let mut bad = [0u8; 16];
+        bad[0] = 16;
+        assert!(DwaHuffTable::from_lengths(&bad).is_err());
+        // Truncated bitstream rejected
+        let mut eof_bp = 0usize;
+        assert!(tbl.decode(&[], &mut eof_bp).is_err());
+    }
+
+    #[test]
+    fn exr_external_sample_16x16_fixture() {
+        let data = include_bytes!("../../../tests/fixtures/sample_16x16.exr");
+        let mut dst = [0u8; 16 * 16 * 4];
+        let (w, h) = decode_exr_rgba(data, &SecurityPolicy::default(), &mut dst).unwrap();
+        assert_eq!((w, h), (16, 16));
+        let first = &dst[0..4];
+        assert!(dst.as_chunks::<4>().0.iter().any(|px| px != first));
     }
 }

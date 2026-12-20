@@ -19,7 +19,12 @@ diam-img clean untrusted.png clean.webp --profile paranoid --json
 
 # Inspect headers and untrusted payload sizes without decoding pixels
 diam-img inspect untrusted.png --json
+
+# Recursively sanitize a directory in parallel
+diam-img batch --in ./uploads --out ./clean
 ```
+
+`batch` recursively scans files matching: `png`, `jpg`, `jpeg`, `webp`, `avif`, `bmp`, `gif`, `ico`, `qoi`, `tga`, `jxl`, `heic`, `heif`, `exr`, `dng`, `raw`.
 
 ## License
 

@@ -10,6 +10,7 @@ Pure-Rust `#![no_std]` core primitives for the `diam-img` image sanitizing trans
 - **Cryptographic Hashing (`Sha256`, `Blake3`):** Zero-dependency `#![no_std]` implementations for audit digests and canonical ICC verification.
 - **Separable SIMD Resampling (`simd`):** Horizontal-first Lanczos-3 and Mitchell-Netravali resampling with runtime AVX2 (`x86_64`), NEON (`aarch64`), and scalar fallback.
 - **Anti-Steganography (`stego`):** Transparent RGB scrubbing, ChaCha20 linear-space micro-perturbation, and sub-pixel micro-resampling.
+- **Formats & Pixel Operations (`policy`, `ops`):** `ImageFormat` covering 13 formats (`WebP`, `Avif`, `Png`, `Jpeg`, `Bmp`, `Gif`, `Ico`, `Qoi`, `Tga`, `Jxl`, `Heic`, `Exr`, `Raw`) and `#![no_std]` pixel transforms (`flip_*`, `rotate_*`, `invert_rgba`, `grayscale_rgba`, `premultiply_alpha_rgba`, `unpremultiply_alpha_rgba`, `crop_rgba`, `alpha_composite_rgba`, `box_blur_rgba`).
 
 ## Usage
 
