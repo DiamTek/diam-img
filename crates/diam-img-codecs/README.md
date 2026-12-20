@@ -9,7 +9,7 @@ Pure-Rust, `#![no_std]`, `#![forbid(unsafe_code)]` streaming image codecs and sa
 - **WebP:** Lossless `VP8L` decoder and encoder (LZ77 + canonical Huffman), plus lossy `VP8` keyframe decode/encode (`encode_vp8_webp`).
 - **AVIF:** ISOBMFF container inspection and 8-bit lossless intra `KEY_FRAME` (`OBU_FRAME = 6`) decode/encode (`av1.rs`; inter/10-bit/CDEF unsupported).
 - **HEIC / HEIF:** ISOBMFF container inspection and intra IDR subset (`IDR_W_RADL = 19`) CABAC decode/encode (`heic.rs`; P/B, Main10, CTU quad-tree, 35-mode angular, SAO/deblocking unsupported).
-- **JPEG XL (JXL):** ISO/IEC 18181-1 single-group Modular lossless (MA tree, WP, 14 predictors, RCT, Palette, Squeeze, ANS with single-symbol fast path, LZ77, dynamic clusters/MA nodes), single-group VarDCT, and legacy Modular/VarDCT round-trip (`jxl.rs`; multi-group JXL returns `DiamError::UnsupportedFormat`).
+- **JPEG XL (JXL):** Under `alloc`, supports full ISO/IEC 18181-1 (`0xFF 0x0A`) decoding for both **multi-group Modular** lossless (bit-exact, `max_delta == 0`: MA tree, WP, 14 predictors, RCT, Palette, Squeeze, ANS, LZ77) and **multi-group VarDCT** (`LfGlobal`, `LfGroup`, `HfGlobal`, `PassGroup` AC entropy decoding, `Dct2..256` / `Hornuss` / `Afv0..3` inverse transforms, Chroma-from-Luma, inverse Gaborish, 3-step Edge-Preserving Filter, and XYB → sRGB), plus legacy Modular/VarDCT round-trip (`jxl.rs`). Under `--no-default-features`, preserves the zero-heap `<= 64×64` subset. `encode_jxl` still emits the internal format ahead of standard ISO Modular encoding.
 - **OpenEXR:** Uncompressed, RLE, ZIPS, ZIP, PIZ, PXR24, and B44/B44A scanline & tiled decode; uncompressed `HALF` RGBA encode.
 - **Camera RAW (CR2/DNG/NEF/ARW):** TIFF/`SOF3` lossless JPEG (`Compression = 7`, `P = 2..=16`) single-strip/multi-strip/tiled/`SubIFDs` DNG + RGGB Bayer demosaicing decode; uncompressed DNG encode (`raw.rs`; compressed NEF/ARW/CR3 unsupported).
 - **Additional Formats:** BMP, GIF (`87a`/`89a` LZW, interlaced), ICO (PNG + 24/32-bit DIB), QOI, TGA, Netpbm (`P1`–`P3`, `P5`–`P6`), TIFF (uncompressed, PackBits, Deflate, JPEG, LZW, tiled), Radiance HDR, DDS (BC1–BC7), KTX2 (BC1–BC7), and SVG (XML security validation and stripping).
@@ -18,7 +18,7 @@ Pure-Rust, `#![no_std]`, `#![forbid(unsafe_code)]` streaming image codecs and sa
 
 Feature flags:
 - `default = ["std"]`: Enables `std` and bounded `ScrubbedVec` buffers capped by `SecurityPolicy` (`max_pixels`, `max_width`, `max_height`) for images exceeding the caller-supplied `Arena` (default `4 MiB`).
-- `alloc`: Enables `#![no_std]` growable buffers (such as `IsoModBuffer` for single-group JXL Modular frames `> 64×64`).
+- `alloc`: Enables `#![no_std]` growable buffers (such as `IsoModBuffer` for multi-group JXL Modular and VarDCT frames `> 64×64`).
 - `--no-default-features`: Zero-`alloc` `#![no_std]` mode using the fixed `<= 64×64` JXL Modular stack fast path; exceeding the arena returns `DiamError::ArenaExhausted`.
 
 Images fitting within the caller-supplied `Arena` execute with zero heap allocations.

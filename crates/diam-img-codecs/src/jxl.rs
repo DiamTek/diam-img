@@ -1163,21 +1163,45 @@ pub fn decode_jxl(
         let fh_slice = cs.get(fh_off..).ok_or(DiamError::UnexpectedEof)?;
         let mut iso_br = LsbBitReader::new(fh_slice);
         let (fh, group_dim) = parse_iso_jxl_frame_header_with_meta(&mut iso_br, &meta)?;
-        let _toc_size = parse_iso_jxl_toc_single(&mut iso_br)?;
-
-        if !iso_jxl_is_single_group(info.width, info.height, group_dim) {
-            return Err(DiamError::UnsupportedFormat);
-        }
+        let toc = parse_iso_jxl_toc(
+            &mut iso_br,
+            info.width,
+            info.height,
+            group_dim,
+            fh.num_passes,
+        )?;
 
         if fh.encoding == 1 {
+            #[cfg(not(feature = "alloc"))]
+            if !iso_jxl_is_single_group(info.width, info.height, group_dim) {
+                return Err(DiamError::UnsupportedFormat);
+            }
             return decode_iso_jxl_modular_frame(
                 &mut iso_br,
+                &toc,
+                fh_slice,
                 info.width,
                 info.height,
                 &meta,
                 group_dim,
                 dst_rgba,
             );
+        }
+
+        if !iso_jxl_is_single_group(info.width, info.height, group_dim) {
+            #[cfg(feature = "alloc")]
+            return decode_iso_jxl_vardct_multigroup(
+                &toc,
+                fh_slice,
+                info.width,
+                info.height,
+                &meta,
+                &fh,
+                group_dim,
+                dst_rgba,
+            );
+            #[cfg(not(feature = "alloc"))]
+            return Err(DiamError::UnsupportedFormat);
         }
         if meta.num_extra > 0 {
             return decode_iso_jxl_vardct_with_alpha(
@@ -1229,7 +1253,7 @@ pub fn decode_jxl(
         let fh_slice = cs.get(fh_off..).ok_or(DiamError::UnexpectedEof)?;
         let mut iso_br = LsbBitReader::new(fh_slice);
         let fh = parse_iso_jxl_frame_header(&mut iso_br)?;
-        let _toc_size = parse_iso_jxl_toc_single(&mut iso_br)?;
+        let _toc = parse_iso_jxl_toc(&mut iso_br, info.width, info.height, 256, fh.num_passes)?;
         let lf = parse_iso_jxl_lf_global(&mut iso_br)?;
         let lg = parse_iso_jxl_lf_group(&mut iso_br, &lf)?;
         let hf = parse_iso_jxl_hf_global(&mut iso_br)?;
@@ -1742,6 +1766,65 @@ pub fn xyb_to_rgba(x: f32, y: f32, b: f32) -> [u8; 4] {
     ]
 }
 
+#[inline]
+fn jxl_log2_f32(x: f32) -> f32 {
+    let bits = x.to_bits();
+    let exp = ((bits >> 23) & 0xFF) as i32 - 127;
+    let m = f32::from_bits((bits & 0x007F_FFFF) | 0x3F80_0000);
+    let t = (m - 1.0) / (m + 1.0);
+    let t2 = t * t;
+    let ln_m = 2.0 * t * (1.0 + t2 * (0.333_333_34 + t2 * (0.2 + t2 * 0.142_857_15)));
+    exp as f32 + ln_m * core::f32::consts::LOG2_E
+}
+
+#[inline]
+fn jxl_exp2_f32(x: f32) -> f32 {
+    let xc = x.clamp(-126.0, 126.0);
+    let xi = if xc >= 0.0 {
+        xc as i32
+    } else {
+        xc as i32 - if xc == (xc as i32) as f32 { 0 } else { 1 }
+    };
+    let xf = xc - xi as f32;
+    let u = xf * core::f32::consts::LN_2;
+    let p =
+        1.0 + u * (1.0 + u * (0.5 + u * (0.166_666_67 + u * (0.041_666_668 + u * 0.008_333_334))));
+    let pow2i = f32::from_bits(((xi + 127) as u32) << 23);
+    pow2i * p
+}
+
+#[inline]
+fn jxl_linear_to_srgb_u8(v: f32) -> u8 {
+    let vc = v.clamp(0.0, 1.0);
+    let srgb = if vc <= 0.003_130_8 {
+        12.92 * vc
+    } else {
+        1.055 * jxl_exp2_f32(jxl_log2_f32(vc) * (1.0 / 2.4)) - 0.055
+    };
+    (srgb.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+}
+
+#[inline]
+fn jxl_xyb_to_srgb_rgba(x: f32, y: f32, b: f32) -> [u8; 4] {
+    const OB: f32 = -0.003_793_073_4;
+    const CBRT_OB: f32 = -0.155_954_2;
+    let g_l = (y + x) - CBRT_OB;
+    let g_m = (y - x) - CBRT_OB;
+    let g_s = b - CBRT_OB;
+    let l = g_l * g_l * g_l + OB;
+    let m = g_m * g_m * g_m + OB;
+    let s = g_s * g_s * g_s + OB;
+    let r_lin = 11.031_567 * l - 9.866_944 * m - 0.164_623 * s;
+    let g_lin = -3.254_147_3 * l + 4.418_770_3 * m - 0.164_623 * s;
+    let b_lin = -3.658_851_4 * l + 2.712_923 * m + 1.945_928_2 * s;
+    [
+        jxl_linear_to_srgb_u8(r_lin),
+        jxl_linear_to_srgb_u8(g_lin),
+        jxl_linear_to_srgb_u8(b_lin),
+        255,
+    ]
+}
+
 /// Fixed-point 8×8 inverse DCT for JXL VarDCT block reconstruction.
 pub fn jxl_idct8x8(coeffs: &[i32; 64], out: &mut [i32; 64]) {
     const C: [[i32; 8]; 8] = [
@@ -1832,11 +1915,10 @@ const JXL_EPF_SHARP_LUT_DEFAULT: [f32; 8] = [
 const JXL_EPF_CHANNEL_SCALE_DEFAULT: [f32; 3] = [40.0, 5.0, 3.5];
 
 /// Parses an ISO/IEC 18181-1 `FrameHeader` (starting at byte-aligned offset after `ImageMetadata`)
-/// and aligns `br` to the next byte boundary before `TOC`.
+/// without trailing `ZeroPadToByte`, so `TOC` begins immediately with `permuted_toc`.
 fn parse_iso_jxl_frame_header(br: &mut LsbBitReader<'_>) -> Result<IsoJxlFrameHeader, DiamError> {
     let all_default = br.read_bits(1)?;
     if all_default == 1 {
-        br.bit_pos = br.bit_pos.next_multiple_of(8);
         return Ok(IsoJxlFrameHeader {
             frame_type: 0,
             encoding: 0,
@@ -1942,7 +2024,6 @@ fn parse_iso_jxl_frame_header(br: &mut LsbBitReader<'_>) -> Result<IsoJxlFrameHe
         let _rf_extensions_sel = br.read_bits(2)?;
     }
     let _extensions_sel = br.read_bits(2)?;
-    br.bit_pos = br.bit_pos.next_multiple_of(8);
     Ok(IsoJxlFrameHeader {
         frame_type,
         encoding,
@@ -1962,15 +2043,289 @@ fn parse_iso_jxl_frame_header(br: &mut LsbBitReader<'_>) -> Result<IsoJxlFrameHe
     })
 }
 
-/// Parses a single-group ISO/IEC 18181-1 `TOC` entry (`U32([10, 14, 22, 30], [0, 1024, 17408, 4_211_712])`).
-fn parse_iso_jxl_toc_single(br: &mut LsbBitReader<'_>) -> Result<u32, DiamError> {
-    let entry_size = br.read_u32_var([10, 14, 22, 30], [0, 1024, 17408, 4_211_712])?;
-    br.bit_pos = br.bit_pos.next_multiple_of(8);
-    let remaining_bytes = br.data.len().saturating_sub(br.bit_pos / 8);
-    if (entry_size as usize) > remaining_bytes {
+const ISO_TOC_INLINE_CAP: usize = 64;
+
+/// Logical section identifier inside an ISO/IEC 18181-1 frame `TOC`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+enum IsoJxlSectionKind {
+    Single,
+    LfGlobal,
+    LfGroup(usize),
+    HfGlobal,
+    PassGroup { pass: usize, group: usize },
+}
+
+/// Parsed ISO/IEC 18181-1 multi-section `TOC` backed by [`IsoModBuffer`].
+///
+/// Maps logical section indices (`LfGlobal`, `LfGroup`, `HfGlobal`, `PassGroup`)
+/// to `(byte_offset, byte_len)` pairs relative to the start of the frame payload
+/// slice passed to `parse_iso_jxl_toc`.
+#[allow(dead_code)]
+struct IsoJxlToc {
+    is_single: bool,
+    num_lf_groups: usize,
+    num_groups: usize,
+    num_passes: usize,
+    num_sections: usize,
+    data_start: usize,
+    total_bytes: usize,
+    sections: IsoModBuffer<(usize, usize), ISO_TOC_INLINE_CAP>,
+}
+
+#[allow(dead_code)]
+impl IsoJxlToc {
+    fn logical_index(&self, kind: IsoJxlSectionKind) -> Option<usize> {
+        match kind {
+            IsoJxlSectionKind::Single => {
+                if self.is_single {
+                    Some(0)
+                } else {
+                    None
+                }
+            }
+            IsoJxlSectionKind::LfGlobal => Some(0),
+            IsoJxlSectionKind::LfGroup(idx) => {
+                if self.is_single {
+                    if idx == 0 { Some(0) } else { None }
+                } else if idx < self.num_lf_groups {
+                    Some(1usize.checked_add(idx)?)
+                } else {
+                    None
+                }
+            }
+            IsoJxlSectionKind::HfGlobal => {
+                if self.is_single {
+                    Some(0)
+                } else {
+                    1usize.checked_add(self.num_lf_groups)
+                }
+            }
+            IsoJxlSectionKind::PassGroup { pass, group } => {
+                if self.is_single {
+                    if pass == 0 && group == 0 {
+                        Some(0)
+                    } else {
+                        None
+                    }
+                } else if pass < self.num_passes && group < self.num_groups {
+                    2usize
+                        .checked_add(self.num_lf_groups)?
+                        .checked_add(pass.checked_mul(self.num_groups)?)?
+                        .checked_add(group)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    fn section_slice<'a>(
+        &self,
+        data: &'a [u8],
+        kind: IsoJxlSectionKind,
+    ) -> Result<&'a [u8], DiamError> {
+        let idx = self.logical_index(kind).ok_or(DiamError::InvalidHeader)?;
+        let &(offset, len) = self.sections.get(idx).ok_or(DiamError::InvalidHeader)?;
+        let start = self
+            .data_start
+            .checked_add(offset)
+            .ok_or(DiamError::InvalidHeader)?;
+        let end = start.checked_add(len).ok_or(DiamError::InvalidHeader)?;
+        data.get(start..end).ok_or(DiamError::UnexpectedEof)
+    }
+
+    fn lf_global<'a>(&self, data: &'a [u8]) -> Result<&'a [u8], DiamError> {
+        self.section_slice(data, IsoJxlSectionKind::LfGlobal)
+    }
+
+    fn lf_group<'a>(&self, data: &'a [u8], idx: usize) -> Result<&'a [u8], DiamError> {
+        self.section_slice(data, IsoJxlSectionKind::LfGroup(idx))
+    }
+
+    fn hf_global<'a>(&self, data: &'a [u8]) -> Result<&'a [u8], DiamError> {
+        self.section_slice(data, IsoJxlSectionKind::HfGlobal)
+    }
+
+    fn pass_group<'a>(
+        &self,
+        data: &'a [u8],
+        pass: usize,
+        group: usize,
+    ) -> Result<&'a [u8], DiamError> {
+        self.section_slice(data, IsoJxlSectionKind::PassGroup { pass, group })
+    }
+
+    fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+}
+
+#[inline]
+fn iso_jxl_ceil_log2_nonzero(x: u32) -> usize {
+    if x == 0 {
+        0
+    } else {
+        (32 - x.leading_zeros()) as usize
+    }
+}
+
+/// Decodes an ISO/IEC 18181-1 Section 10.2 Lehmer permutation of length `size`
+/// using the 8-context [`IsoModDecoder`].
+fn decode_iso_jxl_toc_permutation(
+    br: &mut LsbBitReader<'_>,
+    size: usize,
+) -> Result<IsoModBuffer<usize, ISO_TOC_INLINE_CAP>, DiamError> {
+    let mut dec = IsoModDecoder::parse(br, 8)?;
+    dec.begin(br)?;
+    let size_u32 = u32::try_from(size).map_err(|_| DiamError::InvalidHeader)?;
+    let ctx_end = iso_jxl_ceil_log2_nonzero(size_u32).min(7);
+    let end = dec.read_varint(br, ctx_end)? as usize;
+    if end > size {
         return Err(DiamError::InvalidHeader);
     }
-    Ok(entry_size)
+
+    let mut lehmer = IsoModBuffer::<usize, ISO_TOC_INLINE_CAP>::new(size)?;
+    let mut last = 0u32;
+    for i in 0..end {
+        let ctx = iso_jxl_ceil_log2_nonzero(last).min(7);
+        let val = dec.read_varint(br, ctx)?;
+        let val_usize = val as usize;
+        let rem = size.checked_sub(i).ok_or(DiamError::InvalidHeader)?;
+        if val_usize >= rem {
+            return Err(DiamError::InvalidHeader);
+        }
+        if let Some(slot) = lehmer.get_mut(i) {
+            *slot = val_usize;
+        }
+        last = val;
+    }
+
+    let mut pool = IsoModBuffer::<usize, ISO_TOC_INLINE_CAP>::new(size)?;
+    for i in 0..size {
+        if let Some(slot) = pool.get_mut(i) {
+            *slot = i;
+        }
+    }
+
+    let mut perm = IsoModBuffer::<usize, ISO_TOC_INLINE_CAP>::new(size)?;
+    let mut pool_len = size;
+    for i in 0..size {
+        let idx = *lehmer.get(i).ok_or(DiamError::InvalidHeader)?;
+        if idx >= pool_len {
+            return Err(DiamError::InvalidHeader);
+        }
+        let chosen = *pool.get(idx).ok_or(DiamError::InvalidHeader)?;
+        if let Some(slot) = perm.get_mut(i) {
+            *slot = chosen;
+        }
+        let last_idx = pool_len.saturating_sub(1);
+        for j in idx..last_idx {
+            let next = *pool.get(j + 1).ok_or(DiamError::InvalidHeader)?;
+            if let Some(slot) = pool.get_mut(j) {
+                *slot = next;
+            }
+        }
+        pool_len = last_idx;
+    }
+
+    Ok(perm)
+}
+
+/// Parses an ISO/IEC 18181-1 single- or multi-section `TOC` (including optional
+/// Lehmer permutation) into an [`IsoJxlToc`] backed by [`IsoModBuffer`].
+fn parse_iso_jxl_toc(
+    br: &mut LsbBitReader<'_>,
+    width: u32,
+    height: u32,
+    group_dim: u32,
+    num_passes: u32,
+) -> Result<IsoJxlToc, DiamError> {
+    if width == 0 || height == 0 || group_dim == 0 || num_passes == 0 {
+        return Err(DiamError::InvalidHeader);
+    }
+    let w = width as usize;
+    let h = height as usize;
+    let gdim = group_dim as usize;
+    let passes = num_passes as usize;
+
+    let xsize_groups = w.div_ceil(gdim);
+    let ysize_groups = h.div_ceil(gdim);
+    let num_groups = xsize_groups
+        .checked_mul(ysize_groups)
+        .ok_or(DiamError::InvalidHeader)?;
+
+    let lf_group_dim = gdim.checked_mul(8).ok_or(DiamError::InvalidHeader)?;
+    let xsize_lf_groups = w.div_ceil(lf_group_dim);
+    let ysize_lf_groups = h.div_ceil(lf_group_dim);
+    let num_lf_groups = xsize_lf_groups
+        .checked_mul(ysize_lf_groups)
+        .ok_or(DiamError::InvalidHeader)?;
+
+    let is_single = num_groups == 1 && passes == 1;
+    let num_sections = if is_single {
+        1usize
+    } else {
+        2usize
+            .checked_add(num_lf_groups)
+            .and_then(|v| v.checked_add(num_groups.checked_mul(passes)?))
+            .ok_or(DiamError::InvalidHeader)?
+    };
+
+    let permuted_toc = br.read_bits(1)? == 1;
+    let perm = if permuted_toc {
+        Some(decode_iso_jxl_toc_permutation(br, num_sections)?)
+    } else {
+        None
+    };
+
+    br.bit_pos = br.bit_pos.next_multiple_of(8);
+
+    let mut phys_sizes = IsoModBuffer::<u32, ISO_TOC_INLINE_CAP>::new(num_sections)?;
+    for i in 0..num_sections {
+        let entry_size = br.read_u32_var([10, 14, 22, 30], [0, 1024, 17408, 4_211_712])?;
+        if let Some(slot) = phys_sizes.get_mut(i) {
+            *slot = entry_size;
+        }
+    }
+
+    br.bit_pos = br.bit_pos.next_multiple_of(8);
+    let data_start = br.bit_pos / 8;
+    let remaining_bytes = br.data.len().saturating_sub(data_start);
+
+    let mut sections = IsoModBuffer::<(usize, usize), ISO_TOC_INLINE_CAP>::new(num_sections)?;
+    let mut running_offset = 0usize;
+    for i in 0..num_sections {
+        let len = (*phys_sizes.get(i).ok_or(DiamError::InvalidHeader)?) as usize;
+        let next_offset = running_offset
+            .checked_add(len)
+            .ok_or(DiamError::InvalidHeader)?;
+        if next_offset > remaining_bytes {
+            return Err(DiamError::InvalidHeader);
+        }
+        let logical = if let Some(ref p) = perm {
+            *p.get(i).ok_or(DiamError::InvalidHeader)?
+        } else {
+            i
+        };
+        if let Some(slot) = sections.get_mut(logical) {
+            *slot = (running_offset, len);
+        } else {
+            return Err(DiamError::InvalidHeader);
+        }
+        running_offset = next_offset;
+    }
+
+    Ok(IsoJxlToc {
+        is_single,
+        num_lf_groups,
+        num_groups,
+        num_passes: passes,
+        num_sections,
+        data_start,
+        total_bytes: running_offset,
+        sections,
+    })
 }
 
 /// Decodes an IEEE 754 binary16 (`f16`) bit pattern into `f32` (`#![no_std]`).
@@ -2752,6 +3107,205 @@ fn parse_iso_jxl_lf_global(br: &mut LsbBitReader<'_>) -> Result<IsoJxlLfGlobal, 
         global_ma_config,
         next_byte_offset: br.bit_pos / 8,
     })
+}
+
+#[cfg(feature = "alloc")]
+const ISO_JXL_DEFAULT_BLOCK_CTX_MAP: [u8; 39] = [
+    0, 1, 2, 2, 3, 3, 4, 5, 6, 6, 6, 6, 6, // Y (13 order buckets)
+    7, 8, 9, 9, 10, 11, 12, 13, 14, 14, 14, 14, 14, // X
+    7, 8, 9, 9, 10, 11, 12, 13, 14, 14, 14, 14, 14, // B
+];
+
+#[cfg(feature = "alloc")]
+struct IsoJxlBlockContextMap {
+    lf_thresholds: [[i32; 16]; 3],
+    lf_thresh_len: [usize; 3],
+    qf_thresholds: [u32; 16],
+    qf_thresh_len: usize,
+    ctx_map: IsoModBuffer<u8, 64>,
+    num_block_clusters: usize,
+}
+
+#[cfg(feature = "alloc")]
+impl IsoJxlBlockContextMap {
+    fn parse(br: &mut LsbBitReader<'_>) -> Result<Self, DiamError> {
+        let all_default = br.read_bits(1)? == 1;
+        if all_default {
+            let mut ctx_map = IsoModBuffer::<u8, 64>::new(39)?;
+            for (i, &v) in ISO_JXL_DEFAULT_BLOCK_CTX_MAP.iter().enumerate() {
+                if let Some(s) = ctx_map.get_mut(i) {
+                    *s = v;
+                }
+            }
+            return Ok(Self {
+                lf_thresholds: [[0; 16]; 3],
+                lf_thresh_len: [0; 3],
+                qf_thresholds: [0; 16],
+                qf_thresh_len: 0,
+                ctx_map,
+                num_block_clusters: 15,
+            });
+        }
+        let mut lf_thresholds = [[0i32; 16]; 3];
+        let mut lf_thresh_len = [0usize; 3];
+        for c in 0..3usize {
+            let len = br.read_bits(4)? as usize;
+            if len > 15 {
+                return Err(DiamError::InvalidHeader);
+            }
+            if let Some(ls) = lf_thresh_len.get_mut(c) {
+                *ls = len;
+            }
+            for i in 0..len {
+                let raw = br.read_u32_var([4, 8, 16, 32], [0, 0, 0, 0])?;
+                if let Some(slot) = lf_thresholds.get_mut(c).and_then(|r| r.get_mut(i)) {
+                    *slot = unpack_signed(raw);
+                }
+            }
+        }
+        let qf_thresh_len = br.read_bits(4)? as usize;
+        if qf_thresh_len > 15 {
+            return Err(DiamError::InvalidHeader);
+        }
+        let mut qf_thresholds = [0u32; 16];
+        for i in 0..qf_thresh_len {
+            let v = 1u32.saturating_add(br.read_u32_var([2, 3, 5, 8], [0, 4, 12, 44])?);
+            if let Some(slot) = qf_thresholds.get_mut(i) {
+                *slot = v;
+            }
+        }
+        let bsize = 39usize
+            .checked_mul(qf_thresh_len + 1)
+            .and_then(|v| v.checked_mul(lf_thresh_len[0] + 1))
+            .and_then(|v| v.checked_mul(lf_thresh_len[1] + 1))
+            .and_then(|v| v.checked_mul(lf_thresh_len[2] + 1))
+            .ok_or(DiamError::InvalidHeader)?;
+        if bsize > 65536 {
+            return Err(DiamError::UnsupportedFormat);
+        }
+        let mut ctx_map = IsoModBuffer::<u8, 64>::new(bsize)?;
+        let num_block_clusters = if br.read_bits(1)? == 1 {
+            // Simple context map.
+            let nbits = br.read_bits(2)? as usize;
+            let mut max_c = 0usize;
+            for i in 0..bsize {
+                let c = if nbits > 0 {
+                    br.read_bits(nbits)? as usize
+                } else {
+                    0
+                };
+                if c > max_c {
+                    max_c = c;
+                }
+                if let Some(s) = ctx_map.get_mut(i) {
+                    *s = c as u8;
+                }
+            }
+            max_c + 1
+        } else {
+            let use_mtf = br.read_bits(1)? == 1;
+            let mut dec = IsoModDecoder::parse(br, 1)?;
+            dec.begin(br)?;
+            let mut max_c = 0usize;
+            for i in 0..bsize {
+                let c = dec.read_varint(br, 0)?;
+                if c > 255 {
+                    return Err(DiamError::InvalidHeader);
+                }
+                if usize::from(c as u8) > max_c {
+                    max_c = usize::from(c as u8);
+                }
+                if let Some(s) = ctx_map.get_mut(i) {
+                    *s = c as u8;
+                }
+            }
+            dec.finalize()?;
+            if use_mtf && let Some(slice) = ctx_map.get_mut(..bsize) {
+                inverse_mtf_u8(slice);
+            }
+            max_c + 1
+        };
+        Ok(Self {
+            lf_thresholds,
+            lf_thresh_len,
+            qf_thresholds,
+            qf_thresh_len,
+            ctx_map,
+            num_block_clusters: num_block_clusters.max(1),
+        })
+    }
+
+    fn block_ctx(&self, order_id: usize, plane: usize, qf: u8, lf_dc: [i32; 3]) -> usize {
+        let mut lf_idx = 0usize;
+        let mut lf_idx_mul = 1usize;
+        for c in [0usize, 2, 1] {
+            let len = self.lf_thresh_len.get(c).copied().unwrap_or(0);
+            let val = lf_dc.get(c).copied().unwrap_or(0);
+            let mut bucket = 0usize;
+            for i in 0..len {
+                if val
+                    > self
+                        .lf_thresholds
+                        .get(c)
+                        .and_then(|r| r.get(i))
+                        .copied()
+                        .unwrap_or(0)
+                {
+                    bucket += 1;
+                }
+            }
+            lf_idx = lf_idx * (len + 1) + bucket;
+            lf_idx_mul *= len + 1;
+        }
+        let mut qf_bucket = 0usize;
+        for i in 0..self.qf_thresh_len {
+            if u32::from(qf) > self.qf_thresholds.get(i).copied().unwrap_or(0) {
+                qf_bucket += 1;
+            }
+        }
+        let ch_idx = plane.min(2) * 13 + order_id.min(12);
+        let hf_idx_mul = self.qf_thresh_len + 1;
+        let idx = (ch_idx * hf_idx_mul + qf_bucket) * lf_idx_mul + lf_idx;
+        usize::from(self.ctx_map.get(idx).copied().unwrap_or(0))
+            .min(self.num_block_clusters.saturating_sub(1))
+    }
+
+    #[inline]
+    fn nonzero_ctx(nzeros_pred: u32, block_ctx: usize, num_block_clusters: usize) -> usize {
+        let v = nzeros_pred.min(64) as usize;
+        let bucket = if v < 8 { v } else { 4 + v / 2 };
+        bucket * num_block_clusters + block_ctx
+    }
+
+    #[inline]
+    fn coeff_ctx(
+        nzeros_rem: u32,
+        ac_idx: usize,
+        num_llf: usize,
+        prev_nz: bool,
+        block_ctx: usize,
+        num_block_clusters: usize,
+    ) -> usize {
+        const COEFF_FREQ_CTX: [usize; 64] = [
+            0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 15, 16, 16, 17, 17, 18, 18,
+            19, 19, 20, 20, 21, 21, 22, 22, 23, 23, 23, 23, 24, 24, 24, 24, 25, 25, 25, 25, 26, 26,
+            26, 26, 27, 27, 27, 27, 28, 28, 28, 28, 29, 29, 29, 29, 30, 30, 30, 30,
+        ];
+        const COEFF_NUM_NONZERO_CTX: [usize; 64] = [
+            0, 0, 31, 62, 62, 93, 93, 93, 93, 123, 123, 123, 123, 152, 152, 152, 152, 152, 152,
+            152, 152, 180, 180, 180, 180, 180, 180, 180, 180, 180, 180, 180, 180, 206, 206, 206,
+            206, 206, 206, 206, 206, 206, 206, 206, 206, 206, 206, 206, 206, 206, 206, 206, 206,
+            206, 206, 206, 206, 206, 206, 206, 206, 206, 206, 206,
+        ];
+        let log2_nb = num_llf.max(1).trailing_zeros() as usize;
+        let k_s = ((num_llf + ac_idx) >> log2_nb).min(63);
+        let nz_s =
+            (((nzeros_rem as usize).saturating_add(num_llf.saturating_sub(1))) >> log2_nb).min(63);
+        let freq = COEFF_FREQ_CTX.get(k_s).copied().unwrap_or(30);
+        let nzb = COEFF_NUM_NONZERO_CTX.get(nz_s).copied().unwrap_or(206);
+        let zd_ctx = ((nzb + freq) * 2 + usize::from(prev_nz)).min(457);
+        37 * num_block_clusters + block_ctx * 458 + zd_ctx
+    }
 }
 
 /// Compact `#![no_std]` JPEG XL ANS alias-table histogram (`log_alphabet_size` in `5..=8`).
@@ -5638,7 +6192,6 @@ fn parse_iso_jxl_frame_header_with_meta(
 ) -> Result<(IsoJxlFrameHeader, u32), DiamError> {
     let all_default = br.read_bits(1)? == 1;
     if all_default {
-        br.bit_pos = br.bit_pos.next_multiple_of(8);
         return Ok((
             IsoJxlFrameHeader {
                 frame_type: 0,
@@ -5781,7 +6334,6 @@ fn parse_iso_jxl_frame_header_with_meta(
         skip_iso_jxl_extensions(br)?;
     }
     skip_iso_jxl_extensions(br)?;
-    br.bit_pos = br.bit_pos.next_multiple_of(8);
     Ok((
         IsoJxlFrameHeader {
             frame_type,
@@ -6571,7 +7123,13 @@ impl IsoModDecoder {
     }
 
     fn begin(&mut self, br: &mut LsbBitReader<'_>) -> Result<(), DiamError> {
-        if !self.use_prefix && !self.ans_started {
+        #[cfg(feature = "alloc")]
+        {
+            self.lz77.num_to_copy = 0;
+            self.lz77.num_decoded = 0;
+            self.lz77.copy_pos = 0;
+        }
+        if !self.use_prefix {
             self.ans_state = br.read_bits(32)?;
             self.ans_started = true;
         }
@@ -6714,10 +7272,11 @@ impl IsoModDecoder {
         }
     }
 
-    fn finalize(&self) -> Result<(), DiamError> {
+    fn finalize(&mut self) -> Result<(), DiamError> {
         if !self.use_prefix && self.ans_started && self.ans_state != 0x130000 {
             return Err(DiamError::InvalidHeader);
         }
+        self.ans_started = false;
         Ok(())
     }
 }
@@ -6996,7 +7555,7 @@ impl IsoModArena {
 fn iso_mod_set_default_squeeze(
     channels: &[IsoModChannelInfo],
     num_ch: usize,
-    nb_meta: usize,
+    #[cfg_attr(not(feature = "alloc"), allow(dead_code))] nb_meta: usize,
 ) -> ([IsoModSqueezeParam; 16], usize) {
     let mut out = [IsoModSqueezeParam {
         horizontal: false,
@@ -7659,23 +8218,21 @@ fn decode_iso_mod_channel(
     Ok(())
 }
 
-/// Decodes a single-group ISO/IEC 18181-1 `GlobalModular` stream into `arena`, applying all
-/// inverse transforms (`RCT`, `Palette`, `Squeeze`), and returns the final channel table.
-fn decode_iso_jxl_global_modular(
+struct IsoModHeader {
+    use_global: bool,
+    wp_params: IsoWpParams,
+    transforms: [IsoModTransform; ISO_MAX_MOD_TRANSFORMS],
+    nb_transforms: usize,
+    channels: [IsoModChannelInfo; ISO_MAX_MOD_CHANNELS],
+    num_ch: usize,
+    #[cfg_attr(not(feature = "alloc"), allow(dead_code))]
+    nb_meta: usize,
+}
+
+fn parse_iso_mod_header(
     br: &mut LsbBitReader<'_>,
     initial_dims: &[(usize, usize)],
-    bit_depth: u32,
-    arena: &mut IsoModArena,
-) -> Result<([IsoModChannelInfo; ISO_MAX_MOD_CHANNELS], usize), DiamError> {
-    let global_ma_present = br.read_bits(1)? == 1;
-    let mut global_ma = if global_ma_present {
-        Some(IsoModMaConfig::parse(br)?)
-    } else {
-        None
-    };
-    if initial_dims.is_empty() {
-        return Ok(([IsoModChannelInfo::default(); ISO_MAX_MOD_CHANNELS], 0));
-    }
+) -> Result<IsoModHeader, DiamError> {
     let use_global = br.read_bits(1)? == 1;
     let wp_params = parse_iso_wp_params(br)?;
     let nb_transforms = br.read_u32_var([0, 0, 4, 8], [0, 1, 2, 18])? as usize;
@@ -7825,10 +8382,22 @@ fn decode_iso_jxl_global_modular(
                             let len = ch.width;
                             ch.width = len.div_ceil(2);
                             res.width = len / 2;
+                            if ch.hshift >= 0 {
+                                ch.hshift += 1;
+                            }
+                            if res.hshift >= 0 {
+                                res.hshift += 1;
+                            }
                         } else {
                             let len = ch.height;
                             ch.height = len.div_ceil(2);
                             res.height = len / 2;
+                            if ch.vshift >= 0 {
+                                ch.vshift += 1;
+                            }
+                            if res.vshift >= 0 {
+                                res.vshift += 1;
+                            }
                         }
                         if let Some(dst) = channels.get_mut(ci) {
                             *dst = ch;
@@ -7870,38 +8439,25 @@ fn decode_iso_jxl_global_modular(
             *dst = tr;
         }
     }
-    let mut local_ma = if use_global {
-        None
-    } else {
-        Some(IsoModMaConfig::parse(br)?)
-    };
-    let ma = if use_global {
-        global_ma.as_mut().ok_or(DiamError::InvalidHeader)?
-    } else {
-        local_ma.as_mut().ok_or(DiamError::InvalidHeader)?
-    };
-    for ci in 0..num_ch {
-        let mut ch = channels.get(ci).copied().unwrap_or_default();
-        let len = ch
-            .width
-            .checked_mul(ch.height)
-            .ok_or(DiamError::InvalidHeader)?;
-        ch.offset = arena.alloc(len)?;
-        if let Some(dst) = channels.get_mut(ci) {
-            *dst = ch;
-        }
-    }
-    ma.decoder.begin(br)?;
-    for ci in 0..num_ch {
-        let ch_slice = channels.get(..num_ch).ok_or(DiamError::InvalidHeader)?;
-        decode_iso_mod_channel(br, ma, arena, ch_slice, ci, 0, wp_params)?;
-    }
-    ma.decoder.finalize()?;
-    // Inverse transforms in reverse order.
-    for ti in (0..nb_transforms).rev() {
-        let Some(tr) = transforms.get(ti).copied() else {
-            continue;
-        };
+    Ok(IsoModHeader {
+        use_global,
+        wp_params,
+        transforms,
+        nb_transforms,
+        channels,
+        num_ch,
+        nb_meta,
+    })
+}
+
+fn apply_iso_mod_inverse_transforms(
+    arena: &mut IsoModArena,
+    channels: &mut [IsoModChannelInfo; ISO_MAX_MOD_CHANNELS],
+    num_ch: &mut usize,
+    transforms: &[IsoModTransform],
+    bit_depth: u32,
+) -> Result<(), DiamError> {
+    for &tr in transforms.iter().rev() {
         match tr {
             IsoModTransform::Rct { begin_c, rct_type } => {
                 let c0 = channels.get(begin_c).copied().unwrap_or_default();
@@ -7918,20 +8474,19 @@ fn decode_iso_jxl_global_modular(
                 wp,
             } => {
                 let pal_ch = channels.first().copied().unwrap_or_default();
-                for i in 0..(num_ch - 1) {
+                for i in 0..(*num_ch - 1) {
                     let src = channels.get(i + 1).copied().unwrap_or_default();
                     if let Some(dst) = channels.get_mut(i) {
                         *dst = src;
                     }
                 }
-                num_ch -= 1;
+                *num_ch -= 1;
                 let leader = channels.get(begin_c).copied().unwrap_or_default();
                 let len = leader
                     .width
                     .checked_mul(leader.height)
                     .ok_or(DiamError::InvalidHeader)?;
-                // Make room for unmerged channels right after `begin_c`.
-                for i in (begin_c + 1..num_ch).rev() {
+                for i in (begin_c + 1..*num_ch).rev() {
                     let src = channels.get(i).copied().unwrap_or_default();
                     if let Some(dst) = channels.get_mut(i + num_c - 1) {
                         *dst = src;
@@ -7949,7 +8504,7 @@ fn decode_iso_jxl_global_modular(
                         };
                     }
                 }
-                num_ch += num_c - 1;
+                *num_ch += num_c - 1;
                 if let Some(targets) = channels.get(begin_c..begin_c + num_c) {
                     iso_mod_inverse_palette_with_mask(
                         arena,
@@ -7974,7 +8529,7 @@ fn decode_iso_jxl_global_modular(
                         num_c: 0,
                     });
                     let end = sp.begin_c + sp.num_c;
-                    let res_start = if sp.in_place { end } else { num_ch - sp.num_c };
+                    let res_start = if sp.in_place { end } else { *num_ch - sp.num_c };
                     let mut res_tmp = [IsoModChannelInfo::default(); ISO_MAX_MOD_CHANNELS];
                     for k in 0..sp.num_c {
                         if let Some(dst) = res_tmp.get_mut(k) {
@@ -7982,14 +8537,14 @@ fn decode_iso_jxl_global_modular(
                         }
                     }
                     if sp.in_place {
-                        for k in end..(num_ch - sp.num_c) {
+                        for k in end..(*num_ch - sp.num_c) {
                             let src = channels.get(k + sp.num_c).copied().unwrap_or_default();
                             if let Some(dst) = channels.get_mut(k) {
                                 *dst = src;
                             }
                         }
                     }
-                    num_ch -= sp.num_c;
+                    *num_ch -= sp.num_c;
                     for k in 0..sp.num_c {
                         let avg_ch = channels.get(sp.begin_c + k).copied().unwrap_or_default();
                         let res_ch = res_tmp.get(k).copied().unwrap_or_default();
@@ -8006,7 +8561,128 @@ fn decode_iso_jxl_global_modular(
             }
         }
     }
-    Ok((channels, num_ch))
+    Ok(())
+}
+
+/// Decodes a single-group ISO/IEC 18181-1 `GlobalModular` stream into `arena`, applying all
+/// inverse transforms (`RCT`, `Palette`, `Squeeze`), and returns the final channel table.
+fn decode_iso_jxl_global_modular(
+    br: &mut LsbBitReader<'_>,
+    initial_dims: &[(usize, usize)],
+    bit_depth: u32,
+    arena: &mut IsoModArena,
+) -> Result<([IsoModChannelInfo; ISO_MAX_MOD_CHANNELS], usize), DiamError> {
+    let global_ma_present = br.read_bits(1)? == 1;
+    let mut global_ma = if global_ma_present {
+        Some(IsoModMaConfig::parse(br)?)
+    } else {
+        None
+    };
+    if initial_dims.is_empty() {
+        return Ok(([IsoModChannelInfo::default(); ISO_MAX_MOD_CHANNELS], 0));
+    }
+    let mut hdr = parse_iso_mod_header(br, initial_dims)?;
+    let mut local_ma = if hdr.use_global {
+        None
+    } else {
+        Some(IsoModMaConfig::parse(br)?)
+    };
+    let ma = if hdr.use_global {
+        global_ma.as_mut().ok_or(DiamError::InvalidHeader)?
+    } else {
+        local_ma.as_mut().ok_or(DiamError::InvalidHeader)?
+    };
+    for ci in 0..hdr.num_ch {
+        let mut ch = hdr.channels.get(ci).copied().unwrap_or_default();
+        let len = ch
+            .width
+            .checked_mul(ch.height)
+            .ok_or(DiamError::InvalidHeader)?;
+        ch.offset = arena.alloc(len)?;
+        if let Some(dst) = hdr.channels.get_mut(ci) {
+            *dst = ch;
+        }
+    }
+    ma.decoder.begin(br)?;
+    for ci in 0..hdr.num_ch {
+        let ch_slice = hdr
+            .channels
+            .get(..hdr.num_ch)
+            .ok_or(DiamError::InvalidHeader)?;
+        decode_iso_mod_channel(br, ma, arena, ch_slice, ci, 0, hdr.wp_params)?;
+    }
+    ma.decoder.finalize()?;
+    let tr_slice = hdr
+        .transforms
+        .get(..hdr.nb_transforms)
+        .ok_or(DiamError::InvalidHeader)?;
+    apply_iso_mod_inverse_transforms(
+        arena,
+        &mut hdr.channels,
+        &mut hdr.num_ch,
+        tr_slice,
+        bit_depth,
+    )?;
+    Ok((hdr.channels, hdr.num_ch))
+}
+
+/// Decodes a Modular tile substream (`LfGroup` or `PassGroup`) using an optional shared global MA
+/// config, returning the decoded tile channel table in `tile_arena`.
+#[cfg(feature = "alloc")]
+fn decode_iso_jxl_modular_substream(
+    br: &mut LsbBitReader<'_>,
+    global_ma: Option<&mut IsoModMaConfig>,
+    tile_dims: &[(usize, usize)],
+    bit_depth: u32,
+    stream_id: i32,
+    tile_arena: &mut IsoModArena,
+) -> Result<([IsoModChannelInfo; ISO_MAX_MOD_CHANNELS], usize), DiamError> {
+    if tile_dims.is_empty() {
+        return Ok(([IsoModChannelInfo::default(); ISO_MAX_MOD_CHANNELS], 0));
+    }
+    let mut hdr = parse_iso_mod_header(br, tile_dims)?;
+    let mut local_ma = if hdr.use_global {
+        None
+    } else {
+        Some(IsoModMaConfig::parse(br)?)
+    };
+    let ma = if hdr.use_global {
+        global_ma.ok_or(DiamError::InvalidHeader)?
+    } else {
+        local_ma.as_mut().ok_or(DiamError::InvalidHeader)?
+    };
+    for ci in 0..hdr.num_ch {
+        let mut ch = hdr.channels.get(ci).copied().unwrap_or_default();
+        let len = ch
+            .width
+            .checked_mul(ch.height)
+            .ok_or(DiamError::InvalidHeader)?;
+        ch.offset = tile_arena.alloc(len)?;
+        if let Some(dst) = hdr.channels.get_mut(ci) {
+            *dst = ch;
+        }
+    }
+    ma.decoder.begin(br)?;
+    for ci in 0..hdr.num_ch {
+        let ch_slice = hdr
+            .channels
+            .get(..hdr.num_ch)
+            .ok_or(DiamError::InvalidHeader)?;
+        decode_iso_mod_channel(br, ma, tile_arena, ch_slice, ci, stream_id, hdr.wp_params)?;
+    }
+    ma.decoder.finalize()?;
+    let tr_slice = hdr
+        .transforms
+        .get(..hdr.nb_transforms)
+        .ok_or(DiamError::InvalidHeader)?;
+    apply_iso_mod_inverse_transforms(
+        tile_arena,
+        &mut hdr.channels,
+        &mut hdr.num_ch,
+        tr_slice,
+        bit_depth,
+    )?;
+    Ok((hdr.channels, hdr.num_ch))
 }
 
 fn mod_sample_to_u8(val: i32, bits_per_sample: u32) -> u8 {
@@ -8019,8 +8695,11 @@ fn mod_sample_to_u8(val: i32, bits_per_sample: u32) -> u8 {
     }
 }
 
+#[allow(clippy::too_many_arguments, clippy::large_unopt_stack_frames)]
 fn decode_iso_jxl_modular_frame(
     br: &mut LsbBitReader<'_>,
+    toc: &IsoJxlToc,
+    #[cfg_attr(not(feature = "alloc"), allow(unused_variables))] fh_slice: &[u8],
     width: u32,
     height: u32,
     meta: &IsoJxlImageMetadata,
@@ -8031,25 +8710,15 @@ fn decode_iso_jxl_modular_frame(
     let hi = height as usize;
     let group_size = usize::try_from(group_dim).map_err(|_| DiamError::UnsupportedFormat)?;
 
-    if wi == 0
-        || hi == 0
-        || group_size == 0
-        || wi.div_ceil(group_size) != 1
-        || hi.div_ceil(group_size) != 1
-    {
+    if wi == 0 || hi == 0 || group_size == 0 {
         return Err(DiamError::UnsupportedFormat);
     }
 
     #[cfg(not(feature = "alloc"))]
-    if wi > ISO_MAX_DIM || hi > ISO_MAX_DIM {
+    if !toc.is_single || wi > ISO_MAX_DIM || hi > ISO_MAX_DIM {
         return Err(DiamError::UnsupportedFormat);
     }
-    let _lf_dequant_def = br.read_bits(1)? == 1;
-    if !_lf_dequant_def {
-        for _ in 0..3 {
-            let _ = br.read_bits(16)?;
-        }
-    }
+
     let color_chs = if meta.is_grey && !meta.xyb_encoded {
         1usize
     } else {
@@ -8069,12 +8738,263 @@ fn decode_iso_jxl_modular_frame(
     }
     let total_chs = color_chs + meta.num_extra;
     let mut arena = IsoModArena::new();
-    let (channels, num_ch) = decode_iso_jxl_global_modular(
-        br,
-        dims.get(..total_chs).ok_or(DiamError::InvalidHeader)?,
-        meta.bits_per_sample,
-        &mut arena,
-    )?;
+
+    let (channels, num_ch) = if toc.is_single {
+        if wi.div_ceil(group_size) != 1 || hi.div_ceil(group_size) != 1 {
+            return Err(DiamError::UnsupportedFormat);
+        }
+        let _lf_dequant_def = br.read_bits(1)? == 1;
+        if !_lf_dequant_def {
+            for _ in 0..3 {
+                let _ = br.read_bits(16)?;
+            }
+        }
+        decode_iso_jxl_global_modular(
+            br,
+            dims.get(..total_chs).ok_or(DiamError::InvalidHeader)?,
+            meta.bits_per_sample,
+            &mut arena,
+        )?
+    } else {
+        #[cfg(not(feature = "alloc"))]
+        {
+            return Err(DiamError::UnsupportedFormat);
+        }
+        #[cfg(feature = "alloc")]
+        {
+            let mut lf_br = LsbBitReader::new(toc.lf_global(fh_slice)?);
+            let _lf_dequant_def = lf_br.read_bits(1)? == 1;
+            if !_lf_dequant_def {
+                for _ in 0..3 {
+                    let _ = lf_br.read_bits(16)?;
+                }
+            }
+            let global_ma_present = lf_br.read_bits(1)? == 1;
+            let mut global_ma = if global_ma_present {
+                Some(IsoModMaConfig::parse(&mut lf_br)?)
+            } else {
+                None
+            };
+            let initial_dims = dims.get(..total_chs).ok_or(DiamError::InvalidHeader)?;
+            let mut hdr = parse_iso_mod_header(&mut lf_br, initial_dims)?;
+
+            for ci in 0..hdr.num_ch {
+                let mut ch = hdr.channels.get(ci).copied().unwrap_or_default();
+                let len = ch
+                    .width
+                    .checked_mul(ch.height)
+                    .ok_or(DiamError::InvalidHeader)?;
+                ch.offset = arena.alloc(len)?;
+                if let Some(dst) = hdr.channels.get_mut(ci) {
+                    *dst = ch;
+                }
+            }
+
+            // Decode GlobalModular channels (meta-channels or channels fitting in one group).
+            let mut has_global_ch = false;
+            for ci in 0..hdr.num_ch {
+                let ch = hdr.channels.get(ci).copied().unwrap_or_default();
+                if ci < hdr.nb_meta || (ch.width <= group_size && ch.height <= group_size) {
+                    has_global_ch = true;
+                    break;
+                }
+            }
+            if has_global_ch {
+                let mut local_ma = if hdr.use_global {
+                    None
+                } else {
+                    Some(IsoModMaConfig::parse(&mut lf_br)?)
+                };
+                let ma = if hdr.use_global {
+                    global_ma.as_mut().ok_or(DiamError::InvalidHeader)?
+                } else {
+                    local_ma.as_mut().ok_or(DiamError::InvalidHeader)?
+                };
+                ma.decoder.begin(&mut lf_br)?;
+                for ci in 0..hdr.num_ch {
+                    let ch = hdr.channels.get(ci).copied().unwrap_or_default();
+                    if ci < hdr.nb_meta || (ch.width <= group_size && ch.height <= group_size) {
+                        let ch_slice = hdr
+                            .channels
+                            .get(..hdr.num_ch)
+                            .ok_or(DiamError::InvalidHeader)?;
+                        decode_iso_mod_channel(
+                            &mut lf_br,
+                            ma,
+                            &mut arena,
+                            ch_slice,
+                            ci,
+                            0,
+                            hdr.wp_params,
+                        )?;
+                    }
+                }
+                ma.decoder.finalize()?;
+            }
+
+            // Decode LfGroup channels (hshift >= 3 && vshift >= 3).
+            let lf_dim = group_size.checked_mul(8).ok_or(DiamError::InvalidHeader)?;
+            let num_lf_x = wi.div_ceil(lf_dim);
+            let mut lf_indices = [0usize; ISO_MAX_MOD_CHANNELS];
+            let mut lf_dims = [(0usize, 0usize); ISO_MAX_MOD_CHANNELS];
+            for lf_idx in 0..toc.num_lf_groups {
+                let lgx = lf_idx % num_lf_x;
+                let lgy = lf_idx / num_lf_x;
+                let mut lf_count = 0usize;
+                for ci in hdr.nb_meta..hdr.num_ch {
+                    let ch = hdr.channels.get(ci).copied().unwrap_or_default();
+                    if !(ch.width <= group_size && ch.height <= group_size)
+                        && ch.hshift >= 3
+                        && ch.vshift >= 3
+                    {
+                        let tile_w = lf_dim >> (ch.hshift as usize);
+                        let tile_h = lf_dim >> (ch.vshift as usize);
+                        let x0 = lgx.saturating_mul(tile_w);
+                        let y0 = lgy.saturating_mul(tile_h);
+                        let tw = ch.width.saturating_sub(x0).min(tile_w);
+                        let th = ch.height.saturating_sub(y0).min(tile_h);
+                        if tw > 0 && th > 0 {
+                            if let Some(idx_slot) = lf_indices.get_mut(lf_count) {
+                                *idx_slot = ci;
+                            }
+                            if let Some(dim_slot) = lf_dims.get_mut(lf_count) {
+                                *dim_slot = (tw, th);
+                            }
+                            lf_count += 1;
+                        }
+                    }
+                }
+                if lf_count > 0 {
+                    let mut lg_br = LsbBitReader::new(toc.lf_group(fh_slice, lf_idx)?);
+                    let mut tile_arena = IsoModArena::new();
+                    let (tile_chs, tile_n) = decode_iso_jxl_modular_substream(
+                        &mut lg_br,
+                        global_ma.as_mut(),
+                        lf_dims.get(..lf_count).ok_or(DiamError::InvalidHeader)?,
+                        meta.bits_per_sample,
+                        i32::try_from(1 + lf_idx).map_err(|_| DiamError::InvalidHeader)?,
+                        &mut tile_arena,
+                    )?;
+                    if tile_n < lf_count {
+                        return Err(DiamError::InvalidHeader);
+                    }
+                    for k in 0..lf_count {
+                        let ci = lf_indices.get(k).copied().unwrap_or(0);
+                        let ch = hdr.channels.get(ci).copied().unwrap_or_default();
+                        let tile_ch = tile_chs.get(k).copied().unwrap_or_default();
+                        let tile_w = lf_dim >> (ch.hshift as usize);
+                        let tile_h = lf_dim >> (ch.vshift as usize);
+                        let x0 = lgx.saturating_mul(tile_w);
+                        let y0 = lgy.saturating_mul(tile_h);
+                        for ty in 0..tile_ch.height {
+                            for tx in 0..tile_ch.width {
+                                let val = tile_arena
+                                    .data
+                                    .get(tile_ch.offset + ty * tile_ch.width + tx)
+                                    .copied()
+                                    .unwrap_or(0);
+                                let dst_idx = ch.offset + (y0 + ty) * ch.width + (x0 + tx);
+                                if let Some(slot) = arena.data.get_mut(dst_idx) {
+                                    *slot = val;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Decode PassGroup channels (hshift < 3 || vshift < 3).
+            let num_groups_x = wi.div_ceil(group_size);
+            let mut pg_indices = [0usize; ISO_MAX_MOD_CHANNELS];
+            let mut pg_dims = [(0usize, 0usize); ISO_MAX_MOD_CHANNELS];
+            for pass in 0..toc.num_passes {
+                for group in 0..toc.num_groups {
+                    let gx = group % num_groups_x;
+                    let gy = group / num_groups_x;
+                    let mut pg_count = 0usize;
+                    for ci in hdr.nb_meta..hdr.num_ch {
+                        let ch = hdr.channels.get(ci).copied().unwrap_or_default();
+                        if !(ch.width <= group_size && ch.height <= group_size)
+                            && (ch.hshift < 3 || ch.vshift < 3)
+                        {
+                            let hs = ch.hshift.max(0) as usize;
+                            let vs = ch.vshift.max(0) as usize;
+                            let tile_w = group_size >> hs;
+                            let tile_h = group_size >> vs;
+                            let x0 = gx.saturating_mul(tile_w);
+                            let y0 = gy.saturating_mul(tile_h);
+                            let tw = ch.width.saturating_sub(x0).min(tile_w);
+                            let th = ch.height.saturating_sub(y0).min(tile_h);
+                            if tw > 0 && th > 0 {
+                                if let Some(idx_slot) = pg_indices.get_mut(pg_count) {
+                                    *idx_slot = ci;
+                                }
+                                if let Some(dim_slot) = pg_dims.get_mut(pg_count) {
+                                    *dim_slot = (tw, th);
+                                }
+                                pg_count += 1;
+                            }
+                        }
+                    }
+                    if pg_count > 0 {
+                        let mut pg_br = LsbBitReader::new(toc.pass_group(fh_slice, pass, group)?);
+                        let mut tile_arena = IsoModArena::new();
+                        let stream_id =
+                            i32::try_from(1 + toc.num_lf_groups + pass * toc.num_groups + group)
+                                .map_err(|_| DiamError::InvalidHeader)?;
+                        let (tile_chs, tile_n) = decode_iso_jxl_modular_substream(
+                            &mut pg_br,
+                            global_ma.as_mut(),
+                            pg_dims.get(..pg_count).ok_or(DiamError::InvalidHeader)?,
+                            meta.bits_per_sample,
+                            stream_id,
+                            &mut tile_arena,
+                        )?;
+                        if tile_n < pg_count {
+                            return Err(DiamError::InvalidHeader);
+                        }
+                        for k in 0..pg_count {
+                            let ci = pg_indices.get(k).copied().unwrap_or(0);
+                            let ch = hdr.channels.get(ci).copied().unwrap_or_default();
+                            let tile_ch = tile_chs.get(k).copied().unwrap_or_default();
+                            let hs = ch.hshift.max(0) as usize;
+                            let vs = ch.vshift.max(0) as usize;
+                            let tile_w = group_size >> hs;
+                            let tile_h = group_size >> vs;
+                            let x0 = gx.saturating_mul(tile_w);
+                            let y0 = gy.saturating_mul(tile_h);
+                            for ty in 0..tile_ch.height {
+                                for tx in 0..tile_ch.width {
+                                    let val = tile_arena
+                                        .data
+                                        .get(tile_ch.offset + ty * tile_ch.width + tx)
+                                        .copied()
+                                        .unwrap_or(0);
+                                    let dst_idx = ch.offset + (y0 + ty) * ch.width + (x0 + tx);
+                                    if let Some(slot) = arena.data.get_mut(dst_idx) {
+                                        *slot = val;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let tr_slice = hdr
+                .transforms
+                .get(..hdr.nb_transforms)
+                .ok_or(DiamError::InvalidHeader)?;
+            apply_iso_mod_inverse_transforms(
+                &mut arena,
+                &mut hdr.channels,
+                &mut hdr.num_ch,
+                tr_slice,
+                meta.bits_per_sample,
+            )?;
+            (hdr.channels, hdr.num_ch)
+        }
+    };
     if num_ch < color_chs {
         return Err(DiamError::InvalidHeader);
     }
@@ -8585,11 +9505,11 @@ fn jxl_dct_1d(io: &mut [f32], scratch: &mut [f32], forward: bool) {
 }
 
 fn jxl_dct_2d_rect(buf: &mut [f32], w: usize, h: usize, forward: bool) {
-    if w == 0 || h == 0 || w > 32 || h > 32 {
+    if w == 0 || h == 0 || w > 64 || h > 64 {
         return;
     }
-    let mut row = [0.0_f32; 32];
-    let mut scratch = [0.0_f32; 32];
+    let mut row = [0.0_f32; 64];
+    let mut scratch = [0.0_f32; 64];
     if w > 1 {
         for y in 0..h {
             if let (Some(r), Some(sc)) = (buf.get_mut(y * w..y * w + w), scratch.get_mut(..w)) {
@@ -8616,9 +9536,597 @@ fn jxl_dct_2d_rect(buf: &mut [f32], w: usize, h: usize, forward: bool) {
     }
 }
 
+#[inline]
+fn jxl_scale_f(c: usize, logb: usize) -> f32 {
+    const SCALE_F: [f32; 32] = [
+        1.000_000_0,
+        0.999_604_7,
+        0.998_419_47,
+        0.996_445_83,
+        0.993_686_6,
+        0.990_145_6,
+        0.985_827_8,
+        0.980_739_2,
+        0.974_886_83,
+        0.968_278_8,
+        0.960_924_4,
+        0.952_833_8,
+        0.944_018_1,
+        0.934_489_67,
+        0.924_261_57,
+        0.913_348_1,
+        0.901_764_2,
+        0.889_525_9,
+        0.876_650_1,
+        0.863_154_4,
+        0.849_057_5,
+        0.834_378_6,
+        0.819_137_9,
+        0.803_356_2,
+        0.787_054_9,
+        0.770_256_4,
+        0.752_983_4,
+        0.735_259_3,
+        0.717_108_13,
+        0.698_554_34,
+        0.679_622_8,
+        0.660_339_1,
+    ];
+    let idx = c.checked_shl(logb as u32).unwrap_or(31).min(31);
+    SCALE_F.get(idx).copied().unwrap_or(1.0)
+}
+
+const JXL_AFV_BASIS: [[f32; 16]; 16] = [
+    [0.25; 16],
+    [
+        0.876_902_94,
+        0.220_651_8,
+        -0.101_400_5,
+        -0.101_400_5,
+        0.220_651_8,
+        -0.101_400_5,
+        -0.101_400_5,
+        -0.101_400_5,
+        -0.101_400_5,
+        -0.101_400_5,
+        -0.101_400_5,
+        -0.101_400_5,
+        -0.101_400_5,
+        -0.101_400_5,
+        -0.101_400_5,
+        -0.101_400_5,
+    ],
+    [
+        0.0,
+        0.0,
+        0.406_700_76,
+        0.444_448_17,
+        0.0,
+        0.0,
+        0.195_744,
+        0.292_91,
+        -0.406_700_76,
+        -0.195_744,
+        0.0,
+        0.113_790_74,
+        -0.444_448_17,
+        -0.292_91,
+        -0.113_790_74,
+        0.0,
+    ],
+    [
+        0.0,
+        0.0,
+        -0.212_557_48,
+        0.308_549_7,
+        0.0,
+        0.470_670_22,
+        -0.162_120_52,
+        0.0,
+        -0.212_557_48,
+        -0.162_120_52,
+        -0.470_670_22,
+        -0.146_429_2,
+        0.308_549_7,
+        0.0,
+        -0.146_429_2,
+        0.425_114_96,
+    ],
+    [
+        0.0,
+        -core::f32::consts::FRAC_1_SQRT_2,
+        0.0,
+        0.0,
+        core::f32::consts::FRAC_1_SQRT_2,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+    ],
+    [
+        -0.410_537_75,
+        0.623_548_5,
+        -0.064_350_72,
+        -0.064_350_72,
+        0.623_548_5,
+        -0.064_350_72,
+        -0.064_350_72,
+        -0.064_350_72,
+        -0.064_350_72,
+        -0.064_350_72,
+        -0.064_350_72,
+        -0.064_350_72,
+        -0.064_350_72,
+        -0.064_350_72,
+        -0.064_350_72,
+        -0.064_350_72,
+    ],
+    [
+        0.0,
+        0.0,
+        -0.451_755_67,
+        0.158_545_03,
+        0.0,
+        -0.040_385_15,
+        0.007_418_226,
+        0.393_510_34,
+        -0.451_755_67,
+        0.007_418_226,
+        0.110_741_66,
+        0.082_981_63,
+        0.158_545_03,
+        0.393_510_34,
+        0.082_981_63,
+        -0.451_755_67,
+    ],
+    [
+        0.0,
+        0.0,
+        -0.304_684_76,
+        0.511_261_6,
+        0.0,
+        0.0,
+        -0.290_480_14,
+        -0.065_787_02,
+        0.304_684_76,
+        0.290_480_14,
+        0.0,
+        -0.238_897_74,
+        -0.511_261_6,
+        0.065_787_02,
+        0.238_897_74,
+        0.0,
+    ],
+    [
+        0.0,
+        0.0,
+        0.301_792_95,
+        0.257_923_63,
+        0.0,
+        0.162_723_4,
+        0.095_200_23,
+        0.0,
+        0.301_792_95,
+        0.095_200_23,
+        -0.162_723_4,
+        -0.353_123_84,
+        0.257_923_63,
+        0.0,
+        -0.353_123_84,
+        -0.603_585_9,
+    ],
+    [
+        0.0,
+        0.0,
+        0.408_248_3,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        -0.408_248_3,
+        -0.408_248_3,
+        0.0,
+        0.0,
+        -0.408_248_3,
+        0.0,
+        0.408_248_3,
+        0.408_248_3,
+        0.0,
+    ],
+    [
+        0.0,
+        0.0,
+        0.174_786_7,
+        0.081_261_12,
+        0.0,
+        0.0,
+        -0.367_539_8,
+        -0.307_882_22,
+        -0.174_786_7,
+        0.367_539_8,
+        0.0,
+        0.482_668_9,
+        -0.081_261_12,
+        0.307_882_22,
+        -0.482_668_9,
+        0.0,
+    ],
+    [
+        0.0,
+        0.0,
+        -0.211_056,
+        0.185_671_8,
+        0.0,
+        0.0,
+        0.492_158_6,
+        -0.385_250_15,
+        0.211_056,
+        -0.492_158_6,
+        0.0,
+        0.174_194_13,
+        -0.185_671_8,
+        0.385_250_15,
+        -0.174_194_13,
+        0.0,
+    ],
+    [
+        0.0,
+        0.0,
+        -0.142_660_84,
+        -0.341_644_67,
+        0.0,
+        0.736_749_77,
+        0.246_271_07,
+        -0.085_740_19,
+        -0.142_660_84,
+        0.246_271_07,
+        0.148_833_99,
+        -0.047_686_805,
+        -0.341_644_67,
+        -0.085_740_19,
+        -0.047_686_805,
+        -0.142_660_84,
+    ],
+    [
+        0.0,
+        0.0,
+        -0.138_135_4,
+        0.330_228_27,
+        0.0,
+        0.087_551_15,
+        -0.079_467_06,
+        -0.461_337_5,
+        -0.138_135_4,
+        -0.079_467_06,
+        0.497_246_47,
+        0.125_380_6,
+        0.330_228_27,
+        -0.461_337_5,
+        0.125_380_6,
+        -0.138_135_4,
+    ],
+    [
+        0.0,
+        0.0,
+        -0.174_376_03,
+        0.070_279_07,
+        0.0,
+        -0.292_102_66,
+        0.362_381_73,
+        0.0,
+        -0.174_376_03,
+        0.362_381_73,
+        0.292_102_66,
+        -0.432_660_8,
+        0.070_279_07,
+        0.0,
+        -0.432_660_8,
+        0.348_752_05,
+    ],
+    [
+        0.0,
+        0.0,
+        0.113_549_87,
+        -0.074_175_05,
+        0.0,
+        0.194_028_93,
+        -0.435_190_5,
+        0.219_186_85,
+        0.113_549_87,
+        -0.435_190_5,
+        0.555_044_4,
+        -0.254_682_78,
+        -0.074_175_05,
+        0.219_186_85,
+        -0.254_682_78,
+        0.113_549_87,
+    ],
+];
+
+fn jxl_aux_idct2_in_place(buf: &mut [f32], stride: usize, size: usize) {
+    let half = size / 2;
+    let mut scratch = [0.0_f32; 64];
+    for y in 0..half {
+        for x in 0..half {
+            let c00 = buf.get(y * stride + x).copied().unwrap_or(0.0);
+            let c01 = buf.get(y * stride + x + half).copied().unwrap_or(0.0);
+            let c10 = buf.get((y + half) * stride + x).copied().unwrap_or(0.0);
+            let c11 = buf
+                .get((y + half) * stride + x + half)
+                .copied()
+                .unwrap_or(0.0);
+            if let Some(s) = scratch.get_mut((2 * y) * size + 2 * x) {
+                *s = c00 + c01 + c10 + c11;
+            }
+            if let Some(s) = scratch.get_mut((2 * y) * size + 2 * x + 1) {
+                *s = c00 + c01 - c10 - c11;
+            }
+            if let Some(s) = scratch.get_mut((2 * y + 1) * size + 2 * x) {
+                *s = c00 - c01 + c10 - c11;
+            }
+            if let Some(s) = scratch.get_mut((2 * y + 1) * size + 2 * x + 1) {
+                *s = c00 - c01 - c10 + c11;
+            }
+        }
+    }
+    for y in 0..size {
+        for x in 0..size {
+            let v = scratch.get(y * size + x).copied().unwrap_or(0.0);
+            if let Some(d) = buf.get_mut(y * stride + x) {
+                *d = v;
+            }
+        }
+    }
+}
+
+fn jxl_transform_dct2(buf: &mut [f32]) {
+    jxl_aux_idct2_in_place(buf, 8, 2);
+    jxl_aux_idct2_in_place(buf, 8, 4);
+    jxl_aux_idct2_in_place(buf, 8, 8);
+}
+
+fn jxl_transform_dct4(buf: &mut [f32]) {
+    jxl_aux_idct2_in_place(buf, 8, 2);
+    let mut scratch = [0.0_f32; 64];
+    for y in 0..2usize {
+        for x in 0..2usize {
+            let base = (y * 2 + x) * 16;
+            if let Some(sub) = scratch.get_mut(base..base + 16) {
+                for iy in 0..4usize {
+                    for ix in 0..4usize {
+                        let v = buf
+                            .get((y + iy * 2) * 8 + (x + ix * 2))
+                            .copied()
+                            .unwrap_or(0.0);
+                        if let Some(d) = sub.get_mut(ix * 4 + iy) {
+                            *d = v;
+                        }
+                    }
+                }
+                jxl_dct_2d_rect(sub, 4, 4, false);
+            }
+        }
+    }
+    for y in 0..2usize {
+        for x in 0..2usize {
+            let base = (y * 2 + x) * 16;
+            for iy in 0..4usize {
+                for ix in 0..4usize {
+                    let v = scratch.get(base + iy * 4 + ix).copied().unwrap_or(0.0);
+                    if let Some(d) = buf.get_mut((y * 4 + iy) * 8 + (x * 4 + ix)) {
+                        *d = v;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn jxl_transform_hornuss(buf: &mut [f32]) {
+    jxl_aux_idct2_in_place(buf, 8, 2);
+    let mut scratch = [0.0_f32; 64];
+    for y in 0..2usize {
+        for x in 0..2usize {
+            let base = (y * 2 + x) * 16;
+            if let Some(sub) = scratch.get_mut(base..base + 16) {
+                for iy in 0..4usize {
+                    for ix in 0..4usize {
+                        let v = buf
+                            .get((y + iy * 2) * 8 + (x + ix * 2))
+                            .copied()
+                            .unwrap_or(0.0);
+                        if let Some(d) = sub.get_mut(iy * 4 + ix) {
+                            *d = v;
+                        }
+                    }
+                }
+                let residual_sum: f32 =
+                    sub.get(1..).map(|r| r.iter().copied().sum()).unwrap_or(0.0);
+                let s0 = sub.first().copied().unwrap_or(0.0);
+                let s5 = sub.get(5).copied().unwrap_or(0.0);
+                let avg = s0 - residual_sum / 16.0;
+                if let Some(d) = sub.first_mut() {
+                    *d = s5;
+                }
+                if let Some(d) = sub.get_mut(5) {
+                    *d = 0.0;
+                }
+                for s in sub.iter_mut() {
+                    *s += avg;
+                }
+            }
+        }
+    }
+    for y in 0..2usize {
+        for x in 0..2usize {
+            let base = (y * 2 + x) * 16;
+            for iy in 0..4usize {
+                for ix in 0..4usize {
+                    let v = scratch.get(base + iy * 4 + ix).copied().unwrap_or(0.0);
+                    if let Some(d) = buf.get_mut((y * 4 + iy) * 8 + (x * 4 + ix)) {
+                        *d = v;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn jxl_transform_dct4x8(buf: &mut [f32], tr: bool) {
+    let c0 = buf.first().copied().unwrap_or(0.0);
+    let c1 = buf.get(8).copied().unwrap_or(0.0);
+    if let Some(d) = buf.first_mut() {
+        *d = c0 + c1;
+    }
+    if let Some(d) = buf.get_mut(8) {
+        *d = c0 - c1;
+    }
+    let mut scratch = [0.0_f32; 64];
+    for idx in 0..2usize {
+        let base = idx * 32;
+        if let Some(sub) = scratch.get_mut(base..base + 32) {
+            for iy in 0..4usize {
+                for ix in 0..8usize {
+                    let v = buf.get((iy * 2 + idx) * 8 + ix).copied().unwrap_or(0.0);
+                    if let Some(d) = sub.get_mut(iy * 8 + ix) {
+                        *d = v;
+                    }
+                }
+            }
+            jxl_dct_2d_rect(sub, 8, 4, false);
+        }
+    }
+    if tr {
+        for y in 0..8usize {
+            for x in 0..8usize {
+                let v = scratch.get(y * 8 + x).copied().unwrap_or(0.0);
+                if let Some(d) = buf.get_mut(x * 8 + y) {
+                    *d = v;
+                }
+            }
+        }
+    } else if let Some(dst) = buf.get_mut(..64) {
+        dst.copy_from_slice(&scratch);
+    }
+}
+
+fn jxl_transform_afv(buf: &mut [f32], n: usize) {
+    let flip_x = n % 2;
+    let flip_y = n / 2;
+    let c00 = buf.first().copied().unwrap_or(0.0);
+    let c10 = buf.get(1).copied().unwrap_or(0.0);
+    let c01 = buf.get(8).copied().unwrap_or(0.0);
+    let mut coeff_afv = [0.0_f32; 16];
+    if let Some(d) = coeff_afv.first_mut() {
+        *d = (c00 + c10 + c01) * 4.0;
+    }
+    for idx in 1..16usize {
+        let iy = idx / 4;
+        let ix = idx % 4;
+        let v = buf.get((2 * iy) * 8 + (2 * ix)).copied().unwrap_or(0.0);
+        if let Some(d) = coeff_afv.get_mut(idx) {
+            *d = v;
+        }
+    }
+    let mut samples_afv = [0.0_f32; 16];
+    for (ci, basis) in JXL_AFV_BASIS.iter().enumerate() {
+        let coeff = coeff_afv.get(ci).copied().unwrap_or(0.0);
+        for (si, b) in basis.iter().enumerate() {
+            if let Some(d) = samples_afv.get_mut(si) {
+                *d += coeff * *b;
+            }
+        }
+    }
+    let mut scratch_4x4 = [0.0_f32; 16];
+    if let Some(d) = scratch_4x4.first_mut() {
+        *d = c00 - c10 + c01;
+    }
+    for iy in 0..4usize {
+        for ix in 0..4usize {
+            if (ix | iy) == 0 {
+                continue;
+            }
+            let v = buf.get((2 * iy) * 8 + (2 * ix + 1)).copied().unwrap_or(0.0);
+            if let Some(d) = scratch_4x4.get_mut(ix * 4 + iy) {
+                *d = v;
+            }
+        }
+    }
+    jxl_dct_2d_rect(&mut scratch_4x4, 4, 4, false);
+
+    let mut scratch_4x8 = [0.0_f32; 32];
+    if let Some(d) = scratch_4x8.first_mut() {
+        *d = c00 - c01;
+    }
+    for iy in 0..4usize {
+        for ix in 0..8usize {
+            if (ix | iy) == 0 {
+                continue;
+            }
+            let v = buf.get((2 * iy + 1) * 8 + ix).copied().unwrap_or(0.0);
+            if let Some(d) = scratch_4x8.get_mut(iy * 8 + ix) {
+                *d = v;
+            }
+        }
+    }
+    jxl_dct_2d_rect(&mut scratch_4x8, 8, 4, false);
+
+    for iy in 0..4usize {
+        let afv_y = if flip_y == 0 { iy } else { 3 - iy };
+        for ix in 0..4usize {
+            let afv_x = if flip_x == 0 { ix } else { 3 - ix };
+            let v = samples_afv.get(afv_y * 4 + afv_x).copied().unwrap_or(0.0);
+            if let Some(d) = buf.get_mut((flip_y * 4 + iy) * 8 + (flip_x * 4 + ix)) {
+                *d = v;
+            }
+        }
+    }
+    for iy in 0..4usize {
+        let y = flip_y * 4 + iy;
+        for ix in 0..4usize {
+            let x = (1 - flip_x) * 4 + ix;
+            let v = scratch_4x4.get(iy * 4 + ix).copied().unwrap_or(0.0);
+            if let Some(d) = buf.get_mut(y * 8 + x) {
+                *d = v;
+            }
+        }
+    }
+    for iy in 0..4usize {
+        let y = (1 - flip_y) * 4 + iy;
+        if let (Some(dst), Some(src)) = (
+            buf.get_mut(y * 8..y * 8 + 8),
+            scratch_4x8.get(iy * 8..iy * 8 + 8),
+        ) {
+            dst.copy_from_slice(src);
+        }
+    }
+}
+
+fn jxl_transform_varblock(buf: &mut [f32], vw: usize, vh: usize, dct_select: u8) {
+    match dct_select {
+        1 => jxl_transform_hornuss(buf),
+        2 => jxl_transform_dct2(buf),
+        3 => jxl_transform_dct4(buf),
+        12 => jxl_transform_dct4x8(buf, false),
+        13 => jxl_transform_dct4x8(buf, true),
+        14 => jxl_transform_afv(buf, 0),
+        15 => jxl_transform_afv(buf, 1),
+        16 => jxl_transform_afv(buf, 2),
+        17 => jxl_transform_afv(buf, 3),
+        _ => jxl_dct_2d_rect(buf, vw, vh, false),
+    }
+}
+
 fn jxl_varblock_dims(dct_select: u8) -> Result<(usize, usize), DiamError> {
     Ok(match dct_select {
-        0..=3 | 12 | 13 => (1, 1),
+        0..=3 | 12..=17 => (1, 1),
         4 => (2, 2),
         5 => (4, 4),
         6 => (1, 2),
@@ -8627,12 +10135,21 @@ fn jxl_varblock_dims(dct_select: u8) -> Result<(usize, usize), DiamError> {
         9 => (4, 1),
         10 => (2, 4),
         11 => (4, 2),
+        18 => (8, 8),
+        19 => (4, 8),
+        20 => (8, 4),
+        21 => (16, 16),
+        22 => (8, 16),
+        23 => (16, 8),
+        24 => (32, 32),
+        25 => (16, 32),
+        26 => (32, 16),
         _ => return Err(DiamError::UnsupportedFormat),
     })
 }
 
 fn jxl_varblock_need_transpose(dct_select: u8) -> bool {
-    if matches!(dct_select, 1..=3 | 12 | 13) {
+    if matches!(dct_select, 1..=3 | 12..=17) {
         false
     } else if let Ok((w, h)) = jxl_varblock_dims(dct_select) {
         h >= w
@@ -8725,6 +10242,29 @@ fn jxl_default_dequant_for_type(dct_select: u8, plane: usize, out: &mut [f32]) {
             };
             jxl_build_dct_dequant(p, 8, 8, out);
         }
+        1 => {
+            let p: [f32; 3] = match plane {
+                0 => [280.0, 3_160.0, 3_160.0],
+                1 => [60.0, 864.0, 864.0],
+                _ => [18.0, 200.0, 200.0],
+            };
+            let inv0 = 1.0 / p[0];
+            for d in out.iter_mut().take(64) {
+                *d = inv0;
+            }
+            if let Some(d) = out.first_mut() {
+                *d = 1.0;
+            }
+            if let Some(d) = out.get_mut(1) {
+                *d = 1.0 / p[1];
+            }
+            if let Some(d) = out.get_mut(8) {
+                *d = 1.0 / p[1];
+            }
+            if let Some(d) = out.get_mut(9) {
+                *d = 1.0 / p[2];
+            }
+        }
         2 => {
             let dm = match plane {
                 0 => jxl_dct2_dequant_matrix(&[3840.0, 2560.0, 1280.0, 640.0, 480.0, 300.0]),
@@ -8733,6 +10273,32 @@ fn jxl_default_dequant_for_type(dct_select: u8, plane: usize, out: &mut [f32]) {
             };
             for (d, &s) in out.iter_mut().take(64).zip(dm.iter()) {
                 *d = s;
+            }
+        }
+        3 => {
+            let p: &[f32] = match plane {
+                0 => &[2_200.0, 0.0, 0.0, 0.0],
+                1 => &[392.0, 0.0, 0.0, 0.0],
+                _ => &[112.0, -0.25, -0.25, -0.5],
+            };
+            let mut m4 = [1.0_f32; 16];
+            jxl_build_dct_dequant(p, 4, 4, &mut m4);
+            for y in 0..4usize {
+                for x in 0..4usize {
+                    let v = m4.get(y * 4 + x).copied().unwrap_or(1.0);
+                    if let Some(d) = out.get_mut(y * 16 + x * 2) {
+                        *d = v;
+                    }
+                    if let Some(d) = out.get_mut(y * 16 + x * 2 + 1) {
+                        *d = v;
+                    }
+                    if let Some(d) = out.get_mut((y * 2 + 1) * 8 + x * 2) {
+                        *d = v;
+                    }
+                    if let Some(d) = out.get_mut((y * 2 + 1) * 8 + x * 2 + 1) {
+                        *d = v;
+                    }
+                }
             }
         }
         4 => {
@@ -8864,9 +10430,366 @@ fn jxl_default_dequant_for_type(dct_select: u8, plane: usize, out: &mut [f32]) {
             };
             jxl_build_dct_dequant(p, mw, mh, out);
         }
+        12 | 13 => {
+            let p: &[f32] = match plane {
+                0 => &[2_198.050_5, -0.962_696_25, -0.761_942_5, -0.655_114_05],
+                1 => &[764.365_54, -0.926_302, -0.967_523, -0.278_452_9],
+                _ => &[527.107_54, -1.459_438_6, -1.450_082_1, -1.584_372_3],
+            };
+            let mut m48 = [1.0_f32; 32];
+            jxl_build_dct_dequant(p, 8, 4, &mut m48);
+            for y in 0..4usize {
+                if let Some(src) = m48.get(y * 8..y * 8 + 8) {
+                    if let Some(dst) = out.get_mut((2 * y) * 8..(2 * y) * 8 + 8) {
+                        dst.copy_from_slice(src);
+                    }
+                    if let Some(dst) = out.get_mut((2 * y + 1) * 8..(2 * y + 1) * 8 + 8) {
+                        dst.copy_from_slice(src);
+                    }
+                }
+            }
+        }
+        14..=17 => {
+            const FREQS: [f32; 16] = [
+                0.0,
+                0.0,
+                0.851_777_9,
+                5.377_784_3,
+                0.0,
+                0.0,
+                4.734_748,
+                5.449_245_5,
+                1.659_827,
+                4.0,
+                7.275_749,
+                10.423_227,
+                2.662_932_4,
+                7.630_657_7,
+                8.962_389,
+                12.971_662,
+            ];
+            let freq_lo = FREQS[2];
+            let freq_hi = FREQS[15];
+            let p48: &[f32] = match plane {
+                0 => &[2_198.050_5, -0.962_696_25, -0.761_942_5, -0.655_114_05],
+                1 => &[764.365_54, -0.926_302, -0.967_523, -0.278_452_9],
+                _ => &[527.107_54, -1.459_438_6, -1.450_082_1, -1.584_372_3],
+            };
+            let p4: &[f32] = match plane {
+                0 => &[2_200.0, 0.0, 0.0, 0.0],
+                1 => &[392.0, 0.0, 0.0, 0.0],
+                _ => &[112.0, -0.25, -0.25, -0.5],
+            };
+            let params: [f32; 9] = match plane {
+                0 => [3_072.0, 3_072.0, 256.0, 256.0, 256.0, 414.0, 0.0, 0.0, 0.0],
+                1 => [1_024.0, 1_024.0, 50.0, 50.0, 50.0, 58.0, 0.0, 0.0, 0.0],
+                _ => [384.0, 384.0, 12.0, 12.0, 12.0, 22.0, -0.25, -0.25, -0.25],
+            };
+            let mut m48 = [1.0_f32; 32];
+            jxl_build_dct_dequant(p48, 8, 4, &mut m48);
+            let mut m4 = [1.0_f32; 16];
+            jxl_build_dct_dequant(p4, 4, 4, &mut m4);
+            let mut bands = [params[5], 0.0, 0.0, 0.0];
+            let mut prev = params[5];
+            for i in 0..3usize {
+                let x = params.get(6 + i).copied().unwrap_or(0.0);
+                let mult = if x > 0.0 { 1.0 + x } else { 1.0 / (1.0 - x) };
+                prev *= mult;
+                if let Some(b) = bands.get_mut(1 + i) {
+                    *b = prev;
+                }
+            }
+            for y in 0..4usize {
+                for x in 0..4usize {
+                    let v = match (x, y) {
+                        (0, 0) => 1.0,
+                        (0, 1) => 1.0 / params[2],
+                        (1, 0) => 1.0 / params[3],
+                        (1, 1) => 1.0 / params[4],
+                        _ => {
+                            let f = FREQS.get(y * 4 + x).copied().unwrap_or(freq_lo);
+                            let pos = (f - freq_lo).max(0.0);
+                            let max_d = freq_hi - freq_lo + 1e-6;
+                            let scaled = (pos * 3.0 / max_d).clamp(0.0, 3.0 - 1e-6);
+                            let si = (scaled as usize).min(2);
+                            let frac = scaled - si as f32;
+                            let a = bands.get(si).copied().unwrap_or(1.0);
+                            let b = bands.get(si + 1).copied().unwrap_or(a);
+                            let w = a * jxl_no_std_powf(b / a, frac);
+                            1.0 / w.max(1e-8)
+                        }
+                    };
+                    if let Some(d) = out.get_mut(16 * y + 2 * x) {
+                        *d = v;
+                    }
+                    let v4 = if x == 0 && y == 0 {
+                        1.0 / params[1]
+                    } else {
+                        m4.get(y * 4 + x).copied().unwrap_or(1.0)
+                    };
+                    if let Some(d) = out.get_mut(16 * y + 2 * x + 1) {
+                        *d = v4;
+                    }
+                }
+            }
+            for y in 0..4usize {
+                for x in 0..8usize {
+                    let v8 = if x == 0 && y == 0 {
+                        1.0 / params[0]
+                    } else {
+                        m48.get(y * 8 + x).copied().unwrap_or(1.0)
+                    };
+                    if let Some(d) = out.get_mut((2 * y + 1) * 8 + x) {
+                        *d = v8;
+                    }
+                }
+            }
+        }
+        18..=26 => {
+            let (base0, base1, base2) = match dct_select {
+                18 => (23_966.166, 8_380.191, 4_493.024),
+                19 | 20 => (15_358.898, 5_597.360_4, 2_919.961_7),
+                21 => (47_932.332, 16_760.383, 8_986.048),
+                22 | 23 => (30_717.797, 11_194.721, 5_839.923_3),
+                24 => (95_864.664, 33_520.766, 17_972.096),
+                _ => (61_435.594, 24_209.441, 12_979.847),
+            };
+            let p: [f32; 8] = match plane {
+                0 => [
+                    base0,
+                    -1.025,
+                    -0.78,
+                    -0.650_12,
+                    -0.190_415_74,
+                    -0.208_193_96,
+                    -0.421_064,
+                    -0.327_338_46,
+                ],
+                1 => [
+                    base1,
+                    -0.304_195_82,
+                    -0.363_303_63,
+                    -0.356_603_8,
+                    -0.344_307_45,
+                    -0.336_995_93,
+                    -0.301_808_66,
+                    -0.273_216_84,
+                ],
+                _ => [base2, -1.2, -1.2, -0.8, -0.7, -0.7, -0.4, -0.5],
+            };
+            jxl_build_dct_dequant(&p, mw, mh, out);
+        }
         _ => {
             for d in out.iter_mut() {
                 *d = 1.0;
+            }
+        }
+    }
+}
+
+#[cfg(feature = "alloc")]
+fn jxl_apply_gabor_slice(
+    xyb: &mut [alloc::vec::Vec<f32>; 3],
+    pw: usize,
+    wi: usize,
+    hi: usize,
+    weights: [[f32; 2]; 3],
+) {
+    let mut tmp = alloc::vec![0.0_f32; pw * hi];
+    for p in 0..3usize {
+        let w = weights.get(p).copied().unwrap_or([0.0, 0.0]);
+        let norm = 1.0_f32 / (1.0_f32 + 4.0_f32 * (w[0] + w[1]));
+        let Some(plane) = xyb.get(p) else {
+            continue;
+        };
+        for y in 0..hi {
+            let ym = jxl_mirror(y as isize - 1, hi);
+            let yp = jxl_mirror(y as isize + 1, hi);
+            for x in 0..wi {
+                let xm = jxl_mirror(x as isize - 1, wi);
+                let xp = jxl_mirror(x as isize + 1, wi);
+                let c = plane.get(y * pw + x).copied().unwrap_or(0.0);
+                let cross = plane.get(ym * pw + x).copied().unwrap_or(0.0)
+                    + plane.get(yp * pw + x).copied().unwrap_or(0.0)
+                    + plane.get(y * pw + xm).copied().unwrap_or(0.0)
+                    + plane.get(y * pw + xp).copied().unwrap_or(0.0);
+                let diag = plane.get(ym * pw + xm).copied().unwrap_or(0.0)
+                    + plane.get(ym * pw + xp).copied().unwrap_or(0.0)
+                    + plane.get(yp * pw + xm).copied().unwrap_or(0.0)
+                    + plane.get(yp * pw + xp).copied().unwrap_or(0.0);
+                if let Some(d) = tmp.get_mut(y * pw + x) {
+                    *d = (c + w[0] * cross + w[1] * diag) * norm;
+                }
+            }
+        }
+        if let Some(dst) = xyb.get_mut(p) {
+            for y in 0..hi {
+                let start = y * pw;
+                if let (Some(d), Some(s)) =
+                    (dst.get_mut(start..start + wi), tmp.get(start..start + wi))
+                {
+                    d.copy_from_slice(s);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "alloc")]
+fn jxl_apply_epf_slice(
+    xyb: &mut [alloc::vec::Vec<f32>; 3],
+    pw: usize,
+    wi: usize,
+    hi: usize,
+    bw: usize,
+    epf_sigma: &[f32],
+    fh: &IsoJxlFrameHeader,
+) {
+    const NEG_INV_SIGMA_SCALE: f32 = 6.6 * (core::f32::consts::FRAC_1_SQRT_2 - 1.0);
+    const EPF_KERNEL_0: [(isize, isize); 12] = [
+        (0, -2),
+        (-1, -1),
+        (0, -1),
+        (1, -1),
+        (-2, 0),
+        (-1, 0),
+        (1, 0),
+        (2, 0),
+        (-1, 1),
+        (0, 1),
+        (1, 1),
+        (0, 2),
+    ];
+    const EPF_KERNEL_12: [(isize, isize); 4] = [(0, -1), (0, 1), (-1, 0), (1, 0)];
+    const EPF_DIST_0: [(isize, isize); 5] = [(0, -1), (1, 0), (0, 0), (-1, 0), (0, 1)];
+    const EPF_DIST_1: [(isize, isize); 5] = [(0, -1), (0, 0), (0, 1), (-1, 0), (1, 0)];
+    const EPF_DIST_2: [(isize, isize); 1] = [(0, 0)];
+
+    let steps: &[u8] = match fh.epf_iters {
+        3 => &[0u8, 1, 2],
+        2 => &[1u8, 2],
+        1 => &[1u8],
+        _ => return,
+    };
+
+    let mut out = [
+        alloc::vec![0.0_f32; pw * hi],
+        alloc::vec![0.0_f32; pw * hi],
+        alloc::vec![0.0_f32; pw * hi],
+    ];
+    for &step in steps {
+        let kernel_offsets: &[(isize, isize)] = if step == 0 {
+            &EPF_KERNEL_0
+        } else {
+            &EPF_KERNEL_12
+        };
+        let dist_offsets: &[(isize, isize)] = match step {
+            0 => &EPF_DIST_0,
+            1 => &EPF_DIST_1,
+            _ => &EPF_DIST_2,
+        };
+        let step_multiplier = match step {
+            0 => fh.epf_sigma_pass0_scale,
+            2 => fh.epf_sigma_pass2_scale,
+            _ => 1.0_f32,
+        };
+        for y in 0..hi {
+            let is_y_border = (y + 1) & 0b110 == 0;
+            for x in 0..wi {
+                let bi = (y / 8) * bw + (x / 8);
+                let sigma_val = epf_sigma.get(bi).copied().unwrap_or(0.0);
+                let base_idx = y * pw + x;
+                if sigma_val < 0.3_f32 {
+                    for p in 0..3usize {
+                        let v = xyb
+                            .get(p)
+                            .and_then(|pl| pl.get(base_idx))
+                            .copied()
+                            .unwrap_or(0.0);
+                        if let Some(d) = out.get_mut(p).and_then(|pl| pl.get_mut(base_idx)) {
+                            *d = v;
+                        }
+                    }
+                    continue;
+                }
+                let border = is_y_border || x & 7 == 0 || x & 7 == 7;
+                let sm = if border {
+                    step_multiplier * fh.epf_sigma_border_sad_mul
+                } else {
+                    step_multiplier
+                };
+                let neg_inv_sigma = NEG_INV_SIGMA_SCALE / sigma_val * sm;
+                let mut sum_w = 1.0_f32;
+                let mut acc = [
+                    xyb.first()
+                        .and_then(|pl| pl.get(base_idx))
+                        .copied()
+                        .unwrap_or(0.0),
+                    xyb.get(1)
+                        .and_then(|pl| pl.get(base_idx))
+                        .copied()
+                        .unwrap_or(0.0),
+                    xyb.get(2)
+                        .and_then(|pl| pl.get(base_idx))
+                        .copied()
+                        .unwrap_or(0.0),
+                ];
+                for &(kx, ky) in kernel_offsets {
+                    let mut dist = 0.0_f32;
+                    for p in 0..3usize {
+                        let scale = fh.epf_channel_scale.get(p).copied().unwrap_or(1.0);
+                        let mut sad = 0.0_f32;
+                        for &(ix, iy) in dist_offsets {
+                            let kny = jxl_mirror(y as isize + ky + iy, hi);
+                            let knx = jxl_mirror(x as isize + kx + ix, wi);
+                            let bny = jxl_mirror(y as isize + iy, hi);
+                            let bnx = jxl_mirror(x as isize + ix, wi);
+                            let c0 = xyb
+                                .get(p)
+                                .and_then(|pl| pl.get(kny * pw + knx))
+                                .copied()
+                                .unwrap_or(0.0);
+                            let c1 = xyb
+                                .get(p)
+                                .and_then(|pl| pl.get(bny * pw + bnx))
+                                .copied()
+                                .unwrap_or(0.0);
+                            sad += (c0 - c1).abs();
+                        }
+                        dist += scale * sad;
+                    }
+                    let wt = (1.0_f32 + dist * neg_inv_sigma).max(0.0_f32);
+                    sum_w += wt;
+                    let ny = jxl_mirror(y as isize + ky, hi);
+                    let nx = jxl_mirror(x as isize + kx, wi);
+                    let nidx = ny * pw + nx;
+                    for (p, acc_p) in acc.iter_mut().enumerate() {
+                        *acc_p += wt
+                            * xyb
+                                .get(p)
+                                .and_then(|pl| pl.get(nidx))
+                                .copied()
+                                .unwrap_or(0.0);
+                    }
+                }
+                let inv_w = 1.0_f32 / sum_w;
+                for (p, &acc_p) in acc.iter().enumerate() {
+                    if let Some(d) = out.get_mut(p).and_then(|pl| pl.get_mut(base_idx)) {
+                        *d = acc_p * inv_w;
+                    }
+                }
+            }
+        }
+        for p in 0..3usize {
+            if let (Some(dst), Some(src)) = (xyb.get_mut(p), out.get(p)) {
+                for y in 0..hi {
+                    let start = y * pw;
+                    if let (Some(d), Some(s)) =
+                        (dst.get_mut(start..start + wi), src.get(start..start + wi))
+                    {
+                        d.copy_from_slice(s);
+                    }
+                }
             }
         }
     }
@@ -9524,6 +11447,788 @@ fn decode_iso_jxl_vardct_general(
     Ok((width, height))
 }
 
+#[cfg(feature = "alloc")]
+#[allow(clippy::too_many_arguments, clippy::large_unopt_stack_frames)]
+fn decode_iso_jxl_vardct_multigroup(
+    toc: &IsoJxlToc,
+    fh_slice: &[u8],
+    width: u32,
+    height: u32,
+    meta: &IsoJxlImageMetadata,
+    fh: &IsoJxlFrameHeader,
+    group_dim: u32,
+    dst_rgba: &mut [u8],
+) -> Result<(u32, u32), DiamError> {
+    let wi = width as usize;
+    let hi = height as usize;
+    let gdim = usize::try_from(group_dim).map_err(|_| DiamError::UnsupportedFormat)?;
+    if wi == 0 || hi == 0 || gdim == 0 {
+        return Err(DiamError::UnsupportedFormat);
+    }
+    let bw = wi.div_ceil(8);
+    let bh = hi.div_ceil(8);
+    let pw = bw.checked_mul(8).ok_or(DiamError::InvalidHeader)?;
+    let ph = bh.checked_mul(8).ok_or(DiamError::InvalidHeader)?;
+    let num_cells = bw.checked_mul(bh).ok_or(DiamError::InvalidHeader)?;
+    let required = wi
+        .checked_mul(hi)
+        .and_then(|v| v.checked_mul(4))
+        .ok_or(DiamError::InvalidHeader)?;
+    if dst_rgba.len() < required {
+        return Err(DiamError::OutputBufferTooSmall);
+    }
+
+    // 1. LfGlobal
+    let mut lf_br = LsbBitReader::new(toc.lf_global(fh_slice)?);
+    let all_default_dequant = lf_br.read_bits(1)? == 1;
+    let (m_x_lf, m_y_lf, m_b_lf) = if !all_default_dequant {
+        (
+            f16_bits_to_f32(lf_br.read_bits(16)? as u16),
+            f16_bits_to_f32(lf_br.read_bits(16)? as u16),
+            f16_bits_to_f32(lf_br.read_bits(16)? as u16),
+        )
+    } else {
+        (1.0_f32 / 32.0, 1.0_f32 / 4.0, 1.0_f32 / 2.0)
+    };
+    let global_scale = lf_br.read_u32_var([11, 11, 12, 16], [1, 2049, 4097, 8193])? as u16;
+    let quant_dc = lf_br.read_u32_var([0, 5, 8, 16], [16, 1, 1, 1])? as u16;
+    let bcm = IsoJxlBlockContextMap::parse(&mut lf_br)?;
+    let all_default_corr = lf_br.read_bits(1)? == 1;
+    let (colour_factor, ytox, ytob, x_factor_lf, b_factor_lf) = if !all_default_corr {
+        let cf = lf_br.read_u32_var([0, 0, 8, 16], [84, 256, 2, 258])?;
+        let base_x = lf_br.read_bits(16)? as u16;
+        let base_b = lf_br.read_bits(16)? as u16;
+        let xf = lf_br.read_bits(8)? as u8;
+        let bf = lf_br.read_bits(8)? as u8;
+        (
+            cf.max(1),
+            f16_bits_to_f32(base_x),
+            f16_bits_to_f32(base_b),
+            xf,
+            bf,
+        )
+    } else {
+        (84, 0.0, 1.0, 128, 128)
+    };
+    let global_ma_present = lf_br.read_bits(1)? == 1;
+    let mut global_ma = if global_ma_present {
+        Some(IsoModMaConfig::parse(&mut lf_br)?)
+    } else {
+        None
+    };
+
+    // 2. LfGroups (DC + HfMetadata)
+    let lf_group_dim = gdim.checked_mul(8).ok_or(DiamError::InvalidHeader)?;
+    let lf_bw = lf_group_dim / 8;
+    let num_lf_x = wi.div_ceil(lf_group_dim);
+    let mut dc_grid = [
+        alloc::vec![0i32; num_cells],
+        alloc::vec![0i32; num_cells],
+        alloc::vec![0i32; num_cells],
+    ];
+    let mut extra_prec = alloc::vec![0u8; toc.num_lf_groups.max(1)];
+    let mut quant_field = alloc::vec![1u8; num_cells];
+    let mut epf_sharpness = alloc::vec![0u8; num_cells];
+    let cfl_w = bw.div_ceil(8);
+    let cfl_h = bh.div_ceil(8);
+    let mut x_from_y_grid = alloc::vec![0i32; cfl_w * cfl_h];
+    let mut b_from_y_grid = alloc::vec![0i32; cfl_w * cfl_h];
+    let mut varblocks = alloc::vec::Vec::<IsoVarblockEntry>::new();
+
+    for lf_idx in 0..toc.num_lf_groups {
+        let lgx = lf_idx % num_lf_x;
+        let lgy = lf_idx / num_lf_x;
+        let bx0 = lgx.saturating_mul(lf_bw);
+        let by0 = lgy.saturating_mul(lf_bw);
+        let l_bw = bw.saturating_sub(bx0).min(lf_bw);
+        let l_bh = bh.saturating_sub(by0).min(lf_bw);
+        if l_bw == 0 || l_bh == 0 {
+            continue;
+        }
+        let mut lg_br = LsbBitReader::new(toc.lf_group(fh_slice, lf_idx)?);
+        let ep = lg_br.read_bits(2)? as u8;
+        if let Some(s) = extra_prec.get_mut(lf_idx) {
+            *s = ep;
+        }
+        // DC channels: [Y, X, B]
+        let mut dc_arena = IsoModArena::new();
+        let (dc_chs, dc_n) = decode_iso_jxl_modular_substream(
+            &mut lg_br,
+            global_ma.as_mut(),
+            &[(l_bw, l_bh), (l_bw, l_bh), (l_bw, l_bh)],
+            meta.bits_per_sample,
+            i32::try_from(1 + lf_idx).map_err(|_| DiamError::InvalidHeader)?,
+            &mut dc_arena,
+        )?;
+        if dc_n < 3 {
+            return Err(DiamError::InvalidHeader);
+        }
+        for (ch_i, &plane_i) in [1usize, 0, 2].iter().enumerate() {
+            let ch = dc_chs.get(ch_i).copied().unwrap_or_default();
+            for dy in 0..l_bh {
+                for dx in 0..l_bw {
+                    let v = dc_arena
+                        .data
+                        .get(ch.offset + dy * ch.width + dx)
+                        .copied()
+                        .unwrap_or(0);
+                    if let Some(slot) = dc_grid
+                        .get_mut(plane_i)
+                        .and_then(|g| g.get_mut((by0 + dy) * bw + (bx0 + dx)))
+                    {
+                        *slot = v;
+                    }
+                }
+            }
+        }
+        // HfMetadata
+        let lf_cells = l_bw * l_bh;
+        let nb_bits = if lf_cells > 1 {
+            (lf_cells - 1).next_power_of_two().trailing_zeros() as usize
+        } else {
+            0
+        };
+        let nb_blocks = 1usize
+            + (if nb_bits > 0 {
+                lg_br.read_bits(nb_bits)? as usize
+            } else {
+                0
+            });
+        let cw = l_bw.div_ceil(8);
+        let ch_cfl = l_bh.div_ceil(8);
+        let mut hf_meta_arena = IsoModArena::new();
+        let (hm_chs, hm_n) = match decode_iso_jxl_modular_substream(
+            &mut lg_br,
+            global_ma.as_mut(),
+            &[(cw, ch_cfl), (cw, ch_cfl), (nb_blocks, 2), (l_bw, l_bh)],
+            meta.bits_per_sample,
+            i32::try_from(1 + 2 * toc.num_lf_groups + lf_idx)
+                .map_err(|_| DiamError::InvalidHeader)?,
+            &mut hf_meta_arena,
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                return Err(e);
+            }
+        };
+        if hm_n < 4 {
+            return Err(DiamError::InvalidHeader);
+        }
+        let xf_ch = hm_chs.first().copied().unwrap_or_default();
+        let bf_ch = hm_chs.get(1).copied().unwrap_or_default();
+        let bi_ch = hm_chs.get(2).copied().unwrap_or_default();
+        let sh_ch = hm_chs.get(3).copied().unwrap_or_default();
+        for dy in 0..ch_cfl {
+            for dx in 0..cw {
+                let dst = (by0 / 8 + dy) * cfl_w + (bx0 / 8 + dx);
+                if let Some(s) = x_from_y_grid.get_mut(dst) {
+                    *s = hf_meta_arena
+                        .data
+                        .get(xf_ch.offset + dy * xf_ch.width + dx)
+                        .copied()
+                        .unwrap_or(0);
+                }
+                if let Some(s) = b_from_y_grid.get_mut(dst) {
+                    *s = hf_meta_arena
+                        .data
+                        .get(bf_ch.offset + dy * bf_ch.width + dx)
+                        .copied()
+                        .unwrap_or(0);
+                }
+            }
+        }
+        for dy in 0..l_bh {
+            for dx in 0..l_bw {
+                let sh_v = hf_meta_arena
+                    .data
+                    .get(sh_ch.offset + dy * sh_ch.width + dx)
+                    .copied()
+                    .unwrap_or(0)
+                    .clamp(0, 7) as u8;
+                if let Some(s) = epf_sharpness.get_mut((by0 + dy) * bw + (bx0 + dx)) {
+                    *s = sh_v;
+                }
+            }
+        }
+        let mut occupied = alloc::vec![false; lf_cells];
+        let mut data_idx = 0usize;
+        for dy in 0..l_bh {
+            for dx in 0..l_bw {
+                if occupied.get(dy * l_bw + dx).copied().unwrap_or(true) {
+                    continue;
+                }
+                let dsel = hf_meta_arena
+                    .data
+                    .get(bi_ch.offset + data_idx)
+                    .copied()
+                    .unwrap_or(0)
+                    .clamp(0, 26) as u8;
+                let hf_mul = hf_meta_arena
+                    .data
+                    .get(bi_ch.offset + bi_ch.width + data_idx)
+                    .copied()
+                    .unwrap_or(0)
+                    .saturating_add(1)
+                    .clamp(1, 255) as u8;
+                data_idx += 1;
+                let (dw, dh) = jxl_varblock_dims(dsel)?;
+                if dx + dw > l_bw || dy + dh > l_bh {
+                    return Err(DiamError::InvalidHeader);
+                }
+                for y2 in 0..dh {
+                    for x2 in 0..dw {
+                        if let Some(o) = occupied.get_mut((dy + y2) * l_bw + (dx + x2)) {
+                            *o = true;
+                        }
+                        if let Some(q) = quant_field.get_mut((by0 + dy + y2) * bw + (bx0 + dx + x2))
+                        {
+                            *q = hf_mul;
+                        }
+                    }
+                }
+                varblocks.push(IsoVarblockEntry {
+                    bx: bx0 + dx,
+                    by: by0 + dy,
+                    dct_select: dsel,
+                    hf_mul,
+                });
+            }
+        }
+    }
+
+    // 3. HfGlobal
+    let mut hf_br = LsbBitReader::new(toc.hf_global(fh_slice)?);
+    let all_default_dqm = hf_br.read_bits(1)? == 1;
+    if !all_default_dqm {
+        return Err(DiamError::UnsupportedFormat);
+    }
+    let num_hf_presets = if toc.num_groups > 1 {
+        let bits = (toc.num_groups - 1).next_power_of_two().trailing_zeros() as usize;
+        1usize
+            + (if bits > 0 {
+                hf_br.read_bits(bits)? as usize
+            } else {
+                0
+            })
+    } else {
+        1usize
+    };
+    let num_hf_dists = num_hf_presets
+        .checked_mul(495)
+        .and_then(|v| v.checked_mul(bcm.num_block_clusters))
+        .ok_or(DiamError::InvalidHeader)?;
+    let used_orders = hf_br.read_u32_var([0, 0, 0, 13], [0x5F, 0x13, 0x00, 0])?;
+    let mut coeff_orders: [[Option<alloc::vec::Vec<usize>>; 3]; 13] = Default::default();
+    if used_orders != 0 {
+        const ORDER_SIZES: [usize; 13] = [
+            64, 64, 256, 1024, 128, 256, 512, 4096, 2048, 16384, 8192, 65536, 32768,
+        ];
+        let mut ord_dec = IsoModDecoder::parse(&mut hf_br, 8)?;
+        ord_dec.begin(&mut hf_br)?;
+        for (b, &n) in ORDER_SIZES.iter().enumerate() {
+            if (used_orders & (1u32 << b)) == 0 {
+                continue;
+            }
+            let skip = n / 64;
+            for plane in 0..3usize {
+                let ctx_end = iso_jxl_ceil_log2_nonzero(n as u32).min(7);
+                let end = ord_dec.read_varint(&mut hf_br, ctx_end)? as usize;
+                if end > n.saturating_sub(skip) {
+                    return Err(DiamError::InvalidHeader);
+                }
+                let mut lehmer = alloc::vec![0usize; n];
+                let mut last = 0u32;
+                for i in skip..(skip + end) {
+                    let ctx = iso_jxl_ceil_log2_nonzero(last).min(7);
+                    let val = ord_dec.read_varint(&mut hf_br, ctx)?;
+                    if (val as usize) >= n.saturating_sub(i) {
+                        return Err(DiamError::InvalidHeader);
+                    }
+                    if let Some(s) = lehmer.get_mut(i) {
+                        *s = val as usize;
+                    }
+                    last = val;
+                }
+                // Decode Lehmer code to permutation (only needed for n <= 1024).
+                if n <= 1024 {
+                    let mut avail: alloc::vec::Vec<usize> = (0..n).collect();
+                    let mut perm = alloc::vec::Vec::with_capacity(n);
+                    for &l in &lehmer {
+                        if l < avail.len() {
+                            perm.push(avail.remove(l));
+                        } else {
+                            return Err(DiamError::InvalidHeader);
+                        }
+                    }
+                    if let Some(slot) = coeff_orders.get_mut(b).and_then(|r| r.get_mut(plane)) {
+                        *slot = Some(perm);
+                    }
+                }
+            }
+        }
+        ord_dec.finalize()?;
+    }
+    let mut hf_dec = IsoModDecoder::parse(&mut hf_br, num_hf_dists)?;
+
+    // 4. Compute LF XYB values
+    let mut lf_xyb = [
+        alloc::vec![0.0_f32; num_cells],
+        alloc::vec![0.0_f32; num_cells],
+        alloc::vec![0.0_f32; num_cells],
+    ];
+    let ep0 = extra_prec.first().copied().unwrap_or(0).min(3);
+    let precision_scale = 1i32 << (9 - ep0);
+    let scale_inv = u64::from(global_scale.max(1)) * u64::from(quant_dc.max(1));
+    let dc_step = [
+        ((m_x_lf / 128.0 * 128.0) as f64 * f64::from(precision_scale) / scale_inv as f64) as f32,
+        ((m_y_lf / 128.0 * 128.0) as f64 * f64::from(precision_scale) / scale_inv as f64) as f32,
+        ((m_b_lf / 128.0 * 128.0) as f64 * f64::from(precision_scale) / scale_inv as f64) as f32,
+    ];
+    for bi in 0..num_cells {
+        let dy = dc_grid.get(1).and_then(|r| r.get(bi)).copied().unwrap_or(0) as f32 * dc_step[1];
+        let dx = dc_grid
+            .first()
+            .and_then(|r| r.get(bi))
+            .copied()
+            .unwrap_or(0) as f32
+            * dc_step[0];
+        let db = dc_grid.get(2).and_then(|r| r.get(bi)).copied().unwrap_or(0) as f32 * dc_step[2];
+        if let Some(s) = lf_xyb.get_mut(0).and_then(|r| r.get_mut(bi)) {
+            *s = dx;
+        }
+        if let Some(s) = lf_xyb.get_mut(1).and_then(|r| r.get_mut(bi)) {
+            *s = dy;
+        }
+        if let Some(s) = lf_xyb.get_mut(2).and_then(|r| r.get_mut(bi)) {
+            *s = db;
+        }
+    }
+    let kx_lf = ytox + ((i32::from(x_factor_lf) - 128) as f32 / colour_factor.max(1) as f32);
+    let kb_lf = ytob + ((i32::from(b_factor_lf) - 128) as f32 / colour_factor.max(1) as f32);
+    for bi in 0..num_cells {
+        let dy = lf_xyb
+            .get(1)
+            .and_then(|r| r.get(bi))
+            .copied()
+            .unwrap_or(0.0);
+        if let Some(s) = lf_xyb.get_mut(0).and_then(|r| r.get_mut(bi)) {
+            *s += kx_lf * dy;
+        }
+        if let Some(s) = lf_xyb.get_mut(2).and_then(|r| r.get_mut(bi)) {
+            *s += kb_lf * dy;
+        }
+    }
+    if bw > 2 && bh > 2 {
+        const SCALE_SELF: f32 = 0.052_262_735;
+        const SCALE_SIDE: f32 = 0.203_451_4;
+        const SCALE_DIAG: f32 = 0.033_482_92;
+        let lf_thr = [
+            (512.0 * m_x_lf as f64 / scale_inv as f64) as f32,
+            (512.0 * m_y_lf as f64 / scale_inv as f64) as f32,
+            (512.0 * m_b_lf as f64 / scale_inv as f64) as f32,
+        ];
+        let orig_lf = lf_xyb.clone();
+        for y in 1..(bh - 1) {
+            for x in 1..(bw - 1) {
+                let mut wa = [0.0_f32; 3];
+                let mut self_v = [0.0_f32; 3];
+                let mut gap = 0.5_f32;
+                for c in 0..3usize {
+                    let g = orig_lf.get(c);
+                    let sv = g.and_then(|r| r.get(y * bw + x)).copied().unwrap_or(0.0);
+                    let side = g
+                        .and_then(|r| r.get(y * bw + x - 1))
+                        .copied()
+                        .unwrap_or(0.0)
+                        + g.and_then(|r| r.get(y * bw + x + 1))
+                            .copied()
+                            .unwrap_or(0.0)
+                        + g.and_then(|r| r.get((y - 1) * bw + x))
+                            .copied()
+                            .unwrap_or(0.0)
+                        + g.and_then(|r| r.get((y + 1) * bw + x))
+                            .copied()
+                            .unwrap_or(0.0);
+                    let diag = g
+                        .and_then(|r| r.get((y - 1) * bw + x - 1))
+                        .copied()
+                        .unwrap_or(0.0)
+                        + g.and_then(|r| r.get((y - 1) * bw + x + 1))
+                            .copied()
+                            .unwrap_or(0.0)
+                        + g.and_then(|r| r.get((y + 1) * bw + x - 1))
+                            .copied()
+                            .unwrap_or(0.0)
+                        + g.and_then(|r| r.get((y + 1) * bw + x + 1))
+                            .copied()
+                            .unwrap_or(0.0);
+                    let w = sv * SCALE_SELF + side * SCALE_SIDE + diag * SCALE_DIAG;
+                    let thr = lf_thr.get(c).copied().unwrap_or(1.0).max(f32::EPSILON);
+                    let gt = (w - sv).abs() / thr;
+                    gap = gap.max(gt);
+                    if let Some(d) = wa.get_mut(c) {
+                        *d = w;
+                    }
+                    if let Some(d) = self_v.get_mut(c) {
+                        *d = sv;
+                    }
+                }
+                let gap_scale = (3.0 - 4.0 * gap).max(0.0);
+                for c in 0..3usize {
+                    let w = wa.get(c).copied().unwrap_or(0.0);
+                    let sv = self_v.get(c).copied().unwrap_or(0.0);
+                    if let Some(d) = lf_xyb.get_mut(c).and_then(|r| r.get_mut(y * bw + x)) {
+                        *d = (w - sv) * gap_scale + sv;
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. PassGroups (AC coefficients + IDCT)
+    let mut xyb_f = [
+        alloc::vec![0.0_f32; pw * ph],
+        alloc::vec![0.0_f32; pw * ph],
+        alloc::vec![0.0_f32; pw * ph],
+    ];
+    const QUANT_BIAS: [f32; 3] = [1.0 - 0.054_650_072, 1.0 - 0.070_054_5, 1.0 - 0.049_935_102];
+    let qm_scale = [
+        jxl_powi_0_8(i32::from(fh.x_qm_scale) - 2),
+        1.0_f32,
+        jxl_powi_0_8(i32::from(fh.b_qm_scale) - 2),
+    ];
+    let num_groups_x = wi.div_ceil(gdim);
+    let g_bw = gdim / 8;
+    let mut ac_order = [(0u16, 0u16); 1024];
+    let mut block_c = [[0.0_f32; 1024]; 3];
+    let mut dm_buf = [1.0_f32; 1024];
+
+    for group in 0..toc.num_groups {
+        let gx = group % num_groups_x;
+        let gy = group / num_groups_x;
+        let gbx0 = gx * g_bw;
+        let gby0 = gy * g_bw;
+        let gbx1 = (gbx0 + g_bw).min(bw);
+        let gby1 = (gby0 + g_bw).min(bh);
+        let mut pg_br = LsbBitReader::new(toc.pass_group(fh_slice, 0, group)?);
+        let preset_idx = if num_hf_presets > 1 {
+            let bits = (num_hf_presets - 1).next_power_of_two().trailing_zeros() as usize;
+            if bits > 0 {
+                pg_br.read_bits(bits)? as usize
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        let preset_base = preset_idx * 495 * bcm.num_block_clusters;
+        let mut nz_grid = [
+            alloc::vec![0u32; (gbx1 - gbx0) * (gby1 - gby0)],
+            alloc::vec![0u32; (gbx1 - gbx0) * (gby1 - gby0)],
+            alloc::vec![0u32; (gbx1 - gbx0) * (gby1 - gby0)],
+        ];
+        let lg_bw = gbx1 - gbx0;
+        hf_dec.begin(&mut pg_br)?;
+        let group_vbs: alloc::vec::Vec<IsoVarblockEntry> = varblocks
+            .iter()
+            .copied()
+            .filter(|vb| vb.bx >= gbx0 && vb.bx < gbx1 && vb.by >= gby0 && vb.by < gby1)
+            .collect();
+        let mut group_coeffs = alloc::vec![[0.0_f32; 1024]; group_vbs.len() * 3];
+        for (vi, vb) in group_vbs.iter().enumerate() {
+            for &plane in &[1usize, 0, 2] {
+                let (w8, h8) = jxl_varblock_dims(vb.dct_select)?;
+                let (vw, vh) = (w8 * 8, h8 * 8);
+                let (mw, mh) = (vw.max(vh), vw.min(vh));
+                let total = vw * vh;
+                let num_llf = w8 * h8;
+                let tr = jxl_varblock_need_transpose(vb.dct_select);
+                jxl_fill_natural_order(
+                    mw,
+                    mh,
+                    ac_order.get_mut(..total).ok_or(DiamError::InvalidHeader)?,
+                );
+                let lbx = vb.bx - gbx0;
+                let lby = vb.by - gby0;
+                let cell_idx = vb.by * bw + vb.bx;
+                let lf_dc = [
+                    dc_grid
+                        .first()
+                        .and_then(|g| g.get(cell_idx))
+                        .copied()
+                        .unwrap_or(0),
+                    dc_grid
+                        .get(1)
+                        .and_then(|g| g.get(cell_idx))
+                        .copied()
+                        .unwrap_or(0),
+                    dc_grid
+                        .get(2)
+                        .and_then(|g| g.get(cell_idx))
+                        .copied()
+                        .unwrap_or(0),
+                ];
+                let hf_mul_f = f32::from(vb.hf_mul.max(1));
+                let order_id = match vb.dct_select {
+                    0 => 0,
+                    1..=3 | 12..=17 => 1,
+                    4 => 2,
+                    5 => 3,
+                    6 | 7 => 4,
+                    8 | 9 => 5,
+                    10 | 11 => 6,
+                    18 => 7,
+                    19 | 20 => 8,
+                    21 => 9,
+                    22 | 23 => 10,
+                    24 => 11,
+                    _ => 12,
+                };
+                let p_nz = nz_grid.get(plane);
+                let nz_pred = if lbx > 0 && lby > 0 {
+                    (p_nz
+                        .and_then(|g| g.get((lby - 1) * lg_bw + lbx))
+                        .copied()
+                        .unwrap_or(0)
+                        + p_nz
+                            .and_then(|g| g.get(lby * lg_bw + (lbx - 1)))
+                            .copied()
+                            .unwrap_or(0))
+                    .div_ceil(2)
+                } else if lby > 0 {
+                    p_nz.and_then(|g| g.get((lby - 1) * lg_bw + lbx))
+                        .copied()
+                        .unwrap_or(0)
+                } else if lbx > 0 {
+                    p_nz.and_then(|g| g.get(lby * lg_bw + (lbx - 1)))
+                        .copied()
+                        .unwrap_or(0)
+                } else {
+                    32
+                };
+                let ctx_plane = match plane {
+                    1 => 0,
+                    0 => 1,
+                    _ => 2,
+                };
+                let bctx = bcm.block_ctx(order_id, ctx_plane, vb.hf_mul, lf_dc);
+                let nz_ctx = preset_base
+                    + IsoJxlBlockContextMap::nonzero_ctx(nz_pred, bctx, bcm.num_block_clusters);
+                let mut rem = hf_dec.read_varint(&mut pg_br, nz_ctx)?;
+                let nz_store = (rem + num_llf as u32 - 1) / (num_llf as u32).max(1);
+                if let Some(pg) = nz_grid.get_mut(plane) {
+                    for dy in 0..h8 {
+                        for dx in 0..w8 {
+                            if let Some(s) = pg.get_mut((lby + dy) * lg_bw + (lbx + dx)) {
+                                *s = nz_store;
+                            }
+                        }
+                    }
+                }
+                if rem == 0 {
+                    continue;
+                }
+                jxl_default_dequant_for_type(
+                    vb.dct_select,
+                    plane,
+                    dm_buf.get_mut(..total).ok_or(DiamError::InvalidHeader)?,
+                );
+                let mul = 65536.0_f32 / (f32::from(global_scale.max(1)) * hf_mul_f)
+                    * qm_scale.get(plane).copied().unwrap_or(1.0);
+                let qb = QUANT_BIAS.get(plane).copied().unwrap_or(1.0);
+                let perm_opt = coeff_orders
+                    .get(order_id)
+                    .and_then(|r| r.get(plane))
+                    .and_then(|o| o.as_deref());
+                let mut prev_nz = (rem as usize) <= (total / 16);
+                for k in 0..total.saturating_sub(num_llf) {
+                    let ord_idx = perm_opt
+                        .and_then(|p| p.get(num_llf + k).copied())
+                        .unwrap_or(num_llf + k);
+                    let (mut dx, mut dy) = ac_order.get(ord_idx).copied().unwrap_or((0, 0));
+                    let cctx = preset_base
+                        + IsoJxlBlockContextMap::coeff_ctx(
+                            rem,
+                            k,
+                            num_llf,
+                            prev_nz,
+                            bctx,
+                            bcm.num_block_clusters,
+                        );
+                    let u = hf_dec.read_varint(&mut pg_br, cctx)?;
+                    prev_nz = u != 0;
+                    if u != 0 {
+                        let q = unpack_signed(u) as f32;
+                        let q_adj = if q.abs() <= 1.0 {
+                            q * qb
+                        } else {
+                            q - 0.145_f32 / q
+                        };
+                        let orig_ci = usize::from(dy) * mw + usize::from(dx);
+                        if tr {
+                            core::mem::swap(&mut dx, &mut dy);
+                        }
+                        let ci = usize::from(dy) * vw + usize::from(dx);
+                        let dm = dm_buf
+                            .get(if tr { orig_ci } else { ci })
+                            .copied()
+                            .unwrap_or(1.0);
+                        if let Some(slot) = group_coeffs
+                            .get_mut(vi * 3 + plane)
+                            .and_then(|c| c.get_mut(ci))
+                        {
+                            *slot = q_adj * mul * dm;
+                        }
+                        rem = rem.saturating_sub(1);
+                        if rem == 0 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        // CfL + LLF + inverse DCT into xyb_f
+        for (vi, vb) in group_vbs.iter().enumerate() {
+            let (w8, h8) = jxl_varblock_dims(vb.dct_select)?;
+            let (vw, vh) = (w8 * 8, h8 * 8);
+            let total = vw * vh;
+            let cell_idx = vb.by * bw + vb.bx;
+            let cfl_idx = (vb.by / 8) * cfl_w + (vb.bx / 8);
+            let xfy = x_from_y_grid.get(cfl_idx).copied().unwrap_or(0);
+            let bfy = b_from_y_grid.get(cfl_idx).copied().unwrap_or(0);
+            let kx_hf = ytox + (xfy as f32 / colour_factor.max(1) as f32);
+            let kb_hf = ytob + (bfy as f32 / colour_factor.max(1) as f32);
+            for c in 0..3usize {
+                if let (Some(dst), Some(src)) = (
+                    block_c.get_mut(c).and_then(|s| s.get_mut(..total)),
+                    group_coeffs.get(vi * 3 + c).and_then(|s| s.get(..total)),
+                ) {
+                    dst.copy_from_slice(src);
+                }
+            }
+            for i in 0..total {
+                let yv = block_c
+                    .get(1)
+                    .and_then(|c| c.get(i))
+                    .copied()
+                    .unwrap_or(0.0);
+                if let Some(s) = block_c.get_mut(0).and_then(|c| c.get_mut(i)) {
+                    *s += kx_hf * yv;
+                }
+                if let Some(s) = block_c.get_mut(2).and_then(|c| c.get_mut(i)) {
+                    *s += kb_hf * yv;
+                }
+            }
+            for plane in 0..3usize {
+                if w8 == 1 && h8 == 1 {
+                    if let Some(s) = block_c.get_mut(plane).and_then(|c| c.get_mut(0)) {
+                        *s = lf_xyb
+                            .get(plane)
+                            .and_then(|g| g.get(cell_idx))
+                            .copied()
+                            .unwrap_or(0.0);
+                    }
+                } else {
+                    let mut llf = [0.0_f32; 256];
+                    let llf_n = w8 * h8;
+                    for ly in 0..h8 {
+                        for lx in 0..w8 {
+                            if let Some(dst) = llf.get_mut(ly * w8 + lx) {
+                                *dst = lf_xyb
+                                    .get(plane)
+                                    .and_then(|g| g.get((vb.by + ly) * bw + (vb.bx + lx)))
+                                    .copied()
+                                    .unwrap_or(0.0);
+                            }
+                        }
+                    }
+                    if let Some(s) = llf.get_mut(..llf_n) {
+                        jxl_dct_2d_rect(s, w8, h8, true);
+                    }
+                    let logbw = w8.trailing_zeros() as usize;
+                    let logbh = h8.trailing_zeros() as usize;
+                    for ly in 0..h8 {
+                        let sy = jxl_scale_f(ly, 5usize.saturating_sub(logbh));
+                        for lx in 0..w8 {
+                            let sx = jxl_scale_f(lx, 5usize.saturating_sub(logbw));
+                            let v = llf.get(ly * w8 + lx).copied().unwrap_or(0.0) / (sy * sx);
+                            if let Some(dst) =
+                                block_c.get_mut(plane).and_then(|c| c.get_mut(ly * vw + lx))
+                            {
+                                *dst = v;
+                            }
+                        }
+                    }
+                }
+                if let Some(coeffs) = block_c.get_mut(plane).and_then(|c| c.get_mut(..total)) {
+                    jxl_transform_varblock(coeffs, vw, vh, vb.dct_select);
+                }
+                for py in 0..vh {
+                    for px in 0..vw {
+                        let val = block_c
+                            .get(plane)
+                            .and_then(|c| c.get(py * vw + px))
+                            .copied()
+                            .unwrap_or(0.0);
+                        let gx_p = vb.bx * 8 + px;
+                        let gy_p = vb.by * 8 + py;
+                        if let Some(dst) = xyb_f
+                            .get_mut(plane)
+                            .and_then(|g| g.get_mut(gy_p * pw + gx_p))
+                        {
+                            *dst = val;
+                        }
+                    }
+                }
+            }
+        }
+        hf_dec.finalize()?;
+    }
+
+    // 5b. Full-frame inverse Gaborish & EPF filtering
+    if fh.gab {
+        jxl_apply_gabor_slice(&mut xyb_f, pw, wi, hi, fh.gab_weights);
+    }
+    if fh.epf_iters > 0 {
+        let mut epf_sigma = alloc::vec![0.0_f32; num_cells];
+        let base = fh.epf_sigma_quant_mul * 65536.0_f32 / f32::from(global_scale.max(1));
+        for bi in 0..num_cells {
+            let hf_mul = f32::from(quant_field.get(bi).copied().unwrap_or(1).max(1));
+            let sh = usize::from(epf_sharpness.get(bi).copied().unwrap_or(0).min(7));
+            let lut = fh.epf_sharp_lut.get(sh).copied().unwrap_or(0.0);
+            if let Some(s) = epf_sigma.get_mut(bi) {
+                *s = (base / hf_mul) * lut;
+            }
+        }
+        jxl_apply_epf_slice(&mut xyb_f, pw, wi, hi, bw, &epf_sigma, fh);
+    }
+
+    // 6. XYB -> sRGB RGBA8
+    for y in 0..hi {
+        for x in 0..wi {
+            let si = y * pw + x;
+            let xv = xyb_f
+                .first()
+                .and_then(|g| g.get(si))
+                .copied()
+                .unwrap_or(0.0);
+            let yv = xyb_f.get(1).and_then(|g| g.get(si)).copied().unwrap_or(0.0);
+            let bv = xyb_f.get(2).and_then(|g| g.get(si)).copied().unwrap_or(0.0);
+            let [r, g, b, _] = jxl_xyb_to_srgb_rgba(xv, yv, bv);
+            let off = (y * wi + x) * 4;
+            if let Some(out) = dst_rgba.get_mut(off..off + 4)
+                && let [o0, o1, o2, o3] = out
+            {
+                *o0 = r;
+                *o1 = g;
+                *o2 = b;
+                *o3 = 255;
+            }
+        }
+    }
+    Ok((width, height))
+}
+
 fn try_decode_iso_jxl_arbitrary(
     cs: &[u8],
     width: u32,
@@ -9551,15 +12256,28 @@ fn try_decode_iso_jxl_arbitrary(
         .ok_or(DiamError::UnexpectedEof)?;
     let mut fbr = LsbBitReader::new(fh_slice);
     let (fh, group_dim) = parse_iso_jxl_frame_header_with_meta(&mut fbr, &meta)?;
-    let _toc = parse_iso_jxl_toc_single(&mut fbr)?;
+    let toc = parse_iso_jxl_toc(&mut fbr, width, height, group_dim, fh.num_passes)?;
+
+    if fh.encoding == 1 {
+        #[cfg(not(feature = "alloc"))]
+        if !iso_jxl_is_single_group(width, height, group_dim) {
+            return Err(DiamError::UnsupportedFormat);
+        }
+        return decode_iso_jxl_modular_frame(
+            &mut fbr, &toc, fh_slice, width, height, &meta, group_dim, dst_rgba,
+        );
+    }
 
     if !iso_jxl_is_single_group(width, height, group_dim) {
+        #[cfg(feature = "alloc")]
+        return decode_iso_jxl_vardct_multigroup(
+            &toc, fh_slice, width, height, &meta, &fh, group_dim, dst_rgba,
+        );
+        #[cfg(not(feature = "alloc"))]
         return Err(DiamError::UnsupportedFormat);
     }
 
-    if fh.encoding == 1 {
-        decode_iso_jxl_modular_frame(&mut fbr, width, height, &meta, group_dim, dst_rgba)
-    } else if meta.num_extra > 0 {
+    if meta.num_extra > 0 {
         decode_iso_jxl_vardct_with_alpha(&mut fbr, width, height, &meta, &fh, dst_rgba)
     } else {
         decode_iso_jxl_vardct_general(&mut fbr, width, height, &meta, &fh, dst_rgba)
@@ -9927,7 +12645,7 @@ mod tests {
         assert_eq!(fh.encoding, 0);
         assert_eq!(fh.upsampling, 1);
         assert_eq!(fh.num_passes, 1);
-        let _toc_size = parse_iso_jxl_toc_single(&mut br).unwrap();
+        let _toc = parse_iso_jxl_toc(&mut br, 16, 16, 256, 1).unwrap();
     }
 
     #[test]
@@ -9935,7 +12653,9 @@ mod tests {
         let data = include_bytes!("../../../tests/fixtures/sample_16x16.jxl");
         let mut br = LsbBitReader::new(&data[4..]);
         let _fh = parse_iso_jxl_frame_header(&mut br).unwrap();
-        let toc_size = parse_iso_jxl_toc_single(&mut br).unwrap();
+        let toc_size = parse_iso_jxl_toc(&mut br, 16, 16, 256, 1)
+            .unwrap()
+            .total_bytes();
         let lf_start = 4 + br.bit_pos / 8;
         let lf = parse_iso_jxl_lf_global(&mut br).unwrap();
         let lf_end = 4 + lf.next_byte_offset;
@@ -9949,7 +12669,7 @@ mod tests {
         let data = include_bytes!("../../../tests/fixtures/sample_16x16.jxl");
         let mut br = LsbBitReader::new(&data[4..]);
         let _fh = parse_iso_jxl_frame_header(&mut br).unwrap();
-        let _toc_size = parse_iso_jxl_toc_single(&mut br).unwrap();
+        let _toc = parse_iso_jxl_toc(&mut br, 16, 16, 256, 1).unwrap();
         let _lf = parse_iso_jxl_lf_global(&mut br).unwrap();
         let hf_start_bit = br.bit_pos;
         let hf = parse_iso_jxl_hf_global(&mut br).unwrap();
@@ -9986,7 +12706,7 @@ mod tests {
         let data = include_bytes!("../../../tests/fixtures/sample_16x16.jxl");
         let mut br = LsbBitReader::new(&data[4..]);
         let _fh = parse_iso_jxl_frame_header(&mut br).unwrap();
-        let _toc_size = parse_iso_jxl_toc_single(&mut br).unwrap();
+        let _toc = parse_iso_jxl_toc(&mut br, 16, 16, 256, 1).unwrap();
         let lf = parse_iso_jxl_lf_global(&mut br).unwrap();
         let lg_start_bit = br.bit_pos;
         let lg = parse_iso_jxl_lf_group(&mut br, &lf).unwrap();
@@ -10008,13 +12728,13 @@ mod tests {
             total_bits - br.bit_pos,
             _fh
         );
-        let _toc_size = parse_iso_jxl_toc_single(&mut br).unwrap();
+        let _toc = parse_iso_jxl_toc(&mut br, 16, 16, 256, 1).unwrap();
         std::eprintln!(
             "after TOC:         bit_pos={} file_byte={} rem_bits={} toc_size={}",
             br.bit_pos,
             4 + br.bit_pos / 8,
             total_bits - br.bit_pos,
-            _toc_size
+            _toc.total_bytes()
         );
         let _lf = parse_iso_jxl_lf_global(&mut br).unwrap();
         std::eprintln!(
@@ -10291,7 +13011,7 @@ mod tests {
             {
                 let mut b2 = LsbBitReader::new(&data[4..]);
                 let _fh2 = parse_iso_jxl_frame_header(&mut b2).unwrap();
-                let _ = parse_iso_jxl_toc_single(&mut b2).unwrap();
+                let _ = parse_iso_jxl_toc(&mut b2, 16, 16, 256, 1).unwrap();
                 let lf2 = parse_iso_jxl_lf_global(&mut b2).unwrap();
                 let lg2 = parse_iso_jxl_lf_group(&mut b2, &lf2).unwrap();
                 let hf2 = parse_iso_jxl_hf_global(&mut b2).unwrap();
@@ -10304,7 +13024,7 @@ mod tests {
                 {
                     let mut b3 = LsbBitReader::new(&data[4..]);
                     let _ = parse_iso_jxl_frame_header(&mut b3).unwrap();
-                    let _ = parse_iso_jxl_toc_single(&mut b3).unwrap();
+                    let _ = parse_iso_jxl_toc(&mut b3, 16, 16, 256, 1).unwrap();
                     let lf3 = parse_iso_jxl_lf_global(&mut b3).unwrap();
                     let ma3 = lf3.global_ma_config.as_ref().unwrap();
                     let _ep = b3.read_bits(2).unwrap();
@@ -10355,7 +13075,7 @@ mod tests {
                 {
                     let mut b4 = LsbBitReader::new(&data[4..]);
                     let fh4 = parse_iso_jxl_frame_header(&mut b4).unwrap();
-                    let _ = parse_iso_jxl_toc_single(&mut b4).unwrap();
+                    let _ = parse_iso_jxl_toc(&mut b4, 16, 16, 256, 1).unwrap();
                     let lf4 = parse_iso_jxl_lf_global(&mut b4).unwrap();
                     let lg4 = parse_iso_jxl_lf_group(&mut b4, &lf4).unwrap();
                     let hf4 = parse_iso_jxl_hf_global(&mut b4).unwrap();
@@ -10902,7 +13622,7 @@ mod tests {
             };
             let mut br = LsbBitReader::new(&data[4..]);
             let _fh = parse_iso_jxl_frame_header(&mut br).unwrap();
-            let _toc = parse_iso_jxl_toc_single(&mut br).unwrap();
+            let _toc = parse_iso_jxl_toc(&mut br, 16, 16, 256, 1).unwrap();
             let lf = parse_iso_jxl_lf_global(&mut br).unwrap();
             let lf_global_end = br.bit_pos;
             let lg = parse_iso_jxl_lf_group(&mut br, &lf).unwrap();
@@ -11085,6 +13805,391 @@ mod tests {
             );
             assert_eq!(mae, 0.0, "{jxl_path}: MAE={mae:.6}");
         }
+    }
+
+    struct TestLsbBitWriter {
+        bytes: std::vec::Vec<u8>,
+        bit_pos: usize,
+    }
+
+    impl TestLsbBitWriter {
+        fn new() -> Self {
+            Self {
+                bytes: std::vec::Vec::new(),
+                bit_pos: 0,
+            }
+        }
+
+        fn write_bits(&mut self, mut val: u64, nbits: usize) {
+            for _ in 0..nbits {
+                let byte_idx = self.bit_pos / 8;
+                let bit_idx = self.bit_pos % 8;
+                if byte_idx >= self.bytes.len() {
+                    self.bytes.push(0);
+                }
+                if (val & 1) != 0
+                    && let Some(b) = self.bytes.get_mut(byte_idx)
+                {
+                    *b |= 1u8 << bit_idx;
+                }
+                val >>= 1;
+                self.bit_pos += 1;
+            }
+        }
+
+        fn write_u32_var(&mut self, val: u32, nbits: [u32; 4], offsets: [u32; 4]) {
+            for i in 0..4 {
+                let limit = offsets[i].saturating_add(1u32 << nbits[i]);
+                if val < limit {
+                    self.write_bits(i as u64, 2);
+                    if nbits[i] > 0 {
+                        self.write_bits(u64::from(val - offsets[i]), nbits[i] as usize);
+                    }
+                    return;
+                }
+            }
+            panic!("value {val} out of range for u32_var");
+        }
+
+        fn zero_pad_to_byte(&mut self) {
+            let rem = self.bit_pos % 8;
+            if rem != 0 {
+                self.write_bits(0, 8 - rem);
+            }
+        }
+
+        fn write_bytes(&mut self, data: &[u8]) {
+            assert_eq!(self.bit_pos % 8, 0);
+            self.bytes.extend_from_slice(data);
+            self.bit_pos += data.len() * 8;
+        }
+    }
+
+    fn build_synthetic_toc(sizes: &[u32], payloads: &[std::vec::Vec<u8>]) -> std::vec::Vec<u8> {
+        let mut bw = TestLsbBitWriter::new();
+        bw.write_bits(0, 1); // permuted_toc = 0
+        bw.zero_pad_to_byte();
+        for &sz in sizes {
+            bw.write_u32_var(sz, [10, 14, 22, 30], [0, 1024, 17408, 4_211_712]);
+        }
+        bw.zero_pad_to_byte();
+        for p in payloads {
+            bw.write_bytes(p);
+        }
+        bw.bytes
+    }
+
+    #[test]
+    fn jxl_toc_multi_group_600x600() {
+        // 600x600, group_dim=256, num_passes=1 -> 1 LfGroup, 9 PassGroups, 12 sections total.
+        let mut sizes = std::vec::Vec::with_capacity(12);
+        let mut payloads = std::vec::Vec::with_capacity(12);
+        for i in 0..12usize {
+            let len = 4 + i;
+            let p = std::vec![(i as u8).wrapping_mul(17).wrapping_add(1); len];
+            sizes.push(len as u32);
+            payloads.push(p);
+        }
+        let buf = build_synthetic_toc(&sizes, &payloads);
+        let mut br = LsbBitReader::new(&buf);
+        let toc = parse_iso_jxl_toc(&mut br, 600, 600, 256, 1).expect("parse 600x600 TOC");
+        assert!(!toc.is_single);
+        assert_eq!(toc.num_lf_groups, 1);
+        assert_eq!(toc.num_groups, 9);
+        assert_eq!(toc.num_passes, 1);
+        assert_eq!(toc.num_sections, 12);
+        assert_eq!(toc.lf_global(&buf).unwrap(), payloads[0].as_slice());
+        assert_eq!(toc.lf_group(&buf, 0).unwrap(), payloads[1].as_slice());
+        assert_eq!(toc.hf_global(&buf).unwrap(), payloads[2].as_slice());
+        for g in 0..9usize {
+            assert_eq!(
+                toc.pass_group(&buf, 0, g).unwrap(),
+                payloads[3 + g].as_slice()
+            );
+        }
+    }
+
+    #[test]
+    fn jxl_toc_multi_lf_group_2500x2500() {
+        // 2500x2500, group_dim=256, num_passes=1 -> 4 LfGroups, 100 PassGroups, 106 sections.
+        let mut sizes = std::vec::Vec::with_capacity(106);
+        let mut payloads = std::vec::Vec::with_capacity(106);
+        for i in 0..106usize {
+            let len = 2 + (i % 5);
+            let p = std::vec![(i as u8).wrapping_add(0x20); len];
+            sizes.push(len as u32);
+            payloads.push(p);
+        }
+        let buf = build_synthetic_toc(&sizes, &payloads);
+        let mut br = LsbBitReader::new(&buf);
+        let res = parse_iso_jxl_toc(&mut br, 2500, 2500, 256, 1);
+        #[cfg(feature = "alloc")]
+        {
+            let toc = res.expect("parse 2500x2500 TOC under alloc");
+            assert!(!toc.is_single);
+            assert_eq!(toc.num_lf_groups, 4);
+            assert_eq!(toc.num_groups, 100);
+            assert_eq!(toc.num_sections, 106);
+            assert_eq!(toc.lf_group(&buf, 3).unwrap(), payloads[4].as_slice());
+            assert_eq!(
+                toc.pass_group(&buf, 0, 99).unwrap(),
+                payloads[105].as_slice()
+            );
+        }
+        #[cfg(not(feature = "alloc"))]
+        {
+            assert_eq!(res.err(), Some(DiamError::UnsupportedFormat));
+        }
+    }
+
+    #[test]
+    fn jxl_toc_permuted_remapping() {
+        // 600x600, group_dim=256, num_passes=1 -> 12 sections.
+        // Encode permuted_toc = 1 with a single-symbol prefix code yielding symbol 1:
+        // end = 1, lehmer[0] = 1, rest 0 => perm = [1, 0, 2, 3, ..., 11].
+        let mut bw = TestLsbBitWriter::new();
+        bw.write_bits(1, 1); // permuted_toc = 1
+        // IsoModDecoder::parse(br, 8):
+        bw.write_bits(0, 1); // lz77.enabled = 0
+        bw.write_bits(1, 1); // simple context map = 1
+        bw.write_bits(0, 2); // nbits = 0 (all 8 contexts -> cluster 0)
+        bw.write_bits(1, 1); // use_prefix = 1
+        // parse_jxl_integer_config(br, 15): split_exponent = 0 (4 bits).
+        bw.write_bits(0, 4);
+        // alphabet_size = 2: flag=1 (1 bit), n=0 (4 bits), extra=0 (0 bits).
+        bw.write_bits(1, 1);
+        bw.write_bits(0, 4);
+        // read_jxl_brotli_prefix_table(br, 2): hskip=1 (2 bits), nsym-1=0 (2 bits), sym=1 (1 bit).
+        bw.write_bits(1, 2);
+        bw.write_bits(0, 2);
+        bw.write_bits(1, 1);
+        bw.zero_pad_to_byte();
+        let mut sizes = std::vec::Vec::with_capacity(12);
+        let mut payloads = std::vec::Vec::with_capacity(12);
+        for i in 0..12usize {
+            let len = 5 + i;
+            let p = std::vec![(i as u8).wrapping_mul(19).wrapping_add(3); len];
+            sizes.push(len as u32);
+            payloads.push(p);
+        }
+        for &sz in &sizes {
+            bw.write_u32_var(sz, [10, 14, 22, 30], [0, 1024, 17408, 4_211_712]);
+        }
+        bw.zero_pad_to_byte();
+        for p in &payloads {
+            bw.write_bytes(p);
+        }
+        let buf = bw.bytes;
+        let mut br = LsbBitReader::new(&buf);
+        let toc = parse_iso_jxl_toc(&mut br, 600, 600, 256, 1).expect("parse permuted TOC");
+        assert!(!toc.is_single);
+        assert_eq!(toc.num_sections, 12);
+        // Physical 0 -> logical 1 (LfGroup(0)), physical 1 -> logical 0 (LfGlobal).
+        assert_eq!(toc.lf_global(&buf).unwrap(), payloads[1].as_slice());
+        assert_eq!(toc.lf_group(&buf, 0).unwrap(), payloads[0].as_slice());
+        assert_eq!(toc.hf_global(&buf).unwrap(), payloads[2].as_slice());
+        for g in 0..9usize {
+            assert_eq!(
+                toc.pass_group(&buf, 0, g).unwrap(),
+                payloads[3 + g].as_slice()
+            );
+        }
+    }
+
+    #[test]
+    fn jxl_toc_truncated_returns_error() {
+        let mut sizes = std::vec![4u32; 12];
+        let payloads = std::vec![std::vec![0xAAu8; 4]; 12];
+        let full = build_synthetic_toc(&sizes, &payloads);
+
+        // Truncate mid-entries.
+        let truncated = &full[..5];
+        let mut br = LsbBitReader::new(truncated);
+        assert!(matches!(
+            parse_iso_jxl_toc(&mut br, 600, 600, 256, 1),
+            Err(DiamError::InvalidHeader | DiamError::UnexpectedEof)
+        ));
+
+        // Section sizes exceed remaining buffer.
+        sizes[11] = 1000;
+        let bad = build_synthetic_toc(&sizes, &payloads);
+        let mut br2 = LsbBitReader::new(&bad);
+        assert!(matches!(
+            parse_iso_jxl_toc(&mut br2, 600, 600, 256, 1),
+            Err(DiamError::InvalidHeader | DiamError::UnexpectedEof)
+        ));
+    }
+
+    #[cfg(feature = "alloc")]
+    fn write_single_sym_entropy(bw: &mut TestLsbBitWriter, num_dist: usize, sym: u32) {
+        bw.write_bits(0, 1); // lz77.enabled = 0
+        if num_dist > 1 {
+            bw.write_bits(1, 1); // simple context map = 1
+            bw.write_bits(0, 2); // nbits = 0 (1 cluster)
+        }
+        bw.write_bits(1, 1); // use_prefix = 1
+        // parse_jxl_integer_config(br, 15): split_exponent = 10 (4 bits),
+        // msb_in_token = 0 (ceil_log2(11)=4 bits), lsb_in_token = 0 (ceil_log2(11)=4 bits).
+        // Any sym < 1024 decodes directly as val = sym with 0 extra bits.
+        bw.write_bits(10, 4);
+        bw.write_bits(0, 4);
+        bw.write_bits(0, 4);
+        if sym == 0 {
+            bw.write_bits(0, 1); // alpha = 1
+        // read_jxl_brotli_prefix_table(br, 1): single implicit symbol 0.
+        } else {
+            // Choose smallest power-of-two alpha >= sym + 1.
+            let alpha_bits = (32 - sym.leading_zeros()).max(1);
+            let n_field = alpha_bits - 1;
+            bw.write_bits(1, 1); // alpha > 1
+            bw.write_bits(u64::from(n_field), 4);
+            bw.write_bits(u64::from(sym - (1u32 << n_field)), n_field as usize);
+            bw.write_bits(1, 2); // hskip = 1 (simple prefix code)
+            bw.write_bits(0, 2); // nsym - 1 = 0 (1 symbol)
+            bw.write_bits(u64::from(sym), alpha_bits as usize);
+        }
+    }
+
+    #[cfg(feature = "alloc")]
+    fn build_constant_modular_pass_group(val: u8) -> std::vec::Vec<u8> {
+        let mut bw = TestLsbBitWriter::new();
+        bw.write_bits(0, 1); // use_global = 0
+        bw.write_bits(1, 1); // wp default = 1
+        bw.write_bits(0, 2); // nb_transforms = 0
+        // IsoModMaConfig::parse:
+        // 1. Tree decoder (num_dist = 6) yielding 0 (leaf node).
+        write_single_sym_entropy(&mut bw, 6, 0);
+        // 2. Data decoder (num_dist = 1) yielding pack_signed(val) = 2 * val.
+        let packed = u32::from(val) * 2;
+        write_single_sym_entropy(&mut bw, 1, packed);
+        bw.zero_pad_to_byte();
+        bw.bytes
+    }
+
+    #[test]
+    #[cfg(feature = "alloc")]
+    fn jxl_multi_group_modular_600x600_bit_exact() {
+        // Synthesize a valid 600x600 RGB8 Modular JXL codestream with group_dim = 256 (3x3 = 9 groups).
+        let mut hdr = TestLsbBitWriter::new();
+        // Signature: FF 0A.
+        hdr.write_bits(0xFF, 8);
+        hdr.write_bits(0x0A, 8);
+        // SizeHeader: div8 = 0, ysize-1 = 599 (600), ratio = 0, xsize-1 = 599 (600).
+        hdr.write_bits(0, 1); // div8 = 0
+        hdr.write_u32_var(599, [9, 13, 18, 30], [0, 0, 0, 0]);
+        hdr.write_bits(0, 3); // ratio = 0
+        hdr.write_u32_var(599, [9, 13, 18, 30], [0, 0, 0, 0]);
+        // ImageMetadata: all_default = 1 (xyb_encoded=true, 8-bit, num_extra=0).
+        hdr.write_bits(1, 1);
+        hdr.zero_pad_to_byte();
+        // FrameHeader: all_default = 0, frame_type = 0, encoding = 1 (Modular),
+        // flags = 0, upsampling = 0 (1x), group_size_shift = 1 (256), passes = 0 (1 pass),
+        // have_crop = 0, blend_mode = 0, is_last = 1, name_len = 0,
+        // extensions = 0, filter_all_default = 1 (or default).
+        hdr.write_bits(0, 1); // all_default = 0
+        hdr.write_bits(0, 2); // frame_type = 0
+        hdr.write_bits(1, 1); // encoding = 1 (Modular)
+        hdr.write_bits(0, 2); // flags_sel = 0
+        hdr.write_bits(0, 2); // upsampling = 0 (1x)
+        hdr.write_bits(1, 2); // group_size_shift = 1 (256)
+        hdr.write_bits(0, 2); // num_passes = 1
+        hdr.write_bits(0, 1); // have_crop = 0
+        hdr.write_bits(0, 2); // blend_mode = 0
+        hdr.write_bits(1, 1); // is_last = 1
+        hdr.write_bits(0, 2); // name_len = 0
+        hdr.write_bits(1, 1); // restoration_filter all_default = 1
+        hdr.write_bits(0, 2); // extensions = 0
+
+        // Build 12 TOC sections: LfGlobal, LfGroup(0), HfGlobal, and 9 PassGroups.
+        let mut lf_global_bw = TestLsbBitWriter::new();
+        lf_global_bw.write_bits(1, 1); // lf_dequant_def = 1
+        lf_global_bw.write_bits(0, 1); // global_ma_present = 0
+        lf_global_bw.write_bits(0, 1); // use_global = 0
+        lf_global_bw.write_bits(1, 1); // wp default = 1
+        lf_global_bw.write_bits(0, 2); // nb_transforms = 0
+        lf_global_bw.zero_pad_to_byte();
+
+        let mut payloads = std::vec::Vec::with_capacity(12);
+        payloads.push(lf_global_bw.bytes); // LfGlobal
+        payloads.push(std::vec::Vec::new()); // LfGroup(0) (unused)
+        payloads.push(std::vec::Vec::new()); // HfGlobal (unused)
+        let mut tile_vals = [0u8; 9];
+        for (g, slot) in tile_vals.iter_mut().enumerate() {
+            let v = ((g * 23 + 17) & 0xFF) as u8;
+            *slot = v;
+            payloads.push(build_constant_modular_pass_group(v));
+        }
+
+        // Append TOC (permuted_toc = 0, 12 sizes, zero-padded, then payloads).
+        hdr.write_bits(0, 1); // permuted_toc = 0
+        hdr.zero_pad_to_byte();
+        for p in &payloads {
+            hdr.write_u32_var(
+                p.len() as u32,
+                [10, 14, 22, 30],
+                [0, 1024, 17408, 4_211_712],
+            );
+        }
+        hdr.zero_pad_to_byte();
+        for p in &payloads {
+            hdr.write_bytes(p);
+        }
+
+        let jxl = hdr.bytes;
+        let policy = SecurityPolicy::default();
+        let mut got = std::vec![0u8; 600 * 600 * 4];
+        let (w, h) = decode_jxl(&jxl, &policy, &mut got).expect("decode 600x600 multi-group JXL");
+        assert_eq!((w, h), (600, 600));
+
+        let mut max_delta = 0u8;
+        for y in 0..600usize {
+            let gy = y / 256;
+            for x in 0..600usize {
+                let gx = x / 256;
+                let g = gy * 3 + gx;
+                let expected = [tile_vals[g], tile_vals[g], tile_vals[g], 255u8];
+                let off = (y * 600 + x) * 4;
+                for c in 0..4usize {
+                    let d = got[off + c].abs_diff(expected[c]);
+                    if d > max_delta {
+                        max_delta = d;
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            max_delta, 0,
+            "600x600 multi-group Modular max_delta={max_delta}"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "alloc")]
+    fn jxl_real_vardct_300x260() {
+        let policy = SecurityPolicy::default();
+        let jxl_path = "../../tests/fixtures/real_vardct_300x260.jxl";
+        let ref_path = "../../tests/fixtures/ref_real_vardct_300x260.rgba";
+        let jxl = std::fs::read(jxl_path).expect("read real VarDCT fixture");
+        let expected = std::fs::read(ref_path).expect("read reference VarDCT RGBA");
+        let mut got = std::vec![0u8; 300 * 260 * 4];
+        let (width, height) =
+            decode_jxl(&jxl, &policy, &mut got).expect("decode real VarDCT 300x260 fixture");
+        assert_eq!((width, height), (300, 260), "{jxl_path}");
+        assert_eq!(got.len(), expected.len(), "{jxl_path}");
+
+        let mut max_delta = 0u8;
+        let mut sum_delta = 0u64;
+        for (&actual, &reference) in got.iter().zip(expected.iter()) {
+            let delta = actual.abs_diff(reference);
+            max_delta = max_delta.max(delta);
+            sum_delta += u64::from(delta);
+        }
+        let mae = sum_delta as f64 / expected.len() as f64;
+        assert!(
+            max_delta <= 1,
+            "{jxl_path}: max_delta={max_delta}, MAE={mae:.6}"
+        );
+        assert!(mae <= 0.25, "{jxl_path}: MAE={mae:.6}");
     }
 
     #[test]
