@@ -43,7 +43,7 @@ jobs:
         run: |
           python3 - <<'EOF'
           import pathlib, subprocess, sys
-          bin_ext = {".png", ".jpg", ".jpeg", ".webp", ".avif", ".gif", ".ico", ".pdf", ".wasm", ".dll", ".so", ".dylib", ".exe", ".bin"}
+          bin_ext = {".png", ".jpg", ".jpeg", ".webp", ".avif", ".gif", ".ico", ".pdf", ".wasm", ".dll", ".so", ".dylib", ".exe", ".bin", ".jxl", ".rgba", ".exr"}
           files = [
               f for f in subprocess.check_output(["git", "ls-files"], text=True, encoding="utf-8").splitlines()
               if pathlib.Path(f).exists() and pathlib.Path(f).suffix.lower() not in bin_ext
