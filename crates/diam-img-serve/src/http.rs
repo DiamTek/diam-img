@@ -36,13 +36,21 @@ pub const MAX_BODY_BYTES: usize = 25 * 1024 * 1024;
 
 /// Shared server telemetry and audit chain.
 pub struct ServeState {
+    /// Count of successfully sanitized requests.
     pub requests_ok: AtomicU64,
+    /// Count of rejected requests.
     pub requests_rejected: AtomicU64,
+    /// High-water mark of arena memory usage in bytes.
     pub peak_arena_bytes: AtomicUsize,
+    /// Number of initialized worker threads.
     pub workers_ready: usize,
+    /// Active OS sandbox backend label.
     pub sandbox_label: &'static str,
+    /// Optional constant-time bearer authentication token.
     pub auth_token: Option<String>,
+    /// Optional path to the persistent audit log file.
     pub audit_log_path: Option<std::path::PathBuf>,
+    /// Mutex-protected SHA-256 hash-chained audit log.
     pub audit: Mutex<AuditChain>,
 }
 
@@ -104,8 +112,8 @@ impl ServeInstance {
         let listener = TcpListener::bind(&cfg.bind_addr)?;
         let addr = listener.local_addr()?;
         let mut state = ServeState::new(cfg.workers.max(1), sandbox_label);
-        state.auth_token = cfg.auth_token.clone();
-        state.audit_log_path = cfg.audit_log_path.clone();
+        state.auth_token.clone_from(&cfg.auth_token);
+        state.audit_log_path.clone_from(&cfg.audit_log_path);
         let state = Arc::new(state);
         Ok(Self {
             listener,
@@ -530,7 +538,10 @@ fn write_response(
         body.len()
     );
     for (k, v) in extra_headers {
-        hdr.push_str(&format!("{k}: {v}\r\n"));
+        hdr.push_str(k);
+        hdr.push_str(": ");
+        hdr.push_str(v);
+        hdr.push_str("\r\n");
     }
     hdr.push_str("\r\n");
     stream.write_all(hdr.as_bytes())?;

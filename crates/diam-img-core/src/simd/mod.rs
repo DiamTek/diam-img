@@ -66,6 +66,7 @@ pub fn accumulate_weighted_row(dst: &mut [f32], src: &[f32], weight: f32) {
     {
         if std::is_x86_feature_detected!("avx2") {
             // SAFETY: `std::is_x86_feature_detected!("avx2")` verified CPU support at runtime.
+            #[allow(unsafe_code)]
             unsafe {
                 x86_64::accumulate_weighted_row_avx2(dst, src, weight);
             }
@@ -551,6 +552,9 @@ mod ring_alpha_tests {
             &mut dst,
         );
         assert!(r.is_ok());
-        assert!(dst.chunks(4).all(|px| px[3] >= 254));
+        assert!(
+            dst.chunks(4)
+                .all(|px| px.get(3).copied().unwrap_or(0) >= 254)
+        );
     }
 }

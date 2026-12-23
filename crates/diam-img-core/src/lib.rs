@@ -91,6 +91,14 @@ pub use stego::{
 pub use zeroize::{ZeroizeGuard, volatile_zero, volatile_zero_f32};
 
 #[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::large_stack_arrays,
+    missing_docs
+)]
 mod tests {
     use super::*;
 

@@ -29,23 +29,36 @@ use diam_img_core::{DiamError, SecurityPolicy, checked_rgba_bytes};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum ObuType {
+    /// Sequence header OBU (`OBU_SEQUENCE_HEADER`).
     SequenceHeader = 1,
+    /// Temporal delimiter OBU (`OBU_TEMPORAL_DELIMITER`).
     TemporalDelimiter = 2,
+    /// Frame header OBU (`OBU_FRAME_HEADER`).
     FrameHeader = 3,
+    /// Tile group OBU (`OBU_TILE_GROUP`).
     TileGroup = 4,
+    /// Metadata OBU (`OBU_METADATA`).
     Metadata = 5,
+    /// Combined frame header and tile group OBU (`OBU_FRAME`).
     Frame = 6,
+    /// Redundant frame header OBU (`OBU_REDUNDANT_FRAME_HEADER`).
     RedundantFrameHeader = 7,
+    /// Tile list OBU (`OBU_TILE_LIST`).
     TileList = 8,
+    /// Padding OBU (`OBU_PADDING`).
     Padding = 15,
 }
 
 /// Parsed AV1 sequence header summary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Av1SequenceHeader {
+    /// AV1 profile index (`0..=2`).
     pub seq_profile: u8,
+    /// Whether the bitstream represents a single still picture.
     pub still_picture: bool,
+    /// Maximum decoded frame width in pixels.
     pub max_frame_width: u32,
+    /// Maximum decoded frame height in pixels.
     pub max_frame_height: u32,
 }
 

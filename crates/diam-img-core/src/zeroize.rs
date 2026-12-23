@@ -25,6 +25,7 @@ pub fn volatile_zero(buf: &mut [u8]) {
     let ptr = buf.as_mut_ptr();
     for offset in 0..len {
         // SAFETY: `offset < len` and `ptr` is valid for `len` mutable bytes derived from `&mut [u8]`.
+        #[allow(unsafe_code)]
         unsafe {
             core::ptr::write_volatile(ptr.add(offset), 0u8);
         }
@@ -38,6 +39,7 @@ pub fn volatile_zero_f32(buf: &mut [f32]) {
     let ptr = buf.as_mut_ptr();
     for offset in 0..len {
         // SAFETY: `offset < len` and `ptr` is valid for `len` mutable `f32` elements from `&mut [f32]`.
+        #[allow(unsafe_code)]
         unsafe {
             core::ptr::write_volatile(ptr.add(offset), 0.0f32);
         }

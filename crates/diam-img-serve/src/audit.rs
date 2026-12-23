@@ -58,15 +58,12 @@ impl AuditEntry {
         h.update(&self.seq_id.to_le_bytes());
         h.update(&self.timestamp_utc_ms.to_le_bytes());
         h.update(&self.input_sha256);
-        match &self.output_sha256 {
-            Some(out) => {
-                h.update(&[1u8]);
-                h.update(out);
-            }
-            None => {
-                h.update(&[0u8]);
-                h.update(&[0u8; 32]);
-            }
+        if let Some(out) = &self.output_sha256 {
+            h.update(&[1u8]);
+            h.update(out);
+        } else {
+            h.update(&[0u8]);
+            h.update(&[0u8; 32]);
         }
         h.update(&self.status_code.to_le_bytes());
         h.update(&self.input_bytes.to_le_bytes());

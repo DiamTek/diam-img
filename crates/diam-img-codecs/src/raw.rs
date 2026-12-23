@@ -1138,7 +1138,7 @@ mod tests {
     #[test]
     fn raw_arw2_nef_cr3_decoders_and_malformed() {
         // ARW2 16-pixel block: max=1600, min=800, imax=0, imin=1
-        let mut bits: u128 = 1600 | (800 << 11) | (1 << 26);
+        let mut bits: u128 = 0x640 | (0x320 << 11) | (1 << 26);
         // Set first non-extremum delta (pixel 2) to 10.
         bits |= 10u128 << 30;
         let block = bits.to_le_bytes();

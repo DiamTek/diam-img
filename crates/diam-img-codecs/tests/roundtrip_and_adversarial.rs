@@ -15,6 +15,14 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 #![cfg(feature = "std")]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::assert_is_empty,
+    missing_docs
+)]
 
 use diam_img_codecs::{
     decode_avif_rgba, decode_jpeg_rgba, decode_png_rgba, decode_webp_rgba, detect_format,

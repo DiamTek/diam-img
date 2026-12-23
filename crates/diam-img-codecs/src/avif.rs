@@ -150,13 +150,10 @@ fn inspect_avif_internal(
     let mut found_ispe = false;
 
     while pos + 8 <= input.len() {
-        let (bsz, btype, bhdr) = match parse_box_header(input, pos) {
-            Ok(v) => v,
-            Err(_) => {
-                // Any non-box trailing bytes after mdat/meta are trailing polyglot payloads.
-                info.stripped_trailing_bytes = input.len().saturating_sub(pos);
-                break;
-            }
+        let Ok((bsz, btype, bhdr)) = parse_box_header(input, pos) else {
+            // Any non-box trailing bytes after mdat/meta are trailing polyglot payloads.
+            info.stripped_trailing_bytes = input.len().saturating_sub(pos);
+            break;
         };
         let body_start = pos + bhdr;
         let body_end = pos + bsz;

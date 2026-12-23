@@ -13,3 +13,6 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 diam-img-core = { version = "0.2.0", path = "../diam-img-core", features = ["std"] }
 diam-img-codecs = { version = "0.2.0", path = "../diam-img-codecs", features = ["std"] }
+
+[lints]
+workspace = true

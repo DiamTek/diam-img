@@ -30,3 +30,6 @@ diam-img-codecs = { version = "0.2.0", path = "../diam-img-codecs" }
 [package.metadata.docs.rs]
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
+
+[lints]
+workspace = true

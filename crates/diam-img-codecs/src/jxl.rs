@@ -1111,6 +1111,7 @@ fn is_diamtek_legacy_codestream(cs: &[u8]) -> bool {
         || (frame_type == 0 && is_modular == 0 && rct_type == 0)
 }
 
+/// Decodes a JPEG XL codestream or ISOBMFF container into tightly packed RGBA8 pixels.
 pub fn decode_jxl(
     input: &[u8],
     policy: &SecurityPolicy,
@@ -3331,6 +3332,7 @@ impl JxlAnsHistogram {
         }
     }
 
+    #[allow(clippy::same_functions_in_if_condition)]
     fn read_ans_prefix(br: &mut LsbBitReader<'_>) -> Result<u16, DiamError> {
         Ok(match br.read_bits(3)? {
             0 => 10,
@@ -3368,6 +3370,7 @@ impl JxlAnsHistogram {
         })
     }
 
+    #[allow(clippy::same_functions_in_if_condition)]
     fn parse(br: &mut LsbBitReader<'_>, log_alpha: u32) -> Result<Self, DiamError> {
         if !(5..=8).contains(&log_alpha) {
             return Err(DiamError::InvalidHeader);
@@ -4363,6 +4366,7 @@ pub struct JxlAnsAliasEntry {
 
 /// Returns `ceil(log2(v))` for `v >= 1` (`0` for `v <= 1`).
 #[cfg_attr(not(test), allow(dead_code))]
+#[allow(clippy::manual_bit_width)]
 fn ceil_log2_u32(v: u32) -> usize {
     if v <= 1 {
         return 0;
@@ -4556,6 +4560,7 @@ struct JxlLz77Config {
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
+#[allow(clippy::manual_bit_width)]
 fn jxl_add_log2_ceil(x: u32) -> usize {
     (u32::BITS - x.leading_zeros()) as usize
 }
@@ -6219,11 +6224,7 @@ fn parse_iso_jxl_frame_header_with_meta(
     if (flags & !0x80) != 0 {
         return Err(DiamError::UnsupportedFormat);
     }
-    let do_ycbcr = if !meta.xyb_encoded {
-        br.read_bits(1)? == 1
-    } else {
-        false
-    };
+    let do_ycbcr = !meta.xyb_encoded && br.read_bits(1)? == 1;
     if do_ycbcr {
         return Err(DiamError::UnsupportedFormat);
     }
@@ -6260,11 +6261,7 @@ fn parse_iso_jxl_frame_header_with_meta(
     if frame_type == 1 {
         let _lf_level = 1 + br.read_bits(2)?;
     }
-    let have_crop = if frame_type != 1 {
-        br.read_bits(1)? == 1
-    } else {
-        false
-    };
+    let have_crop = frame_type != 1 && br.read_bits(1)? == 1;
     if have_crop {
         return Err(DiamError::UnsupportedFormat);
     }

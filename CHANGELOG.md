@@ -2,6 +2,21 @@
 
 All notable changes to `diam-img` are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **JPEG XL (ISO/IEC 18181-1) Multi-Group Decoder (`diam-img-codecs`):**
+  - Full ISO/IEC 18181-1 (`0xFF 0x0A`) decoding for multi-group **Modular** frames (bit-exact `max_delta == 0` under `alloc`, including multi-LF-group and permuted TOC layouts).
+  - Full multi-group **VarDCT** decoding under `alloc` (`LfGlobal`, `LfGroup`, `HfGlobal`, `PassGroup` AC entropy decoding with `BlockContextMap` and `num_nzeroes`, `Dct2..256`/`Hornuss`/`Afv0..3` inverse transforms, Chroma-from-Luma, inverse Gaborish, 3-step Edge-Preserving Filter, and XYB-to-sRGB conversion).
+  - Preserved zero-heap `#![no_std]` `<= 64×64` fast path under `--no-default-features`.
+
+### Changed
+- **Workspace-Wide Safety & Panic-Freedom Lints:**
+  - Configured `[workspace.lints]` in root `Cargo.toml` inherited by all member crates (`[lints] workspace = true`), enforcing `unsafe_code = "deny"` (with `#![forbid(unsafe_code)]` preserved on `diam-img-codecs`, `diam-img-cli`, `diam-img-serve`, and safe modules of `diam-img-core`), `unused_must_use = "deny"`, `missing_docs = "warn"`, `clippy::pedantic = "deny"`, `clippy::unwrap_used = "deny"`, `clippy::expect_used = "deny"`, `clippy::panic = "deny"`, and `clippy::indexing_slicing = "deny"`.
+  - Applied scoped `#[allow(unsafe_code)]` strictly to isolated SIMD, volatile scrubbing, OS sandbox, C-ABI FFI, and WASM boundary modules, and test-only `#[allow(...)]` attributes strictly to `#[cfg(test)]` modules and integration tests.
+  - Added doc comments across `diam-img-codecs` (`av1.rs`, `jxl.rs`) and `diam-img-serve` (`http.rs`), and fixed remaining `clippy::pedantic` diagnostics across `diam-img-core`, `diam-img-codecs`, `diam-img-cli`, `diam-img-serve`, and `diam-img-wasm` (`cargo clippy --workspace --all-targets --all-features -- -D warnings` clean with 0 warnings).
+  - Updated `AGENTS.md` and `crates/diam-img-codecs/README.md` to document the compiler-enforced lint guarantees.
+
 ## [0.2.0] - 2026-12-16
 
 ### Security & Hardening

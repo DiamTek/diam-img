@@ -50,6 +50,7 @@ pub struct BatchOpts {
 
 /// Options for `sanitize` / `clean`.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct SanitizeOpts {
     pub input_path: String,
     pub output_path: String,
@@ -63,6 +64,7 @@ pub struct SanitizeOpts {
 
 /// Options for `inspect`.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct InspectOpts {
     pub input_path: String,
     pub policy: SecurityPolicy,
@@ -246,8 +248,8 @@ where
     if !is_inspect && output_path.is_none() && !positionals.is_empty() {
         output_path = Some(positionals.remove(0));
     }
-    if !positionals.is_empty() {
-        return Err(format!("unexpected argument '{}'", positionals[0]));
+    if let Some(extra) = positionals.first() {
+        return Err(format!("unexpected argument '{extra}'"));
     }
 
     let in_path = input_path.ok_or_else(|| "missing input path (--in)".to_string())?;

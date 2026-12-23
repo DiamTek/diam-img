@@ -16,6 +16,18 @@
 
 //! Zero-dependency WebAssembly (`wasm32`) bindings for client-side image sanitization.
 
+#![allow(unsafe_code)]
+#![cfg_attr(
+    test,
+    allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing,
+        missing_docs
+    )
+)]
+
 use diam_img_codecs::sanitize_image_to_vec;
 use diam_img_core::{
     DEFAULT_ARENA_BYTES, ImageFormat, OwnedArena, SecurityPolicy, SecurityProfile,
@@ -29,7 +41,8 @@ pub fn sanitize_bytes(
     paranoid: bool,
 ) -> Result<Vec<u8>, u32> {
     let policy = SecurityPolicy {
-        output_format: ImageFormat::from_u8(output_format).map_err(|e| e.status_code())?,
+        output_format: ImageFormat::from_u8(output_format)
+            .map_err(diam_img_core::DiamError::status_code)?,
         quality: quality.clamp(1, 100),
         profile: if paranoid {
             SecurityProfile::Paranoid
@@ -40,8 +53,8 @@ pub fn sanitize_bytes(
     };
     let mut owned = OwnedArena::try_new(DEFAULT_ARENA_BYTES).ok_or(6u32)?;
     let mut arena = owned.as_arena();
-    let (out, _) =
-        sanitize_image_to_vec(input, &mut arena, &policy).map_err(|e| e.status_code())?;
+    let (out, _) = sanitize_image_to_vec(input, &mut arena, &policy)
+        .map_err(diam_img_core::DiamError::status_code)?;
     Ok(out)
 }
 

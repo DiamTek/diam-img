@@ -26,6 +26,7 @@ Images fitting within the caller-supplied `Arena` execute with zero heap allocat
 ## Security Guarantees
 
 - `#![forbid(unsafe_code)]` across every parser, decoder, and encoder.
+- Compiler-enforced panic-free library builds via workspace `[workspace.lints]` (`clippy::pedantic`, `clippy::unwrap_used`, `clippy::expect_used`, `clippy::panic`, `clippy::indexing_slicing`, and `unused_must_use` denied; malformed or adversarial inputs return typed `DiamError` values).
 - Strict header dimension and inflation-ratio caps before pixel allocation.
 - Discards all `EXIF`, `XMP`, `IPTC`, text chunks, non-canonical ICC profiles, and trailing polyglot bytes.
 

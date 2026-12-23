@@ -19,6 +19,18 @@
 //! Exposes [`diam_ctx_create`], [`diam_sanitize_buffer`], [`diam_ctx_destroy`],
 //! [`diam_policy_default`], and [`diam_version`] matching `include/diam_img.h`.
 
+#![allow(unsafe_code)]
+#![cfg_attr(
+    test,
+    allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing,
+        missing_docs
+    )
+)]
+
 use core::ffi::c_char;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 

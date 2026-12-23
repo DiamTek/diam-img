@@ -23,3 +23,53 @@ lto = true
 codegen-units = 1
 opt-level = 3
 strip = "symbols"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+pedantic = { level = "deny", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+
+cast_possible_truncation = { level = "allow", priority = 1 }
+cast_sign_loss = { level = "allow", priority = 1 }
+cast_precision_loss = { level = "allow", priority = 1 }
+cast_possible_wrap = { level = "allow", priority = 1 }
+similar_names = { level = "allow", priority = 1 }
+module_name_repetitions = { level = "allow", priority = 1 }
+missing_errors_doc = { level = "allow", priority = 1 }
+doc_markdown = { level = "allow", priority = 1 }
+items_after_statements = { level = "allow", priority = 1 }
+too_many_lines = { level = "allow", priority = 1 }
+unnecessary_wraps = { level = "allow", priority = 1 }
+many_single_char_names = { level = "allow", priority = 1 }
+unreadable_literal = { level = "allow", priority = 1 }
+manual_midpoint = { level = "allow", priority = 1 }
+cast_lossless = { level = "allow", priority = 1 }
+if_not_else = { level = "allow", priority = 1 }
+used_underscore_binding = { level = "allow", priority = 1 }
+semicolon_if_nothing_returned = { level = "allow", priority = 1 }
+comparison_chain = { level = "allow", priority = 1 }
+bool_to_int_with_if = { level = "allow", priority = 1 }
+match_same_arms = { level = "allow", priority = 1 }
+map_unwrap_or = { level = "allow", priority = 1 }
+bool_comparison = { level = "allow", priority = 1 }
+redundant_else = { level = "allow", priority = 1 }
+verbose_bit_mask = { level = "allow", priority = 1 }
+if_same_then_else = { level = "allow", priority = 1 }
+manual_ilog2 = { level = "allow", priority = 1 }
+collapsible_if = { level = "allow", priority = 1 }
+large_stack_arrays = { level = "allow", priority = 1 }
+single_match = { level = "allow", priority = 1 }
+explicit_iter_loop = { level = "allow", priority = 1 }
+must_use_candidate = { level = "allow", priority = 1 }
+float_cmp = { level = "allow", priority = 1 }
+range_plus_one = { level = "allow", priority = 1 }
+no_effect_underscore_binding = { level = "allow", priority = 1 }
+unusual_byte_groupings = { level = "allow", priority = 1 }
+manual_let_else = { level = "allow", priority = 1 }

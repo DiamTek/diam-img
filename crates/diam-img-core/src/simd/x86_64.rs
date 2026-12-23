@@ -29,6 +29,7 @@ use super::scalar::accumulate_weighted_row_scalar;
 /// Caller must ensure the CPU supports the `avx2` target feature.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
+#[allow(unsafe_code)]
 pub unsafe fn accumulate_weighted_row_avx2(dst: &mut [f32], src: &[f32], weight: f32) {
     let len = dst.len().min(src.len());
     let w_vec = _mm256_set1_ps(weight);
@@ -39,6 +40,7 @@ pub unsafe fn accumulate_weighted_row_avx2(dst: &mut [f32], src: &[f32], weight:
     while i + 8 <= len {
         // SAFETY: `i + 8 <= len <= dst.len()` and `src.len()`, so both 8-float unaligned
         // accesses are within valid slice bounds. AVX2 is guaranteed by caller invariant.
+        #[allow(unsafe_code)]
         unsafe {
             let d = _mm256_loadu_ps(dst_ptr.add(i));
             let s = _mm256_loadu_ps(src_ptr.add(i));

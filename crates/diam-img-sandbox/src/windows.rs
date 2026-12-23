@@ -16,6 +16,8 @@
 
 //! Windows Job Object, dynamic-code mitigation, and `VirtualLock` memory pinning.
 
+#![allow(unsafe_code, clippy::struct_field_names, clippy::borrow_as_ptr)]
+
 use core::ffi::c_void;
 use diam_img_core::DiamError;
 

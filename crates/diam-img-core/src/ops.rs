@@ -349,6 +349,13 @@ pub fn unpremultiply_alpha_rgba(buf: &mut [u8], width: u32, height: u32) -> Resu
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    missing_docs
+)]
 mod tests {
     use super::*;
 
@@ -379,6 +386,6 @@ mod tests {
         premultiply_alpha_rgba(&mut pm, 1, 1).unwrap();
         assert_eq!(pm[0], 100);
         unpremultiply_alpha_rgba(&mut pm, 1, 1).unwrap();
-        assert!((pm[0] as i16 - 200).abs() <= 2);
+        assert!((i16::from(pm[0]) - 200).abs() <= 2);
     }
 }
