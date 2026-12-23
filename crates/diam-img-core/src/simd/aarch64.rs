@@ -27,6 +27,7 @@ use super::scalar::accumulate_weighted_row_scalar;
 /// Caller must ensure the CPU supports the `neon` target feature.
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
+#[allow(unsafe_code)]
 pub unsafe fn accumulate_weighted_row_neon(dst: &mut [f32], src: &[f32], weight: f32) {
     let len = dst.len().min(src.len());
     let w_vec = vdupq_n_f32(weight);
@@ -37,6 +38,7 @@ pub unsafe fn accumulate_weighted_row_neon(dst: &mut [f32], src: &[f32], weight:
     while i + 4 <= len {
         // SAFETY: `i + 4 <= len <= dst.len()` and `src.len()`, so both 4-float accesses are
         // within valid slice bounds. NEON is guaranteed by caller invariant.
+        #[allow(unsafe_code)]
         unsafe {
             let d = vld1q_f32(dst_ptr.add(i));
             let s = vld1q_f32(src_ptr.add(i));

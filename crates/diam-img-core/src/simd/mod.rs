@@ -76,6 +76,7 @@ pub fn accumulate_weighted_row(dst: &mut [f32], src: &[f32], weight: f32) {
     #[cfg(all(target_arch = "x86_64", not(feature = "std"), target_feature = "avx2"))]
     {
         // SAFETY: `target_feature = "avx2"` is enabled statically at compile time.
+        #[allow(unsafe_code)]
         unsafe {
             x86_64::accumulate_weighted_row_avx2(dst, src, weight);
         }
@@ -84,6 +85,7 @@ pub fn accumulate_weighted_row(dst: &mut [f32], src: &[f32], weight: f32) {
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     {
         // SAFETY: ARMv8 AArch64 baseline guarantees NEON when `target_feature = "neon"` is set.
+        #[allow(unsafe_code)]
         unsafe {
             aarch64::accumulate_weighted_row_neon(dst, src, weight);
         }

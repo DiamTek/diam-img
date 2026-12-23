@@ -16,6 +16,8 @@
 
 //! Linux `PR_SET_NO_NEW_PRIVS`, `seccomp-bpf` syscall filter, `Landlock`, and `mlock`.
 
+#![allow(unsafe_code, clippy::borrow_as_ptr)]
+
 use core::ffi::{c_int, c_long, c_ulong, c_void};
 use diam_img_core::DiamError;
 

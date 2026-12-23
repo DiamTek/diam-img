@@ -16,6 +16,8 @@
 
 //! macOS resource limits (`RLIMIT_CORE = 0`, `RLIMIT_AS`) and `mlock` memory pinning.
 
+#![allow(unsafe_code, clippy::borrow_as_ptr)]
+
 use core::ffi::{c_int, c_void};
 use diam_img_core::DiamError;
 
