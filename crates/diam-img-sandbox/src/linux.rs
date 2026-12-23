@@ -278,20 +278,26 @@ pub fn apply_linux_sandbox(
             filters[5] = kill;
             for (idx, &nr) in ALLOWED_SYSCALLS.iter().enumerate() {
                 let jump_to_allow = (count - idx) as u8;
-                filters[PROLOGUE_LEN + idx] = SockFilter {
-                    code: BPF_JMP | BPF_JEQ | BPF_K,
-                    jt: jump_to_allow,
+                if let Some(slot) = filters.get_mut(PROLOGUE_LEN + idx) {
+                    *slot = SockFilter {
+                        code: BPF_JMP | BPF_JEQ | BPF_K,
+                        jt: jump_to_allow,
+                        jf: 0,
+                        k: nr,
+                    };
+                }
+            }
+            if let Some(slot) = filters.get_mut(PROLOGUE_LEN + count) {
+                *slot = kill;
+            }
+            if let Some(slot) = filters.get_mut(PROLOGUE_LEN + 1 + count) {
+                *slot = SockFilter {
+                    code: BPF_RET | BPF_K,
+                    jt: 0,
                     jf: 0,
-                    k: nr,
+                    k: SECCOMP_RET_ALLOW,
                 };
             }
-            filters[PROLOGUE_LEN + count] = kill;
-            filters[PROLOGUE_LEN + 1 + count] = SockFilter {
-                code: BPF_RET | BPF_K,
-                jt: 0,
-                jf: 0,
-                k: SECCOMP_RET_ALLOW,
-            };
 
             let prog = SockFprog {
                 len: (PROLOGUE_LEN + 2 + count) as u16,
