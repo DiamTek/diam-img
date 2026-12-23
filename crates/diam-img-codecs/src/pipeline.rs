@@ -32,7 +32,10 @@ use crate::gif::{decode_gif_rgba, encode_gif_rgba, inspect_gif};
 use crate::heic::{decode_heic, encode_heic_rgba, is_heic, parse_heic_container};
 use crate::ico::{decode_ico_rgba, encode_ico_rgba, inspect_ico};
 use crate::jpeg::{decode_jpeg_rgba, encode_jpeg_rgba, inspect_jpeg};
-use crate::jxl::{decode_jxl, encode_jxl, is_jxl, parse_jxl_info};
+use crate::jxl::{
+    JxlParallelRunner, SequentialJxlRunner, decode_jxl_with_runner, encode_jxl_with_runner, is_jxl,
+    parse_jxl_info,
+};
 use crate::png::{decode_png_rgba, encode_png_rgba, inspect_png};
 use crate::qoi::{decode_qoi_rgba, encode_qoi_rgba, inspect_qoi};
 use crate::raw::{decode_raw_rgba, encode_raw_dng_rgba, inspect_raw_dims};
@@ -189,16 +192,29 @@ pub fn sanitize_image(
     arena: &mut Arena<'_>,
     policy: &SecurityPolicy,
 ) -> Result<(usize, ImageMetadataReport), DiamError> {
-    let result = sanitize_image_inner(input, out_buf, arena, policy);
-    arena.scrub();
-    result
+    sanitize_image_with_jxl_runner(input, out_buf, arena, policy, &SequentialJxlRunner)
 }
 
-fn sanitize_image_inner(
+/// Sanitizes an untrusted input image into `out_buf` using the caller-supplied `arena`
+/// and a custom [`JxlParallelRunner`] for multi-group JPEG XL transcodes.
+pub fn sanitize_image_with_jxl_runner<R: JxlParallelRunner>(
     input: &[u8],
     out_buf: &mut [u8],
     arena: &mut Arena<'_>,
     policy: &SecurityPolicy,
+    runner: &R,
+) -> Result<(usize, ImageMetadataReport), DiamError> {
+    let result = sanitize_image_inner(input, out_buf, arena, policy, runner);
+    arena.scrub();
+    result
+}
+
+fn sanitize_image_inner<R: JxlParallelRunner>(
+    input: &[u8],
+    out_buf: &mut [u8],
+    arena: &mut Arena<'_>,
+    policy: &SecurityPolicy,
+    runner: &R,
 ) -> Result<(usize, ImageMetadataReport), DiamError> {
     let header_report = inspect_image(input, policy)?;
     let in_w = header_report.input_width;
@@ -249,6 +265,7 @@ fn sanitize_image_inner(
                 policy,
                 sub_arena,
                 in_rgba,
+                runner,
             )?;
 
             // Color normalization & transparent-channel scrubbing before resampling.
@@ -288,6 +305,7 @@ fn sanitize_image_inner(
                 policy.quality,
                 sub_arena,
                 out_buf,
+                runner,
             )?;
 
             report.output_width = dst_w;
@@ -310,6 +328,7 @@ fn sanitize_image_inner(
             effective_orientation,
             dst_w,
             dst_h,
+            runner,
         )
     }
     #[cfg(not(feature = "std"))]
@@ -318,12 +337,13 @@ fn sanitize_image_inner(
     }
 }
 
-fn decode_by_format(
+fn decode_by_format<R: JxlParallelRunner>(
     fmt: ImageFormat,
     input: &[u8],
     policy: &SecurityPolicy,
     arena: &mut Arena<'_>,
     dst_rgba: &mut [u8],
+    runner: &R,
 ) -> Result<ImageMetadataReport, DiamError> {
     match fmt {
         ImageFormat::Png => decode_png_rgba(input, policy, arena, dst_rgba),
@@ -336,7 +356,7 @@ fn decode_by_format(
         ImageFormat::Qoi => decode_qoi_rgba(input, policy, arena, dst_rgba),
         ImageFormat::Tga => decode_tga_rgba(input, policy, arena, dst_rgba),
         ImageFormat::Jxl => {
-            let (w, h) = decode_jxl(input, policy, dst_rgba)?;
+            let (w, h) = decode_jxl_with_runner(input, policy, dst_rgba, runner)?;
             Ok(simple_report(
                 ImageFormat::Jxl,
                 policy.output_format,
@@ -378,7 +398,8 @@ fn decode_by_format(
     }
 }
 
-fn encode_by_format(
+#[allow(clippy::too_many_arguments)]
+fn encode_by_format<R: JxlParallelRunner>(
     fmt: ImageFormat,
     rgba: &[u8],
     width: u32,
@@ -386,6 +407,7 @@ fn encode_by_format(
     quality: u8,
     arena: &mut Arena<'_>,
     out_buf: &mut [u8],
+    runner: &R,
 ) -> Result<usize, DiamError> {
     match fmt {
         ImageFormat::Png => encode_png_rgba(rgba, width, height, arena, out_buf),
@@ -397,7 +419,7 @@ fn encode_by_format(
         ImageFormat::Ico => encode_ico_rgba(rgba, width, height, arena, out_buf),
         ImageFormat::Qoi => encode_qoi_rgba(rgba, width, height, out_buf),
         ImageFormat::Tga => encode_tga_rgba(rgba, width, height, out_buf),
-        ImageFormat::Jxl => encode_jxl(rgba, width, height, out_buf),
+        ImageFormat::Jxl => encode_jxl_with_runner(rgba, width, height, out_buf, runner),
         ImageFormat::Heic => encode_heic_rgba(rgba, width, height, out_buf),
         ImageFormat::Exr => encode_exr_rgba(rgba, width, height, out_buf),
         ImageFormat::Raw => encode_raw_dng_rgba(rgba, width, height, out_buf),
@@ -428,7 +450,7 @@ impl Drop for ScrubbedVec {
 
 #[cfg(feature = "std")]
 #[allow(clippy::too_many_arguments)]
-fn sanitize_large_std(
+fn sanitize_large_std<R: JxlParallelRunner>(
     input: &[u8],
     out_buf: &mut [u8],
     arena: &mut Arena<'_>,
@@ -437,6 +459,7 @@ fn sanitize_large_std(
     effective_orientation: Orientation,
     dst_w: u32,
     dst_h: u32,
+    runner: &R,
 ) -> Result<(usize, ImageMetadataReport), DiamError> {
     let in_w = header_report.input_width;
     let in_h = header_report.input_height;
@@ -450,6 +473,7 @@ fn sanitize_large_std(
         policy,
         arena,
         &mut in_rgba.0,
+        runner,
     )?;
 
     normalize_pixels(&mut in_rgba.0, report.color_space);
@@ -499,6 +523,7 @@ fn sanitize_large_std(
         policy.quality,
         arena,
         out_buf,
+        runner,
     )?;
 
     report.output_width = dst_w;
@@ -515,6 +540,18 @@ pub fn sanitize_image_to_vec(
     arena: &mut Arena<'_>,
     policy: &SecurityPolicy,
 ) -> Result<(std::vec::Vec<u8>, ImageMetadataReport), DiamError> {
+    sanitize_image_to_vec_with_jxl_runner(input, arena, policy, &SequentialJxlRunner)
+}
+
+/// Convenience wrapper for `std` callers that allocates an appropriately sized output `Vec<u8>`
+/// and forwards a custom [`JxlParallelRunner`] for multi-group JPEG XL transcodes.
+#[cfg(feature = "std")]
+pub fn sanitize_image_to_vec_with_jxl_runner<R: JxlParallelRunner>(
+    input: &[u8],
+    arena: &mut Arena<'_>,
+    policy: &SecurityPolicy,
+    runner: &R,
+) -> Result<(std::vec::Vec<u8>, ImageMetadataReport), DiamError> {
     let info = inspect_image(input, policy)?;
     let (tw, th) = compute_target_dimensions(
         info.input_width,
@@ -526,7 +563,7 @@ pub fn sanitize_image_to_vec(
         .saturating_add(65_536)
         .max(128 * 1024);
     let mut out = std::vec![0u8; max_out];
-    let (written, report) = sanitize_image(input, &mut out, arena, policy)?;
+    let (written, report) = sanitize_image_with_jxl_runner(input, &mut out, arena, policy, runner)?;
     out.truncate(written);
     Ok((out, report))
 }

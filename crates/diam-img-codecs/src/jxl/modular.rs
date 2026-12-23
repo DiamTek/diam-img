@@ -3227,3 +3227,88 @@ pub(super) fn decode_iso_jxl_modular_frame(
     }
     Ok((width, height))
 }
+
+/// Reversible Color Transform (RCT) candidate evaluated by the Modular encoder.
+#[cfg(feature = "alloc")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) enum ModularRctCandidate {
+    /// Identity (no RCT transform).
+    None,
+    /// `SubGreen` (`R - G, G, B - G`).
+    SubGreen,
+    /// Reversible `YCoCg`.
+    YCoCg,
+}
+
+/// Evaluates `None`, `SubGreen`, and `YCoCg` RCT candidates by residual L1 energy and returns
+/// the lowest-cost transform for the given RGBA8 pixels.
+#[cfg(feature = "alloc")]
+#[allow(dead_code)]
+pub(crate) fn select_best_modular_rct(rgba: &[u8]) -> ModularRctCandidate {
+    let mut e_none = 0u64;
+    let mut e_subg = 0u64;
+    let mut e_ycocg = 0u64;
+    for px in rgba.as_chunks::<4>().0.iter().take(4096) {
+        let r = i32::from(px[0]);
+        let g = i32::from(px[1]);
+        let b = i32::from(px[2]);
+        e_none = e_none.saturating_add(u64::from(
+            r.unsigned_abs() + g.unsigned_abs() + b.unsigned_abs(),
+        ));
+        let dr = r - g;
+        let db = b - g;
+        e_subg = e_subg.saturating_add(u64::from(
+            dr.unsigned_abs() + g.unsigned_abs() + db.unsigned_abs(),
+        ));
+        let co = r - b;
+        let tmp = b + (co >> 1);
+        let cg = g - tmp;
+        let y = tmp + (cg >> 1);
+        e_ycocg = e_ycocg.saturating_add(u64::from(
+            y.unsigned_abs() + co.unsigned_abs() + cg.unsigned_abs(),
+        ));
+    }
+    if e_ycocg <= e_subg && e_ycocg <= e_none {
+        ModularRctCandidate::YCoCg
+    } else if e_subg <= e_none {
+        ModularRctCandidate::SubGreen
+    } else {
+        ModularRctCandidate::None
+    }
+}
+
+/// Builds a compact color palette if the RGBA8 image contains at most `max_colors` unique colors
+/// (suitable for Modular `Palette` encoding on UI/icon assets).
+#[cfg(feature = "alloc")]
+#[allow(dead_code)]
+pub(crate) fn extract_modular_palette(
+    rgba: &[u8],
+    max_colors: usize,
+) -> Option<(alloc::vec::Vec<[u8; 4]>, alloc::vec::Vec<u8>)> {
+    let cap = max_colors.min(256);
+    let mut palette: alloc::vec::Vec<[u8; 4]> = alloc::vec::Vec::new();
+    let chunks = rgba.as_chunks::<4>().0;
+    let mut indices = alloc::vec::Vec::with_capacity(chunks.len());
+    for &px in chunks {
+        if let Some(pos) = palette.iter().position(|&c| c == px) {
+            indices.push(pos as u8);
+        } else {
+            if palette.len() >= cap {
+                return None;
+            }
+            let idx = palette.len() as u8;
+            palette.push(px);
+            indices.push(idx);
+        }
+    }
+    Some((palette, indices))
+}
+
+/// Selects between Weighted Predictor (`WP`) and `Gradient` predictor based on local residual
+/// magnitude for Modular MA tree leaf splitting.
+#[cfg(feature = "alloc")]
+#[allow(dead_code)]
+pub(crate) const fn select_ma_leaf_predictor(grad_energy: u32, wp_energy: u32) -> u8 {
+    if wp_energy < grad_energy { 6 } else { 5 }
+}

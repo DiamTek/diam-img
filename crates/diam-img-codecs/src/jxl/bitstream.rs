@@ -332,6 +332,7 @@ pub struct IsoJxlBlendingInfo {
 }
 
 /// Parsed ISO/IEC 18181-1 `FrameHeader` subset for still-image codestreams.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct IsoJxlFrameHeader {
     /// `0` = RegularFrame, `1` = LfFrame, `2` = ReferenceOnly, `3` = SkipProgressive.
@@ -340,6 +341,12 @@ pub struct IsoJxlFrameHeader {
     pub encoding: u8,
     /// Upsampling factor (`1`, `2`, `4`, or `8`).
     pub upsampling: u8,
+    /// Per-extra-channel upsampling factors (`1`, `2`, `4`, or `8`).
+    pub ec_upsampling: [u8; 4],
+    /// LF pyramid level (`1..=4`) when `frame_type == 1` (`LfFrame`), else `0`.
+    pub lf_level: u8,
+    /// Whether this `RegularFrame` reuses a previously decoded `LfFrame`.
+    pub use_lf_frame: bool,
     /// Number of passes (`1` by default, valid range `1..=11`).
     pub num_passes: u32,
     /// Number of downsampled preview passes (`0..=4`).
@@ -483,6 +490,9 @@ pub(super) fn parse_iso_jxl_frame_header(
             frame_type: 0,
             encoding: 0,
             upsampling: 1,
+            ec_upsampling: [1; 4],
+            lf_level: 0,
+            use_lf_frame: false,
             num_passes: 1,
             num_ds: 0,
             pass_shifts: [0; 11],
@@ -601,6 +611,9 @@ pub(super) fn parse_iso_jxl_frame_header(
         frame_type,
         encoding,
         upsampling,
+        ec_upsampling: [1; 4],
+        lf_level: 0,
+        use_lf_frame: false,
         num_passes,
         num_ds,
         pass_shifts,
@@ -958,6 +971,9 @@ pub(super) struct IsoJxlImageMetadata {
     pub(super) have_animation: bool,
     pub(super) have_timecodes: bool,
     pub(super) colour_encoding: crate::jxl::icc::JxlColourEncoding,
+    pub(super) has_custom_up2: bool,
+    pub(super) has_custom_up4: bool,
+    pub(super) has_custom_up8: bool,
 }
 
 impl Default for IsoJxlImageMetadata {
@@ -976,6 +992,9 @@ impl Default for IsoJxlImageMetadata {
             have_animation: false,
             have_timecodes: false,
             colour_encoding: crate::jxl::icc::JxlColourEncoding::default(),
+            has_custom_up2: false,
+            has_custom_up4: false,
+            has_custom_up8: false,
         }
     }
 }
@@ -1264,6 +1283,9 @@ pub(super) fn parse_iso_jxl_image_metadata(
     }
     skip_iso_jxl_extensions(br)?;
     let default_m = br.read_bits(1)? == 1;
+    let mut has_custom_up2 = false;
+    let mut has_custom_up4 = false;
+    let mut has_custom_up8 = false;
     if !default_m {
         if xyb_encoded {
             for _ in 0..16 {
@@ -1272,16 +1294,19 @@ pub(super) fn parse_iso_jxl_image_metadata(
         }
         let cw_mask = br.read_bits(3)?;
         if (cw_mask & 1) != 0 {
+            has_custom_up2 = true;
             for _ in 0..15 {
                 let _ = br.read_bits(16)?;
             }
         }
         if (cw_mask & 2) != 0 {
+            has_custom_up4 = true;
             for _ in 0..55 {
                 let _ = br.read_bits(16)?;
             }
         }
         if (cw_mask & 4) != 0 {
+            has_custom_up8 = true;
             for _ in 0..210 {
                 let _ = br.read_bits(16)?;
             }
@@ -1302,6 +1327,9 @@ pub(super) fn parse_iso_jxl_image_metadata(
         have_animation,
         have_timecodes,
         colour_encoding,
+        has_custom_up2,
+        has_custom_up4,
+        has_custom_up8,
     })
 }
 
@@ -1353,6 +1381,9 @@ pub(super) fn parse_iso_jxl_frame_header_with_meta(
                 frame_type: 0,
                 encoding: 0,
                 upsampling: 1,
+                ec_upsampling: [1; 4],
+                lf_level: 0,
+                use_lf_frame: false,
                 num_passes: 1,
                 num_ds: 0,
                 pass_shifts: [0; 11],
@@ -1399,8 +1430,17 @@ pub(super) fn parse_iso_jxl_frame_header_with_meta(
         2 => 4,
         _ => 8,
     };
-    for _ in 0..meta.num_extra {
-        let _ec_up = br.read_bits(2)?;
+    let mut ec_upsampling = [1u8; 4];
+    for idx in 0..meta.num_extra {
+        let ec_up = match br.read_bits(2)? {
+            0 => 1u8,
+            1 => 2,
+            2 => 4,
+            _ => 8,
+        };
+        if let Some(slot) = ec_upsampling.get_mut(idx) {
+            *slot = ec_up;
+        }
     }
     let group_size_shift = if encoding == 1 { br.read_bits(2)? } else { 1 };
     let group_dim = 128u32 << group_size_shift;
@@ -1419,9 +1459,12 @@ pub(super) fn parse_iso_jxl_frame_header_with_meta(
     } else {
         (1, 0, [0; 11], [1; 4], [0; 4])
     };
-    if frame_type == 1 {
-        let _lf_level = 1 + br.read_bits(2)?;
-    }
+    let lf_level = if frame_type == 1 {
+        1 + br.read_bits(2)? as u8
+    } else {
+        0
+    };
+    let use_lf_frame = frame_type == 0 && (flags & 0x02) != 0;
     let have_crop = frame_type != 1 && br.read_bits(1)? == 1;
     let mut crop_x0 = 0i32;
     let mut crop_y0 = 0i32;
@@ -1516,6 +1559,9 @@ pub(super) fn parse_iso_jxl_frame_header_with_meta(
             frame_type,
             encoding,
             upsampling,
+            ec_upsampling,
+            lf_level,
+            use_lf_frame,
             num_passes,
             num_ds,
             pass_shifts,

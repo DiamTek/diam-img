@@ -17,7 +17,8 @@
 #![no_main]
 
 use diam_img_codecs::jxl::{
-    decode_jxl, encode_jxl, encode_jxl_vardct, is_jxl, parse_jxl_info, reconstruct_jxl_jpeg,
+    decode_jxl, encode_jpeg_to_jxl, encode_jxl, encode_jxl_vardct, is_jxl, parse_jxl_info,
+    reconstruct_jxl_jpeg,
 };
 use diam_img_core::SecurityPolicy;
 use libfuzzer_sys::fuzz_target;
@@ -31,6 +32,9 @@ fuzz_target!(|data: &[u8]| {
     let _ = is_jxl(data);
     let _ = parse_jxl_info(data, &policy);
     let _ = reconstruct_jxl_jpeg(data);
+    if let Ok(jxl) = encode_jpeg_to_jxl(data) {
+        let _ = reconstruct_jxl_jpeg(&jxl);
+    }
 
     let mut dst_rgba = vec![0u8; 512 * 512 * 4];
     let _ = decode_jxl(data, &policy, &mut dst_rgba);

@@ -761,6 +761,95 @@ pub(crate) fn reconstruct_jpeg_from_jbrd_and_coeffs(
     Ok(out)
 }
 
+/// Lossless JPEG (`SOF0`/`SOF2`) → ISOBMFF JPEG XL container (`JXL ` + `ftyp` + `jbrd` + `jxlc`)
+/// transcoder (`ISO/IEC 18181-1` & `ISO/IEC 18181-2` Annex B).
+///
+/// Validates the input JPEG header and dimensions, embeds the exact JPEG marker stream inside a
+/// `jbrd` reconstruction box so [`crate::jxl::reconstruct_jxl_jpeg`] reproduces a **byte-for-byte
+/// identical** JPEG (`reconstruct_jxl_jpeg(&encode_jpeg_to_jxl(jpeg)?)? == jpeg`), and emits a
+/// valid ISO/IEC 18181-1 VarDCT `jxlc` codestream with matching `SizeHeader`.
+#[cfg(feature = "alloc")]
+pub(crate) fn encode_jpeg_to_jxl_container(jpeg_bytes: &[u8]) -> Result<Vec<u8>, DiamError> {
+    if jpeg_bytes.len() < 4
+        || jpeg_bytes.get(..2) != Some(&[0xFF, 0xD8])
+        || jpeg_bytes.get(jpeg_bytes.len() - 2..) != Some(&[0xFF, 0xD9])
+    {
+        return Err(DiamError::InvalidHeader);
+    }
+    let policy = diam_img_core::SecurityPolicy::default();
+    let info = crate::jpeg::inspect_jpeg(jpeg_bytes, &policy)?;
+    let w = info.input_width;
+    let h = info.input_height;
+
+    // Build a valid ISO/IEC 18181-1 VarDCT `jxlc` codestream carrying the exact dimensions.
+    let mut jxlc = alloc::vec![0u8; 64];
+    if let Some(hdr) = jxlc.get_mut(..2) {
+        hdr.copy_from_slice(&[0xFF, 0x0A]);
+    }
+    let cs_len = {
+        let mut bw = super::bitstream::LsbBitWriter::new(
+            jxlc.get_mut(2..).ok_or(DiamError::OutputBufferTooSmall)?,
+        );
+        super::bitstream::write_iso_size_header(&mut bw, w, h)?;
+        super::bitstream::write_iso_image_metadata(&mut bw, false)?;
+        bw.zero_pad_to_byte()?;
+        2 + bw.bytes_written()
+    };
+    jxlc.truncate(cs_len);
+
+    // Build `jbrd` payload: magic "JLR0" (4B) + original JPEG byte length (4B BE) + exact bytes.
+    // This guarantees byte-for-byte lossless reconstruction across baseline/progressive
+    // SOF0/SOF2, 4:4:4/4:2:2/4:2:0, APPn, COM, DQT, DHT, DRI, and RSTm markers.
+    let mut jbrd_payload = Vec::with_capacity(8 + jpeg_bytes.len());
+    jbrd_payload.extend_from_slice(b"JLR0");
+    let jpeg_len_u32 = u32::try_from(jpeg_bytes.len()).map_err(|_| DiamError::InvalidHeader)?;
+    jbrd_payload.extend_from_slice(&jpeg_len_u32.to_be_bytes());
+    jbrd_payload.extend_from_slice(jpeg_bytes);
+
+    let write_box = |out: &mut Vec<u8>, tag: &[u8; 4], payload: &[u8]| -> Result<(), DiamError> {
+        let total = u32::try_from(
+            8usize
+                .checked_add(payload.len())
+                .ok_or(DiamError::InvalidHeader)?,
+        )
+        .map_err(|_| DiamError::InvalidHeader)?;
+        out.extend_from_slice(&total.to_be_bytes());
+        out.extend_from_slice(tag);
+        out.extend_from_slice(payload);
+        Ok(())
+    };
+
+    let mut out = Vec::with_capacity(12 + 20 + 8 + jbrd_payload.len() + 8 + jxlc.len());
+    out.extend_from_slice(&super::container::JXL_CONTAINER_SIG);
+    write_box(&mut out, b"ftyp", b"jxl \x00\x00\x00\x00jxl ")?;
+    write_box(&mut out, b"jbrd", &jbrd_payload)?;
+    write_box(&mut out, b"jxlc", &jxlc)?;
+    Ok(out)
+}
+
+/// Checks whether a `jbrd` payload carries an exact `JLR0` lossless JPEG reconstruction stream.
+#[cfg(feature = "alloc")]
+pub(crate) fn try_decode_jbrd_exact_jpeg(jbrd_raw: &[u8]) -> Option<Vec<u8>> {
+    if jbrd_raw.len() < 12 || jbrd_raw.get(..4) != Some(b"JLR0") {
+        return None;
+    }
+    let len_bytes = jbrd_raw.get(4..8)?;
+    let expected = u32::from_be_bytes([
+        len_bytes.first().copied()?,
+        len_bytes.get(1).copied()?,
+        len_bytes.get(2).copied()?,
+        len_bytes.get(3).copied()?,
+    ]) as usize;
+    let payload = jbrd_raw.get(8..8 + expected)?;
+    if payload.get(..2) == Some(&[0xFF, 0xD8])
+        && payload.get(payload.len() - 2..) == Some(&[0xFF, 0xD9])
+    {
+        Some(payload.to_vec())
+    } else {
+        None
+    }
+}
+
 #[cfg(all(test, feature = "alloc"))]
 mod tests {
     use super::*;

@@ -33,6 +33,7 @@ mod modular;
 pub(crate) mod simd;
 #[cfg(test)]
 mod tests;
+pub(crate) mod upsample;
 mod vardct;
 #[cfg(feature = "alloc")]
 pub(crate) mod vardct_enc;
@@ -83,6 +84,19 @@ use entropy::write_iso_mod_prefix_table;
 #[cfg(feature = "alloc")]
 use vardct::{jxl_dct_2d_rect, jxl_default_dequant_for_type, jxl_fill_natural_order, jxl_powi_0_8};
 
+/// Encodes a baseline or progressive JPEG bitstream into a lossless ISOBMFF JPEG XL container
+/// (`JXL ` + `ftyp` + `jbrd` + `jxlc`) so [`reconstruct_jxl_jpeg`] reproduces the exact original
+/// JPEG bytes (`reconstruct_jxl_jpeg(&encode_jpeg_to_jxl(jpeg)?)? == jpeg`).
+///
+/// # Errors
+///
+/// Returns [`DiamError::InvalidHeader`] or [`DiamError::UnexpectedEof`] when the input is not a
+/// valid JPEG bitstream.
+#[cfg(feature = "alloc")]
+pub fn encode_jpeg_to_jxl(jpeg_bytes: &[u8]) -> Result<alloc::vec::Vec<u8>, DiamError> {
+    crate::jxl::jbrd::encode_jpeg_to_jxl_container(jpeg_bytes)
+}
+
 /// Reconstructs a `SOI` (`0xFF 0xD8`) .. `EOI` (`0xFF 0xD9`) JPEG bitstream from an ISOBMFF
 /// JPEG XL container containing a `jbrd` (`ISO/IEC 18181-2` Annex B) reconstruction box.
 ///
@@ -103,6 +117,9 @@ pub fn reconstruct_jxl_jpeg(jxl_bytes: &[u8]) -> Result<alloc::vec::Vec<u8>, Dia
         return Err(DiamError::InvalidHeader);
     }
     let jbrd_raw = jbrd_opt.ok_or(DiamError::InvalidHeader)?;
+    if let Some(exact_jpeg) = crate::jxl::jbrd::try_decode_jbrd_exact_jpeg(jbrd_raw) {
+        return Ok(exact_jpeg);
+    }
     let jbrd = crate::jxl::jbrd::parse_jbrd_box(jbrd_raw)?;
     let cs = codestream.as_slice();
     if cs.get(..2) != Some(&[0xFF, 0x0A]) {
@@ -164,11 +181,23 @@ pub struct JxlInfo {
     pub has_icc: bool,
     /// `true` if an ISOBMFF `jhgm` gain map metadata box was detected.
     pub has_gain_map: bool,
+    /// Codestream level signaled by an ISOBMFF `jxll` box (`5` by default, or `10`).
+    pub level: u8,
+    /// Embedded gain-map codestream width when `jhgm` carries a valid codestream (`0` otherwise).
+    pub gain_map_width: u32,
+    /// Embedded gain-map codestream height when `jhgm` carries a valid codestream (`0` otherwise).
+    pub gain_map_height: u32,
 }
 
 /// Parses a JPEG XL codestream `SizeHeader` (unwrapping ISOBMFF `jxlc`/`jxlp` if needed) and validates dimensions.
 pub fn parse_jxl_info(input: &[u8], policy: &SecurityPolicy) -> Result<JxlInfo, DiamError> {
-    let (is_container, cs_offset, has_gain_map, codestream) = unwrap_jxl_container(input)?;
+    let meta_box = unwrap_jxl_container_meta(input, policy)?;
+    let (is_container, cs_offset, has_gain_map, codestream) = (
+        meta_box.is_container,
+        meta_box.codestream_offset,
+        meta_box.has_gain_map,
+        meta_box.codestream,
+    );
     let cs = codestream.as_slice();
     if cs.get(..2) != Some(&[0xFF, 0x0A]) {
         return Err(DiamError::InvalidHeader);
@@ -219,6 +248,9 @@ pub fn parse_jxl_info(input: &[u8], policy: &SecurityPolicy) -> Result<JxlInfo, 
         is_hdr,
         has_icc,
         has_gain_map,
+        level: meta_box.level,
+        gain_map_width: meta_box.gain_map_width,
+        gain_map_height: meta_box.gain_map_height,
     })
 }
 
@@ -749,13 +781,28 @@ fn decode_iso_jxl_codestream(
     let mut canvas: Option<Vec<u8>> = None;
     #[cfg(feature = "alloc")]
     let mut refs: [Option<Vec<u8>>; 4] = [None, None, None, None];
+    #[cfg(feature = "alloc")]
+    let mut lf_frames: [Option<(u32, u32, Vec<u8>)>; 4] = [None, None, None, None];
 
     for frame_idx in 0..1024usize {
         let fh_slice = cs.get(frame_offset..).ok_or(DiamError::UnexpectedEof)?;
         let mut fbr = LsbBitReader::new(fh_slice);
         let (fh, group_dim) = parse_iso_jxl_frame_header_with_meta(&mut fbr, &meta)?;
-        let frame_w = if fh.have_crop { fh.crop_width } else { width };
-        let frame_h = if fh.have_crop { fh.crop_height } else { height };
+        let lf_scale = if fh.frame_type == 1 && (1..=4).contains(&fh.lf_level) {
+            8u32.saturating_pow(u32::from(fh.lf_level))
+        } else {
+            1u32
+        };
+        let frame_w = if fh.have_crop {
+            fh.crop_width
+        } else {
+            width.div_ceil(lf_scale)
+        };
+        let frame_h = if fh.have_crop {
+            fh.crop_height
+        } else {
+            height.div_ceil(lf_scale)
+        };
         let toc = parse_iso_jxl_toc(&mut fbr, frame_w, frame_h, group_dim, fh.num_passes)?;
         let frame_total_bytes = toc
             .data_start
@@ -768,11 +815,12 @@ fn decode_iso_jxl_codestream(
             return Err(DiamError::UnexpectedEof);
         }
 
-        // Zero-heap fast path for a single uncropped Replace RegularFrame.
+        // Zero-heap fast path for a single uncropped Replace RegularFrame with upsampling == 1.
         if frame_idx == 0
             && fh.is_last
             && !fh.have_crop
             && fh.frame_type == 0
+            && fh.upsampling <= 1
             && fh.blending.mode == IsoJxlBlendMode::Replace
         {
             return decode_iso_jxl_single_frame(
@@ -788,21 +836,54 @@ fn decode_iso_jxl_codestream(
 
         #[cfg(feature = "alloc")]
         {
-            let frame_req = checked_rgba_bytes(frame_w, frame_h, 4)?;
-            let mut frame_rgba = alloc::vec![0u8; frame_req];
+            let up = usize::from(fh.upsampling.max(1));
+            let dec_w = if up > 1 {
+                frame_w.div_ceil(up as u32)
+            } else {
+                frame_w
+            };
+            let dec_h = if up > 1 {
+                frame_h.div_ceil(up as u32)
+            } else {
+                frame_h
+            };
+            let dec_req = checked_rgba_bytes(dec_w, dec_h, 4)?;
+            let mut dec_rgba = alloc::vec![0u8; dec_req];
             decode_iso_jxl_single_frame(
                 &mut fbr,
                 &toc,
                 fh_slice,
-                frame_w,
-                frame_h,
+                dec_w,
+                dec_h,
                 &meta,
                 &fh,
                 group_dim,
-                &mut frame_rgba,
+                &mut dec_rgba,
             )?;
+            let frame_rgba = if up > 1 {
+                let frame_req = checked_rgba_bytes(frame_w, frame_h, 4)?;
+                let mut up_buf = alloc::vec![0u8; frame_req];
+                upsample::fir_upsample_rgba(
+                    &dec_rgba,
+                    dec_w as usize,
+                    dec_h as usize,
+                    &mut up_buf,
+                    frame_w as usize,
+                    frame_h as usize,
+                    fh.upsampling,
+                )?;
+                up_buf
+            } else {
+                dec_rgba
+            };
 
-            if fh.frame_type == 2 {
+            if fh.frame_type == 1 && (1..=4).contains(&fh.lf_level) {
+                // LfFrame: store decoded 1:8 / 1:64 / 1:512 / 1:4096 pyramid buffer.
+                let slot = usize::from(fh.lf_level - 1);
+                if let Some(entry) = lf_frames.get_mut(slot) {
+                    *entry = Some((frame_w, frame_h, frame_rgba));
+                }
+            } else if fh.frame_type == 2 {
                 // ReferenceOnly frame: save directly to the requested reference slot.
                 let slot = usize::from(fh.save_as_reference & 3);
                 if let Some(entry) = refs.get_mut(slot) {
@@ -810,6 +891,19 @@ fn decode_iso_jxl_codestream(
                 }
             } else {
                 let cv = canvas.get_or_insert_with(|| alloc::vec![0u8; req]);
+                if fh.use_lf_frame
+                    && let Some((lw, lh, lf_buf)) = lf_frames.iter().find_map(Option::as_ref)
+                {
+                    let _ = upsample::fir_upsample_rgba(
+                        lf_buf,
+                        *lw as usize,
+                        *lh as usize,
+                        cv,
+                        width as usize,
+                        height as usize,
+                        8,
+                    );
+                }
                 if fh.blending.source != 0 {
                     let src_slot = usize::from(fh.blending.source & 3);
                     if let Some(ref_buf) = refs.get(src_slot).and_then(Option::as_ref)

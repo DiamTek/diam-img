@@ -26,7 +26,49 @@ use std::io::{Read, Write};
 use std::process::ExitCode;
 use std::time::Instant;
 
-use diam_img_codecs::{inspect_image, sanitize_image_to_vec};
+use diam_img_codecs::{JxlParallelRunner, inspect_image, sanitize_image_to_vec_with_jxl_runner};
+
+/// Lightweight `std::thread::scope`-backed parallel runner for multi-group JPEG XL transcodes.
+struct StdJxlParallelRunner;
+
+impl JxlParallelRunner for StdJxlParallelRunner {
+    fn run_range(&self, num_tasks: usize, task: &mut dyn FnMut(usize)) {
+        for idx in 0..num_tasks {
+            task(idx);
+        }
+    }
+
+    fn run_map<T: Send>(&self, num_tasks: usize, task: &(dyn Fn(usize) -> T + Sync)) -> Vec<T> {
+        if num_tasks <= 1 {
+            let mut out = Vec::with_capacity(num_tasks);
+            for idx in 0..num_tasks {
+                out.push(task(idx));
+            }
+            return out;
+        }
+        let workers = std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(num_tasks);
+        if workers <= 1 {
+            return (0..num_tasks).map(task).collect();
+        }
+        let chunk_size = num_tasks.div_ceil(workers);
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            for start in (0..num_tasks).step_by(chunk_size) {
+                let end = start.saturating_add(chunk_size).min(num_tasks);
+                handles.push(scope.spawn(move || (start..end).map(task).collect::<Vec<T>>()));
+            }
+            let mut out = Vec::with_capacity(num_tasks);
+            for handle in handles {
+                if let Ok(part) = handle.join() {
+                    out.extend(part);
+                }
+            }
+            out
+        })
+    }
+}
 use diam_img_core::{DiamError, OwnedArena, Sha256, encode_hex_32, volatile_zero};
 use diam_img_sandbox::{SandboxProfile, apply_sandbox, lock_memory, unlock_memory};
 
@@ -259,7 +301,12 @@ fn main() -> ExitCode {
             let to_err = opts.output_path == "-";
             let _ = lock_memory(&input);
 
-            let res = sanitize_image_to_vec(&input, &mut arena_view, &opts.policy);
+            let res = sanitize_image_to_vec_with_jxl_runner(
+                &input,
+                &mut arena_view,
+                &opts.policy,
+                &StdJxlParallelRunner,
+            );
             drop(arena_view);
             owned_arena.scrub_all();
             let _ = unlock_memory(&input);
@@ -433,7 +480,12 @@ fn run_batch(opts: &cli::BatchOpts) -> ExitCode {
                     };
                     let raw = Scrubbed(raw);
                     let mut a = arena.as_arena();
-                    match diam_img_codecs::sanitize_image_to_vec(&raw.0, &mut a, &opts.policy) {
+                    match diam_img_codecs::sanitize_image_to_vec_with_jxl_runner(
+                        &raw.0,
+                        &mut a,
+                        &opts.policy,
+                        &StdJxlParallelRunner,
+                    ) {
                         Ok((out_bytes, _)) => {
                             if fs::write(&dst_path, &out_bytes).is_ok() {
                                 ok_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

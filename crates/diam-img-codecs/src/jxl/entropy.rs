@@ -2417,3 +2417,306 @@ pub(super) fn read_iso_jxl_histogram(
     }
     Ok(())
 }
+
+/// Normalizes raw symbol counts into an ISO/IEC 18181-1 ANS histogram summing to `4096` (`1 << 12`).
+/// Every symbol with a non-zero raw count is guaranteed a frequency of at least `1`.
+#[cfg(feature = "alloc")]
+#[allow(dead_code)]
+pub(super) fn normalize_ans_counts(raw: &[u32], out: &mut [u16]) -> Result<(), DiamError> {
+    if raw.is_empty() || raw.len() != out.len() {
+        return Err(DiamError::InvalidHeader);
+    }
+    let total: u64 = raw.iter().map(|&c| u64::from(c)).sum();
+    if total == 0 {
+        if let Some(first) = out.first_mut() {
+            *first = 4096;
+        }
+        return Ok(());
+    }
+    let mut sum = 0u32;
+    let mut max_idx = 0usize;
+    let mut max_val = 0u16;
+    for (i, (&c, slot)) in raw.iter().zip(out.iter_mut()).enumerate() {
+        if c == 0 {
+            *slot = 0;
+        } else {
+            let scaled = ((u64::from(c) * 4096) / total).clamp(1, 4096) as u16;
+            *slot = scaled;
+            sum = sum.saturating_add(u32::from(scaled));
+            if scaled >= max_val {
+                max_val = scaled;
+                max_idx = i;
+            }
+        }
+    }
+    if sum < 4096 {
+        if let Some(slot) = out.get_mut(max_idx) {
+            *slot = slot.saturating_add((4096 - sum) as u16);
+        }
+    } else if sum > 4096 {
+        let mut excess = sum - 4096;
+        while excess > 0 {
+            let mut reduced = false;
+            for slot in out.iter_mut() {
+                if excess == 0 {
+                    break;
+                }
+                if *slot > 1 {
+                    *slot -= 1;
+                    excess -= 1;
+                    reduced = true;
+                }
+            }
+            if !reduced {
+                return Err(DiamError::InvalidHeader);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Token emitted by [`JxlAnsEncoder`] for reverse-order rANS encoding.
+#[cfg(feature = "alloc")]
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct JxlAnsToken {
+    /// Histogram cluster index.
+    pub(super) cluster: usize,
+    /// Symbol token in `0..alphabet_size`.
+    pub(super) symbol: u16,
+    /// Hybrid-uint extra bits value.
+    pub(super) extra_bits: u32,
+    /// Number of hybrid-uint extra bits (`0..=31`).
+    pub(super) n_extra_bits: u8,
+}
+
+/// Pure-`#![no_std]` (`alloc`) rANS encoder matching ISO/IEC 18181-1 `AliasTable` / `RansState`.
+#[cfg(feature = "alloc")]
+#[allow(dead_code)]
+pub(super) struct JxlAnsEncoder {
+    /// Buffered tokens encoded in reverse order during [`Self::finish`].
+    tokens: alloc::vec::Vec<JxlAnsToken>,
+    /// Normalized frequency tables (each summing to `4096`).
+    hists: alloc::vec::Vec<alloc::vec::Vec<u16>>,
+    /// Cumulative frequency tables for each histogram.
+    cum: alloc::vec::Vec<alloc::vec::Vec<u16>>,
+}
+
+#[cfg(feature = "alloc")]
+#[allow(dead_code)]
+impl JxlAnsEncoder {
+    /// Creates an encoder from one or more normalized frequency tables (each summing to `4096`).
+    pub(super) fn new(hists: alloc::vec::Vec<alloc::vec::Vec<u16>>) -> Result<Self, DiamError> {
+        if hists.is_empty() {
+            return Err(DiamError::InvalidHeader);
+        }
+        let mut cum = alloc::vec::Vec::with_capacity(hists.len());
+        for h in &hists {
+            let mut c = alloc::vec::Vec::with_capacity(h.len());
+            let mut acc = 0u32;
+            for &f in h {
+                c.push(acc as u16);
+                acc = acc.saturating_add(u32::from(f));
+            }
+            if acc != 4096 {
+                return Err(DiamError::InvalidHeader);
+            }
+            cum.push(c);
+        }
+        Ok(Self {
+            tokens: alloc::vec::Vec::new(),
+            hists,
+            cum,
+        })
+    }
+
+    /// Buffers a symbol token and its optional hybrid-uint extra bits.
+    pub(super) fn push(&mut self, cluster: usize, symbol: u16, extra_bits: u32, n_extra_bits: u8) {
+        self.tokens.push(JxlAnsToken {
+            cluster,
+            symbol,
+            extra_bits,
+            n_extra_bits,
+        });
+    }
+
+    /// Encodes all buffered tokens in reverse order and returns the byte-aligned rANS stream.
+    pub(super) fn finish(self) -> Result<alloc::vec::Vec<u8>, DiamError> {
+        let mut out_words: alloc::vec::Vec<u16> = alloc::vec::Vec::new();
+        let mut state: u32 = 0x0013_0000;
+        for tok in self.tokens.iter().rev() {
+            if tok.n_extra_bits > 0 {
+                let nb = u32::from(tok.n_extra_bits);
+                let mut rem = tok.extra_bits;
+                let mut bits_left = nb;
+                while bits_left > 0 {
+                    let take = bits_left.min(16);
+                    let mask = (1u32 << take) - 1;
+                    let chunk = rem & mask;
+                    rem >>= take;
+                    bits_left -= take;
+                    if state >= (1u32 << (32 - take)) {
+                        out_words.push((state & 0xFFFF) as u16);
+                        state >>= 16;
+                    }
+                    state = (state << take) | chunk;
+                }
+            }
+            let h = self
+                .hists
+                .get(tok.cluster)
+                .ok_or(DiamError::InvalidHeader)?;
+            let c = self.cum.get(tok.cluster).ok_or(DiamError::InvalidHeader)?;
+            let sym = usize::from(tok.symbol);
+            let freq = u32::from(h.get(sym).copied().ok_or(DiamError::InvalidHeader)?);
+            let start = u32::from(c.get(sym).copied().ok_or(DiamError::InvalidHeader)?);
+            if freq == 0 {
+                return Err(DiamError::InvalidHeader);
+            }
+            let x_max = ((0xFFFF_0000u32 >> 12) << 16)
+                .saturating_mul(freq)
+                .max(freq << 16);
+            while state >= x_max {
+                out_words.push((state & 0xFFFF) as u16);
+                state >>= 16;
+            }
+            state = ((state / freq) << 12) + (state % freq) + start;
+        }
+        let mut bytes = alloc::vec::Vec::with_capacity(4 + out_words.len() * 2);
+        bytes.extend_from_slice(&state.to_be_bytes());
+        for w in out_words.iter().rev() {
+            bytes.extend_from_slice(&w.to_be_bytes());
+        }
+        Ok(bytes)
+    }
+
+    /// Decodes a stream produced by [`Self::finish`] using the exact same normalized tables.
+    #[cfg(test)]
+    pub(super) fn decode_tokens(
+        data: &[u8],
+        hists: &[alloc::vec::Vec<u16>],
+        schedule: &[(usize, u8)],
+    ) -> Result<alloc::vec::Vec<(u16, u32)>, DiamError> {
+        if data.len() < 4 {
+            return Err(DiamError::UnexpectedEof);
+        }
+        let mut state = u32::from_be_bytes([
+            data.first().copied().unwrap_or(0),
+            data.get(1).copied().unwrap_or(0),
+            data.get(2).copied().unwrap_or(0),
+            data.get(3).copied().unwrap_or(0),
+        ]);
+        let mut pos = 4usize;
+        let mut out = alloc::vec::Vec::with_capacity(schedule.len());
+        for &(cluster, n_extra) in schedule {
+            let h = hists.get(cluster).ok_or(DiamError::InvalidHeader)?;
+            let slot = state & 0x0FFF;
+            let mut acc = 0u32;
+            let mut sym = 0usize;
+            let mut freq = 0u32;
+            let mut start = 0u32;
+            for (i, &f) in h.iter().enumerate() {
+                let fu = u32::from(f);
+                if slot < acc + fu {
+                    sym = i;
+                    freq = fu;
+                    start = acc;
+                    break;
+                }
+                acc += fu;
+            }
+            if freq == 0 {
+                return Err(DiamError::InvalidHeader);
+            }
+            state = freq * (state >> 12) + slot - start;
+            if state < 0x0001_0000 && pos + 1 < data.len() {
+                let w = u32::from(u16::from_be_bytes([
+                    data.get(pos).copied().unwrap_or(0),
+                    data.get(pos + 1).copied().unwrap_or(0),
+                ]));
+                state = (state << 16) | w;
+                pos += 2;
+            }
+            let mut extra = 0u32;
+            if n_extra > 0 {
+                let mut shift = 0u32;
+                let mut rem = u32::from(n_extra);
+                while rem > 0 {
+                    let take = rem.min(16);
+                    let mask = (1u32 << take) - 1;
+                    extra |= (state & mask) << shift;
+                    state >>= take;
+                    shift += take;
+                    rem -= take;
+                    if state < 0x0001_0000 && pos + 1 < data.len() {
+                        let w = u32::from(u16::from_be_bytes([
+                            data.get(pos).copied().unwrap_or(0),
+                            data.get(pos + 1).copied().unwrap_or(0),
+                        ]));
+                        state = (state << 16) | w;
+                        pos += 2;
+                    }
+                }
+            }
+            out.push((sym as u16, extra));
+        }
+        Ok(out)
+    }
+}
+
+/// Encodes repeated symbol runs using a bounded sliding-window LZ77 matcher compatible with
+/// ISO/IEC 18181-1 `JxlLz77Config` (`min_symbol`, `min_length`).
+#[cfg(feature = "alloc")]
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Lz77EncodedToken {
+    Literal(u32),
+    Match { length: usize, distance: usize },
+}
+
+#[cfg(feature = "alloc")]
+#[allow(dead_code)]
+pub(super) fn encode_lz77_tokens(
+    symbols: &[u32],
+    min_length: usize,
+    window: usize,
+) -> alloc::vec::Vec<Lz77EncodedToken> {
+    let min_len = min_length.max(3);
+    let win = window.max(1);
+    let mut out = alloc::vec::Vec::with_capacity(symbols.len());
+    let mut i = 0usize;
+    while i < symbols.len() {
+        let mut best_len = 0usize;
+        let mut best_dist = 0usize;
+        let start = i.saturating_sub(win);
+        for j in start..i {
+            let mut len = 0usize;
+            while i + len < symbols.len()
+                && symbols.get(j + len) == symbols.get(i + len)
+                && len < 256
+            {
+                len += 1;
+            }
+            if len >= min_len && len > best_len {
+                best_len = len;
+                best_dist = i - j;
+                if best_len == 256 {
+                    break;
+                }
+            }
+        }
+        if best_len >= min_len {
+            out.push(Lz77EncodedToken::Match {
+                length: best_len,
+                distance: best_dist,
+            });
+            i += best_len;
+        } else {
+            out.push(Lz77EncodedToken::Literal(
+                symbols.get(i).copied().unwrap_or(0),
+            ));
+            i += 1;
+        }
+    }
+    out
+}

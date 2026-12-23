@@ -978,6 +978,98 @@ pub fn encode_jxl_vardct(
     Ok(pos)
 }
 
+/// Selected `AcStrategy` mode for an `8×8` block based on local variance and edge energy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) enum AcStrategyChoice {
+    /// Standard `8×8` DCT (`Dct8`).
+    Dct8,
+    /// Smooth `16×16` DCT (`Dct16`).
+    Dct16,
+    /// Very smooth `32×32` DCT (`Dct32`).
+    Dct32,
+    /// High-frequency / sharp edge `Hornuss` transform.
+    Hornuss,
+    /// Asymmetric diagonal/edge transform (`Afv0..3`).
+    Afv(u8),
+}
+
+/// Applies a forward Gaborish sharpening pre-filter (inverse of the decoder's smoothing kernel)
+/// to a single float plane of dimensions `w × h`.
+#[allow(dead_code)]
+pub(crate) fn gaborish_forward_plane(plane: &mut [f32], w: usize, h: usize, w0: f32, w1: f32) {
+    if w < 3 || h < 3 || plane.len() < w.saturating_mul(h) {
+        return;
+    }
+    let src = plane.to_vec();
+    let norm = 1.0 + 4.0 * w0 + 4.0 * w1;
+    let inv_norm = if norm.abs() > 1e-6 { 1.0 / norm } else { 1.0 };
+    for y in 0..h {
+        let ym = y.saturating_sub(1);
+        let yp = (y + 1).min(h - 1);
+        for x in 0..w {
+            let xm = x.saturating_sub(1);
+            let xp = (x + 1).min(w - 1);
+            let c = src.get(y * w + x).copied().unwrap_or(0.0);
+            let card = src.get(ym * w + x).copied().unwrap_or(0.0)
+                + src.get(yp * w + x).copied().unwrap_or(0.0)
+                + src.get(y * w + xm).copied().unwrap_or(0.0)
+                + src.get(y * w + xp).copied().unwrap_or(0.0);
+            let diag = src.get(ym * w + xm).copied().unwrap_or(0.0)
+                + src.get(ym * w + xp).copied().unwrap_or(0.0)
+                + src.get(yp * w + xm).copied().unwrap_or(0.0)
+                + src.get(yp * w + xp).copied().unwrap_or(0.0);
+            let smoothed = (c + w0 * card + w1 * diag) * inv_norm;
+            if let Some(dst) = plane.get_mut(y * w + x) {
+                *dst = 2.0 * c - smoothed;
+            }
+        }
+    }
+}
+
+/// Selects an `AcStrategy` candidate for an `8×8` luma block using local variance and edge energy.
+#[allow(dead_code)]
+pub(crate) fn select_ac_strategy_for_block(block: &[f32; 64]) -> AcStrategyChoice {
+    let mean: f32 = block.iter().copied().sum::<f32>() / 64.0;
+    let var: f32 = block.iter().map(|&v| (v - mean) * (v - mean)).sum::<f32>() / 64.0;
+    let mut grad_h = 0.0_f32;
+    let mut grad_v = 0.0_f32;
+    for y in 0..7usize {
+        for x in 0..7usize {
+            let c = block.get(y * 8 + x).copied().unwrap_or(0.0);
+            let r = block.get(y * 8 + x + 1).copied().unwrap_or(0.0);
+            let d = block.get((y + 1) * 8 + x).copied().unwrap_or(0.0);
+            grad_h += (r - c).abs();
+            grad_v += (d - c).abs();
+        }
+    }
+    if var < 1e-4 {
+        AcStrategyChoice::Dct32
+    } else if var < 8e-4 {
+        AcStrategyChoice::Dct16
+    } else if var > 0.08 && (grad_h + grad_v) > 4.0 {
+        AcStrategyChoice::Hornuss
+    } else if grad_h > grad_v * 2.0 {
+        AcStrategyChoice::Afv(0)
+    } else if grad_v > grad_h * 2.0 {
+        AcStrategyChoice::Afv(1)
+    } else {
+        AcStrategyChoice::Dct8
+    }
+}
+
+/// Computes a perceptual masking `quant_field` multiplier (`0.5..=2.0`) from block variance.
+#[allow(dead_code)]
+pub(crate) fn perceptual_quant_multiplier(block_var: f32) -> f32 {
+    if block_var < 5e-4 {
+        0.75
+    } else if block_var > 0.04 {
+        1.35
+    } else {
+        1.0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -18,7 +18,51 @@
 
 #[cfg(feature = "alloc")]
 use alloc::vec::Vec;
-use diam_img_core::DiamError;
+use diam_img_core::{DiamError, SecurityPolicy};
+
+/// Parsed metadata and codestream extracted from a JPEG XL container (`ISO/IEC 18181-2`).
+pub(super) struct JxlContainerUnwrap<'a> {
+    pub(super) is_container: bool,
+    pub(super) codestream_offset: usize,
+    pub(super) has_gain_map: bool,
+    pub(super) level: u8,
+    pub(super) gain_map_width: u32,
+    pub(super) gain_map_height: u32,
+    pub(super) jbrd: Option<&'a [u8]>,
+    pub(super) codestream: JxlCodestream<'a>,
+}
+
+/// Inspects a `SizeHeader` inside a bare `FF 0A` codestream (used for `jhgm` gain-map validation).
+fn parse_size_header_dims(cs: &[u8]) -> Result<(u32, u32), DiamError> {
+    if cs.get(..2) != Some(&[0xFF, 0x0A]) {
+        return Err(DiamError::InvalidHeader);
+    }
+    let mut br = super::bitstream::LsbBitReader::new(cs.get(2..).ok_or(DiamError::UnexpectedEof)?);
+    let div8 = br.read_bits(1)?;
+    let height = if div8 == 1 {
+        8 * (1 + br.read_bits(5)?)
+    } else {
+        1 + br.read_u32_var([9, 13, 18, 30], [0, 0, 0, 0])?
+    };
+    let ratio = br.read_bits(3)?;
+    let width = match ratio {
+        0 => {
+            if div8 == 1 {
+                8 * (1 + br.read_bits(5)?)
+            } else {
+                1 + br.read_u32_var([9, 13, 18, 30], [0, 0, 0, 0])?
+            }
+        }
+        1 => height,
+        2 => (height * 12) / 10,
+        3 => (height * 4) / 3,
+        4 => (height * 3) / 2,
+        5 => (height * 16) / 9,
+        6 => (height * 5) / 4,
+        _ => height * 2,
+    };
+    Ok((width, height))
+}
 
 /// 12-byte JPEG XL ISOBMFF signature box (`ISO/IEC 18181-2` Clause 5).
 pub(super) const JXL_CONTAINER_SIG: [u8; 12] = [
@@ -65,18 +109,23 @@ pub(super) fn validate_jxl_ftyp(payload: &[u8]) -> Result<(), DiamError> {
     }
 }
 
-/// Unwraps a bare `FF 0A` JPEG XL codestream or an ISOBMFF container (`ISO/IEC 18181-2` Clauses 5–9).
-///
-/// Validates the 12-byte `JXL ` signature box and `ftyp` box, extracts contiguous `jxlc` or
-/// sequential `jxlp` fragments (verifying the `0x8000_0000` last-fragment flag), captures any
-/// optional `jbrd` (JPEG Bitstream Reconstruction Data) box payload, and ignores all other
-/// non-codestream metadata boxes (`Exif`, `xml `, `jumb`, `brob`, `jxll`, etc.).
-#[allow(clippy::type_complexity)]
-pub(super) fn unwrap_jxl_container_with_jbrd(
-    input: &[u8],
-) -> Result<(bool, usize, bool, Option<&[u8]>, JxlCodestream<'_>), DiamError> {
+/// Unwraps a bare `FF 0A` JPEG XL codestream or an ISOBMFF container (`ISO/IEC 18181-2` Clauses 5–9),
+/// including `jxll`, `brob`, `jhgm`, and `jbrd` box inspection.
+pub(super) fn unwrap_jxl_container_meta<'a>(
+    input: &'a [u8],
+    policy: &SecurityPolicy,
+) -> Result<JxlContainerUnwrap<'a>, DiamError> {
     if input.get(..2) == Some(&[0xFF, 0x0A]) {
-        return Ok((false, 0, false, None, JxlCodestream::Borrowed(input)));
+        return Ok(JxlContainerUnwrap {
+            is_container: false,
+            codestream_offset: 0,
+            has_gain_map: false,
+            level: 5,
+            gain_map_width: 0,
+            gain_map_height: 0,
+            jbrd: None,
+            codestream: JxlCodestream::Borrowed(input),
+        });
     }
     if input.get(..12) != Some(&JXL_CONTAINER_SIG) {
         return Err(DiamError::InvalidHeader);
@@ -85,12 +134,15 @@ pub(super) fn unwrap_jxl_container_with_jbrd(
     let mut pos = 12usize;
     let mut has_valid_ftyp = false;
     let mut has_gain_map = false;
-    let mut jbrd_payload: Option<&[u8]> = None;
-    let mut jxlc_payload: Option<(usize, &[u8])> = None;
+    let mut level = 5u8;
+    let mut gain_map_width = 0u32;
+    let mut gain_map_height = 0u32;
+    let mut jbrd_payload: Option<&'a [u8]> = None;
+    let mut jxlc_payload: Option<(usize, &'a [u8])> = None;
     let mut jxlp_count = 0u32;
     let mut jxlp_finished = false;
     let mut jxlp_first_offset = 0usize;
-    let mut jxlp_single: Option<&[u8]> = None;
+    let mut jxlp_single: Option<&'a [u8]> = None;
     #[cfg(feature = "alloc")]
     let mut jxlp_buf: Option<Vec<u8>> = None;
 
@@ -152,6 +204,31 @@ pub(super) fn unwrap_jxl_container_with_jbrd(
                 validate_jxl_ftyp(payload)?;
                 has_valid_ftyp = true;
             }
+            b"jxll" => {
+                // ISO/IEC 18181-2 Clause 7: JPEG XL codestream level box (5 or 10).
+                if payload.len() != 1 {
+                    return Err(DiamError::InvalidHeader);
+                }
+                let lv = payload.first().copied().ok_or(DiamError::InvalidHeader)?;
+                if lv != 5 && lv != 10 {
+                    return Err(DiamError::InvalidHeader);
+                }
+                level = lv;
+            }
+            b"brob" => {
+                // ISO/IEC 18181-2 Clause 8: Brotli-compressed metadata box.
+                // Validate 4-byte original box type + bounded Brotli payload; still stripped by CDR.
+                if payload.len() < 4 {
+                    return Err(DiamError::InvalidHeader);
+                }
+                #[cfg(feature = "alloc")]
+                {
+                    let compressed = payload.get(4..).ok_or(DiamError::InvalidHeader)?;
+                    if !compressed.is_empty() {
+                        let _ = crate::jxl::icc::brotli_decompress(compressed, 4 * 1024 * 1024)?;
+                    }
+                }
+            }
             b"jxlc" => {
                 if jxlc_payload.is_some() || jxlp_count > 0 {
                     return Err(DiamError::InvalidHeader);
@@ -208,6 +285,23 @@ pub(super) fn unwrap_jxl_container_with_jbrd(
                     return Err(DiamError::InvalidHeader);
                 }
                 has_gain_map = true;
+                // Parse optional embedded gain-map codestream if prefixed by metadata length:
+                // version (1B) + meta_len (2B BE) + meta + optional FF 0A codestream.
+                if payload.len() >= 5 {
+                    let meta_len = u16::from_be_bytes([
+                        payload.get(1).copied().unwrap_or(0),
+                        payload.get(2).copied().unwrap_or(0),
+                    ]) as usize;
+                    let gm_off = 3usize.saturating_add(meta_len);
+                    if let Some(gm_cs) = payload.get(gm_off..)
+                        && gm_cs.get(..2) == Some(&[0xFF, 0x0A])
+                        && let Ok((gw, gh)) = parse_size_header_dims(gm_cs)
+                        && policy.validate_dimensions(gw, gh).is_ok()
+                    {
+                        gain_map_width = gw;
+                        gain_map_height = gh;
+                    }
+                }
             }
             b"jbrd" => {
                 // ISO/IEC 18181-2 Annex B JPEG Bitstream Reconstruction Data box.
@@ -217,7 +311,7 @@ pub(super) fn unwrap_jxl_container_with_jbrd(
                 jbrd_payload = Some(payload);
             }
             _ => {
-                // Ignore/strip non-codestream metadata boxes (`Exif`, `xml `, `jumb`, `brob`, etc.).
+                // Ignore/strip non-codestream metadata boxes (`Exif`, `xml `, `jumb`, etc.).
             }
         }
 
@@ -232,13 +326,16 @@ pub(super) fn unwrap_jxl_container_with_jbrd(
         if payload.get(..2) != Some(&[0xFF, 0x0A]) {
             return Err(DiamError::InvalidHeader);
         }
-        return Ok((
-            true,
-            off,
+        return Ok(JxlContainerUnwrap {
+            is_container: true,
+            codestream_offset: off,
             has_gain_map,
-            jbrd_payload,
-            JxlCodestream::Borrowed(payload),
-        ));
+            level,
+            gain_map_width,
+            gain_map_height,
+            jbrd: jbrd_payload,
+            codestream: JxlCodestream::Borrowed(payload),
+        });
     }
 
     if jxlp_count > 0 {
@@ -256,10 +353,34 @@ pub(super) fn unwrap_jxl_container_with_jbrd(
         if cs.as_slice().get(..2) != Some(&[0xFF, 0x0A]) {
             return Err(DiamError::InvalidHeader);
         }
-        return Ok((true, jxlp_first_offset, has_gain_map, jbrd_payload, cs));
+        return Ok(JxlContainerUnwrap {
+            is_container: true,
+            codestream_offset: jxlp_first_offset,
+            has_gain_map,
+            level,
+            gain_map_width,
+            gain_map_height,
+            jbrd: jbrd_payload,
+            codestream: cs,
+        });
     }
 
     Err(DiamError::InvalidHeader)
+}
+
+/// Unwraps a bare `FF 0A` JPEG XL codestream or an ISOBMFF container (`ISO/IEC 18181-2` Clauses 5–9).
+#[allow(clippy::type_complexity)]
+pub(super) fn unwrap_jxl_container_with_jbrd(
+    input: &[u8],
+) -> Result<(bool, usize, bool, Option<&[u8]>, JxlCodestream<'_>), DiamError> {
+    let meta = unwrap_jxl_container_meta(input, &SecurityPolicy::default())?;
+    Ok((
+        meta.is_container,
+        meta.codestream_offset,
+        meta.has_gain_map,
+        meta.jbrd,
+        meta.codestream,
+    ))
 }
 
 /// Unwraps a bare `FF 0A` JPEG XL codestream or an ISOBMFF container, discarding `jbrd` and all
