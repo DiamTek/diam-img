@@ -18,3 +18,10 @@ path = "fuzz_targets/fuzz_sanitize.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_jxl"
+path = "fuzz_targets/fuzz_jxl.rs"
+test = false
+doc = false
+bench = false
