@@ -6,3 +6,5 @@ target/
 Thumbs.db
 scratch/
 *.audit.log
+tests/fixtures/jxl_conformance/
+fuzz/corpus/

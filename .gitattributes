@@ -1,0 +1,10 @@
+* text=auto
+*.rs text eol=lf
+*.jxl binary
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.webp binary
+*.npy binary
+*.rgba binary
+*.wasm binary
