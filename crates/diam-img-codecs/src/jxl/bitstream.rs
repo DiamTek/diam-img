@@ -32,19 +32,35 @@ impl<'a> LsbBitReader<'a> {
     #[cfg(feature = "alloc")]
     #[inline]
     pub(super) fn remaining_bits(&self) -> usize {
-        self.data.len().saturating_mul(8).saturating_sub(self.bit_pos)
+        self.data
+            .len()
+            .saturating_mul(8)
+            .saturating_sub(self.bit_pos)
+    }
+
+    #[inline]
+    pub(super) fn peek_u64(&self) -> u64 {
+        let byte_pos = self.bit_pos >> 3;
+        let bit_off = self.bit_pos & 7;
+        if let Some(chunk) = self.data.get(byte_pos..byte_pos + 8)
+            && let Ok(arr) = <[u8; 8]>::try_from(chunk)
+        {
+            return u64::from_le_bytes(arr) >> bit_off;
+        }
+        let mut val = 0u64;
+        for i in 0..8usize {
+            let Some(&b) = self.data.get(byte_pos + i) else {
+                break;
+            };
+            val |= u64::from(b) << (i * 8);
+        }
+        val >> bit_off
     }
 
     #[cfg(feature = "alloc")]
     #[inline]
     pub(super) fn peek_bits_12(&self) -> u32 {
-        let mut val = 0u32;
-        for i in 0..12usize {
-            let bp = self.bit_pos + i;
-            let byte = self.data.get(bp >> 3).copied().unwrap_or(0);
-            val |= u32::from((byte >> (bp & 7)) & 1) << i;
-        }
-        val
+        (self.peek_u64() & 0xFFF) as u32
     }
 
     #[cfg(feature = "alloc")]
@@ -53,18 +69,16 @@ impl<'a> LsbBitReader<'a> {
         self.bit_pos += n;
     }
 
+    #[inline]
     pub(super) fn read_bits(&mut self, n: usize) -> Result<u32, DiamError> {
-        let mut val = 0u32;
-        for i in 0..n {
-            let bp = self.bit_pos + i;
-            let byte = self
-                .data
-                .get(bp >> 3)
-                .copied()
-                .ok_or(DiamError::UnexpectedEof)?;
-            let bit = u32::from((byte >> (bp & 7)) & 1);
-            val |= bit << i;
+        if n == 0 {
+            return Ok(0);
         }
+        if self.bit_pos.saturating_add(n) > self.data.len().saturating_mul(8) {
+            return Err(DiamError::UnexpectedEof);
+        }
+        let mask = if n >= 32 { u32::MAX } else { (1u32 << n) - 1 };
+        let val = (self.peek_u64() as u32) & mask;
         self.bit_pos += n;
         Ok(val)
     }

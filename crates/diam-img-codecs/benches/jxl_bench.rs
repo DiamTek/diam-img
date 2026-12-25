@@ -346,8 +346,8 @@ fn main() {
         }
         if should_run("reconstruct_jxl_to_jpeg", &filters) {
             bench("reconstruct_jxl_to_jpeg", pixels, warmup, iters, || {
-                let out = reconstruct_jxl_to_jpeg_with_runner(black_box(&jbrd_jxl), &par)
-                    .expect("jxl2j");
+                let out =
+                    reconstruct_jxl_to_jpeg_with_runner(black_box(&jbrd_jxl), &par).expect("jxl2j");
                 black_box(out);
             });
         }

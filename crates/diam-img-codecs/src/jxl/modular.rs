@@ -532,7 +532,11 @@ pub(super) fn encode_iso_mod_substream(
                 let b = freqs[1].get(i).copied().unwrap_or(0);
                 *dst = a.saturating_add(b);
             }
-            (3usize, [0u32, 0, 1, 2], [f01, freqs[2], freqs[3], [0u32; 48]])
+            (
+                3usize,
+                [0u32, 0, 1, 2],
+                [f01, freqs[2], freqs[3], [0u32; 48]],
+            )
         } else if d23 < merge_threshold {
             let _merged = entropy::merge_rans_histograms_kl(&hists[2], &hists[3]);
             let mut f23 = [0u32; 48];
@@ -541,7 +545,11 @@ pub(super) fn encode_iso_mod_substream(
                 let b = freqs[3].get(i).copied().unwrap_or(0);
                 *dst = a.saturating_add(b);
             }
-            (3usize, [0u32, 1, 2, 2], [freqs[0], freqs[1], f23, [0u32; 48]])
+            (
+                3usize,
+                [0u32, 1, 2, 2],
+                [freqs[0], freqs[1], f23, [0u32; 48]],
+            )
         } else {
             (4usize, [0u32, 1, 2, 3], freqs)
         };
@@ -2920,7 +2928,9 @@ pub(super) fn decode_iso_mod_channel(
         let w_u32 = w as u32;
         let base_off = ch.offset;
         let total = w.checked_mul(h).ok_or(DiamError::InvalidHeader)?;
-        let end_off = base_off.checked_add(total).ok_or(DiamError::InvalidHeader)?;
+        let end_off = base_off
+            .checked_add(total)
+            .ok_or(DiamError::InvalidHeader)?;
         if end_off > arena.data.len() {
             return Err(DiamError::InvalidHeader);
         }
@@ -2974,13 +2984,15 @@ pub(super) fn decode_iso_mod_channel(
                 }
                 for y in 1..h {
                     let row_start = y * w;
-                    for x in 0..w {
-                        let n_val = plane.get(row_start - w + x).copied().unwrap_or(0);
-                        let raw_v = ma.decoder.read_varint_with_multiplier(br, ctx, w_u32)?;
-                        let res = unpack_signed(raw_v)
-                            .wrapping_mul(multiplier)
-                            .wrapping_add(offset);
-                        if let Some(dst) = plane.get_mut(row_start + x) {
+                    let (prev_part, curr_part) = plane.split_at_mut(row_start);
+                    if let (Some(prev_row), Some(curr_row)) =
+                        (prev_part.get(row_start - w..), curr_part.get_mut(..w))
+                    {
+                        for (&n_val, dst) in prev_row.iter().zip(curr_row.iter_mut()) {
+                            let raw_v = ma.decoder.read_varint_with_multiplier(br, ctx, w_u32)?;
+                            let res = unpack_signed(raw_v)
+                                .wrapping_mul(multiplier)
+                                .wrapping_add(offset);
                             *dst = res.wrapping_add(n_val);
                         }
                     }
@@ -3002,19 +3014,21 @@ pub(super) fn decode_iso_mod_channel(
                 }
                 for y in 1..h {
                     let row_start = y * w;
-                    let mut w_val = plane.get(row_start - w).copied().unwrap_or(0);
-                    for x in 0..w {
-                        let n_val = plane.get(row_start - w + x).copied().unwrap_or(0);
-                        let pred = ((i64::from(w_val) + i64::from(n_val)) / 2) as i32;
-                        let raw_v = ma.decoder.read_varint_with_multiplier(br, ctx, w_u32)?;
-                        let res = unpack_signed(raw_v)
-                            .wrapping_mul(multiplier)
-                            .wrapping_add(offset);
-                        let sample = res.wrapping_add(pred);
-                        if let Some(dst) = plane.get_mut(row_start + x) {
+                    let (prev_part, curr_part) = plane.split_at_mut(row_start);
+                    if let (Some(prev_row), Some(curr_row)) =
+                        (prev_part.get(row_start - w..), curr_part.get_mut(..w))
+                    {
+                        let mut w_val = prev_row.first().copied().unwrap_or(0);
+                        for (&n_val, dst) in prev_row.iter().zip(curr_row.iter_mut()) {
+                            let pred = ((i64::from(w_val) + i64::from(n_val)) / 2) as i32;
+                            let raw_v = ma.decoder.read_varint_with_multiplier(br, ctx, w_u32)?;
+                            let res = unpack_signed(raw_v)
+                                .wrapping_mul(multiplier)
+                                .wrapping_add(offset);
+                            let sample = res.wrapping_add(pred);
                             *dst = sample;
+                            w_val = sample;
                         }
-                        w_val = sample;
                     }
                 }
             }
@@ -3034,25 +3048,27 @@ pub(super) fn decode_iso_mod_channel(
                 }
                 for y in 1..h {
                     let row_start = y * w;
-                    let first_n = plane.get(row_start - w).copied().unwrap_or(0);
-                    let mut w_val = first_n;
-                    let mut nw_val = first_n;
-                    for x in 0..w {
-                        let n_val = plane.get(row_start - w + x).copied().unwrap_or(0);
-                        let nl = i64::from(n_val);
-                        let wl = i64::from(w_val);
-                        let nwl = i64::from(nw_val);
-                        let pred = (nl + wl - nwl).clamp(wl.min(nl), wl.max(nl)) as i32;
-                        let raw_v = ma.decoder.read_varint_with_multiplier(br, ctx, w_u32)?;
-                        let res = unpack_signed(raw_v)
-                            .wrapping_mul(multiplier)
-                            .wrapping_add(offset);
-                        let sample = res.wrapping_add(pred);
-                        if let Some(dst) = plane.get_mut(row_start + x) {
+                    let (prev_part, curr_part) = plane.split_at_mut(row_start);
+                    if let (Some(prev_row), Some(curr_row)) =
+                        (prev_part.get(row_start - w..), curr_part.get_mut(..w))
+                    {
+                        let first_n = prev_row.first().copied().unwrap_or(0);
+                        let mut w_val = first_n;
+                        let mut nw_val = first_n;
+                        for (&n_val, dst) in prev_row.iter().zip(curr_row.iter_mut()) {
+                            let nl = i64::from(n_val);
+                            let wl = i64::from(w_val);
+                            let nwl = i64::from(nw_val);
+                            let pred = (nl + wl - nwl).clamp(wl.min(nl), wl.max(nl)) as i32;
+                            let raw_v = ma.decoder.read_varint_with_multiplier(br, ctx, w_u32)?;
+                            let res = unpack_signed(raw_v)
+                                .wrapping_mul(multiplier)
+                                .wrapping_add(offset);
+                            let sample = res.wrapping_add(pred);
                             *dst = sample;
+                            nw_val = n_val;
+                            w_val = sample;
                         }
-                        nw_val = n_val;
-                        w_val = sample;
                     }
                 }
             }
@@ -3064,7 +3080,9 @@ pub(super) fn decode_iso_mod_channel(
         let w_u32 = w as u32;
         let base_off = ch.offset;
         let total = w.checked_mul(h).ok_or(DiamError::InvalidHeader)?;
-        let end_off = base_off.checked_add(total).ok_or(DiamError::InvalidHeader)?;
+        let end_off = base_off
+            .checked_add(total)
+            .ok_or(DiamError::InvalidHeader)?;
         if end_off > arena.data.len() {
             return Err(DiamError::InvalidHeader);
         }
@@ -3090,39 +3108,38 @@ pub(super) fn decode_iso_mod_channel(
         }
         for y in 1..h {
             let row_start = y * w;
-            let first_n = plane.get(row_start - w).copied().unwrap_or(0);
-            let mut w_val = first_n;
-            let mut nw_val = first_n;
-            for x in 0..w {
-                let n_val = plane.get(row_start - w + x).copied().unwrap_or(0);
-                let w_nw = w_val.wrapping_sub(nw_val);
-                let (ctx, pred_id, offset, multiplier) = if w_nw > split_val {
-                    hi_leaf
-                } else {
-                    lo_leaf
-                };
-                let pred = match pred_id {
-                    0 => 0,
-                    1 => w_val,
-                    2 => n_val,
-                    3 => ((i64::from(w_val) + i64::from(n_val)) / 2) as i32,
-                    _ => {
-                        let nl = i64::from(n_val);
-                        let wl = i64::from(w_val);
-                        let nwl = i64::from(nw_val);
-                        (nl + wl - nwl).clamp(wl.min(nl), wl.max(nl)) as i32
-                    }
-                };
-                let raw_v = ma.decoder.read_varint_with_multiplier(br, ctx, w_u32)?;
-                let res = unpack_signed(raw_v)
-                    .wrapping_mul(multiplier)
-                    .wrapping_add(offset);
-                let sample = res.wrapping_add(pred);
-                if let Some(dst) = plane.get_mut(row_start + x) {
+            let (prev_part, curr_part) = plane.split_at_mut(row_start);
+            if let (Some(prev_row), Some(curr_row)) =
+                (prev_part.get(row_start - w..), curr_part.get_mut(..w))
+            {
+                let first_n = prev_row.first().copied().unwrap_or(0);
+                let mut w_val = first_n;
+                let mut nw_val = first_n;
+                for (&n_val, dst) in prev_row.iter().zip(curr_row.iter_mut()) {
+                    let w_nw = w_val.wrapping_sub(nw_val);
+                    let (ctx, pred_id, offset, multiplier) =
+                        if w_nw > split_val { hi_leaf } else { lo_leaf };
+                    let pred = match pred_id {
+                        0 => 0,
+                        1 => w_val,
+                        2 => n_val,
+                        3 => ((i64::from(w_val) + i64::from(n_val)) / 2) as i32,
+                        _ => {
+                            let nl = i64::from(n_val);
+                            let wl = i64::from(w_val);
+                            let nwl = i64::from(nw_val);
+                            (nl + wl - nwl).clamp(wl.min(nl), wl.max(nl)) as i32
+                        }
+                    };
+                    let raw_v = ma.decoder.read_varint_with_multiplier(br, ctx, w_u32)?;
+                    let res = unpack_signed(raw_v)
+                        .wrapping_mul(multiplier)
+                        .wrapping_add(offset);
+                    let sample = res.wrapping_add(pred);
                     *dst = sample;
+                    nw_val = n_val;
+                    w_val = sample;
                 }
-                nw_val = n_val;
-                w_val = sample;
             }
         }
         return Ok(());
@@ -3837,11 +3854,7 @@ fn try_decode_palette_tile_rgba8(
     let mut lut = [0u32; 256];
     let pal_w = pal_ch.width;
     for (p, slot) in lut.iter_mut().enumerate().take(nb_colours) {
-        let r_raw = tile_arena
-            .data
-            .get(pal_ch.offset + p)
-            .copied()
-            .unwrap_or(0);
+        let r_raw = tile_arena.data.get(pal_ch.offset + p).copied().unwrap_or(0);
         let g_raw = if color_chs == 1 {
             r_raw
         } else {
@@ -3913,7 +3926,24 @@ fn try_decode_palette_tile_rgba8(
             .copied()
             .unwrap_or(0)
             .to_le_bytes();
-        let [o0, o1, o2, o3, o4, o5, o6, o7, o8, o9, o10, o11, o12, o13, o14, o15] = oc;
+        let [
+            o0,
+            o1,
+            o2,
+            o3,
+            o4,
+            o5,
+            o6,
+            o7,
+            o8,
+            o9,
+            o10,
+            o11,
+            o12,
+            o13,
+            o14,
+            o15,
+        ] = oc;
         [*o0, *o1, *o2, *o3] = p0;
         [*o4, *o5, *o6, *o7] = p1;
         [*o8, *o9, *o10, *o11] = p2;
@@ -4077,7 +4107,8 @@ pub(super) fn decode_iso_jxl_modular_frame<R: crate::jxl::JxlParallelRunner + ?S
                         let pg_slice = toc.pass_group(fh_slice, 0, group)?;
                         let stream_id = i32::try_from(1 + toc.num_lf_groups + group)
                             .map_err(|_| DiamError::InvalidHeader)?;
-                        let pg_dims_slice = pg_dims.get(..num_ch).ok_or(DiamError::InvalidHeader)?;
+                        let pg_dims_slice =
+                            pg_dims.get(..num_ch).ok_or(DiamError::InvalidHeader)?;
                         if fast_srgb8
                             && tr_len == 0
                             && meta.num_extra == 0
@@ -4123,28 +4154,16 @@ pub(super) fn decode_iso_jxl_modular_frame<R: crate::jxl::JxlParallelRunner + ?S
                         let mut tile_rgba =
                             alloc::vec![0u8; n_px.checked_mul(4).ok_or(DiamError::InvalidHeader)?];
                         for idx in 0..n_px {
-                            let raw0 = tile_arena
-                                .data
-                                .get(c0.offset + idx)
-                                .copied()
-                                .unwrap_or(0);
+                            let raw0 = tile_arena.data.get(c0.offset + idx).copied().unwrap_or(0);
                             let raw1 = if color_chs == 1 {
                                 raw0
                             } else {
-                                tile_arena
-                                    .data
-                                    .get(c1.offset + idx)
-                                    .copied()
-                                    .unwrap_or(0)
+                                tile_arena.data.get(c1.offset + idx).copied().unwrap_or(0)
                             };
                             let raw2 = if color_chs == 1 {
                                 raw0
                             } else {
-                                tile_arena
-                                    .data
-                                    .get(c2.offset + idx)
-                                    .copied()
-                                    .unwrap_or(0)
+                                tile_arena.data.get(c2.offset + idx).copied().unwrap_or(0)
                             };
                             let (r, g, b) = if fast_srgb8 {
                                 (
@@ -4170,8 +4189,7 @@ pub(super) fn decode_iso_jxl_modular_frame<R: crate::jxl::JxlParallelRunner + ?S
                                         meta.exp_bits,
                                     ),
                                 ];
-                                let lin =
-                                    meta.colour_encoding.to_linear_srgb(rgb_f, &color_mat);
+                                let lin = meta.colour_encoding.to_linear_srgb(rgb_f, &color_mat);
                                 (
                                     crate::jxl::icc::linear_srgb_to_u8(lin[0]),
                                     crate::jxl::icc::linear_srgb_to_u8(lin[1]),
@@ -4179,11 +4197,8 @@ pub(super) fn decode_iso_jxl_modular_frame<R: crate::jxl::JxlParallelRunner + ?S
                                 )
                             };
                             let a = if let Some(ac) = ac {
-                                let raw_a = tile_arena
-                                    .data
-                                    .get(ac.offset + idx)
-                                    .copied()
-                                    .unwrap_or(0);
+                                let raw_a =
+                                    tile_arena.data.get(ac.offset + idx).copied().unwrap_or(0);
                                 if alpha_eb == 0 && alpha_bps == 8 {
                                     mod_sample_to_u8(raw_a, 8)
                                 } else {

@@ -2135,8 +2135,9 @@ fn encode_jxl_iso_modular_roundtrip_single_group() {
         assert!(!info.is_container);
         // Verify ISO/IEC 18181-1 dispatch succeeds directly.
         let mut dec_iso = std::vec![0u8; rgba.len()];
-        let (dw, dh) = decode_iso_jxl_codestream(&cs[2..], w, h, &mut dec_iso, &SequentialJxlRunner)
-            .unwrap_or_else(|e| panic!("failed {w}x{h} alpha={with_alpha}: {e:?}"));
+        let (dw, dh) =
+            decode_iso_jxl_codestream(&cs[2..], w, h, &mut dec_iso, &SequentialJxlRunner)
+                .unwrap_or_else(|e| panic!("failed {w}x{h} alpha={with_alpha}: {e:?}"));
         assert_eq!((dw, dh), (w, h));
         assert_eq!(
             dec_iso, rgba,
@@ -3276,6 +3277,7 @@ fn jxl_jbrd_reconstruct_valid_jpeg_decodes() {
     assert_eq!((report.input_width, report.input_height), (8, 8));
 }
 
+#[cfg(feature = "alloc")]
 #[test]
 fn custom_parallel_runner_invoked_for_multigroup() {
     use core::sync::atomic::{AtomicUsize, Ordering};
@@ -3342,6 +3344,7 @@ fn unpremultiply_rgba_handles_zero_mid_and_full_alpha() {
     assert_eq!(&px[8..12], &[50, 100, 150, 255]);
 }
 
+#[cfg(feature = "alloc")]
 #[test]
 fn apply_exif_orientation_all_eight_cases() {
     // 2x3 image with distinct pixels (x, y) encoded as R=x, G=y, B=0, A=255.
@@ -3658,19 +3661,23 @@ fn jxl_vardct_ycbcr_color_transform_and_upsampling() {
     assert_eq!(out440, [5.0, 6.0, 5.0, 6.0, 7.0, 8.0]);
 
     // Parse FrameHeader with do_ycbcr=true and jpeg_upsampling=[0, 1, 1]
-    let mut buf = [0u8; 32];
-    let mut bw = LsbBitWriter::new(&mut buf);
-    super::bitstream::write_iso_ycbcr_frame_header(&mut bw, [0, 1, 1]).expect("write ycbcr fh");
-    let mut br = LsbBitReader::new(&buf);
-    let meta = IsoJxlImageMetadata {
-        xyb_encoded: false,
-        ..IsoJxlImageMetadata::default()
-    };
-    let (fh, _) = parse_iso_jxl_frame_header_with_meta(&mut br, &meta).expect("parse ycbcr fh");
-    assert!(fh.do_ycbcr);
-    assert_eq!(fh.jpeg_upsampling, [0, 1, 1]);
+    #[cfg(feature = "alloc")]
+    {
+        let mut buf = [0u8; 32];
+        let mut bw = LsbBitWriter::new(&mut buf);
+        super::bitstream::write_iso_ycbcr_frame_header(&mut bw, [0, 1, 1]).expect("write ycbcr fh");
+        let mut br = LsbBitReader::new(&buf);
+        let meta = IsoJxlImageMetadata {
+            xyb_encoded: false,
+            ..IsoJxlImageMetadata::default()
+        };
+        let (fh, _) = parse_iso_jxl_frame_header_with_meta(&mut br, &meta).expect("parse ycbcr fh");
+        assert!(fh.do_ycbcr);
+        assert_eq!(fh.jpeg_upsampling, [0, 1, 1]);
+    }
 }
 
+#[cfg(feature = "alloc")]
 #[test]
 fn jxl_encode_jpeg_to_jxl_emits_jpeg_upsampling_420_and_422() {
     let make_minimal_jpeg = |luma_hv: u8| -> alloc::vec::Vec<u8> {
@@ -3697,6 +3704,7 @@ fn jxl_encode_jpeg_to_jxl_emits_jpeg_upsampling_420_and_422() {
     }
 }
 
+#[cfg(feature = "alloc")]
 #[test]
 fn jxl_jbrd_dri_rstm_progressive_sof2_and_padding_bits() {
     use super::jbrd::{
@@ -3806,7 +3814,7 @@ fn jxl_jbrd_dri_rstm_progressive_sof2_and_padding_bits() {
         &[alloc::vec![b0, b1]],
         &super::SequentialJxlRunner,
     )
-        .expect("reconstruct prog");
+    .expect("reconstruct prog");
     assert_eq!(out.get(..2), Some(&[0xFF, 0xD8][..]));
     assert_eq!(out.get(out.len() - 2..), Some(&[0xFF, 0xD9][..]));
     assert!(out.windows(2).any(|w| w == [0xFF, 0xDD])); // DRI
@@ -3884,6 +3892,7 @@ fn jxl_unpremultiply_rgba_rounded_and_zero_alpha() {
     assert_eq!(&buf[8..12], &[10, 20, 30, 255]);
 }
 
+#[cfg(feature = "alloc")]
 #[test]
 fn jxl_reference_frames_blending_add_mul_alpha_weighted_add() {
     use super::bitstream::{IsoJxlBlendMode, IsoJxlBlendingInfo};
@@ -3947,6 +3956,7 @@ fn jxl_reference_frames_blending_add_mul_alpha_weighted_add() {
     assert_eq!(canvas, [42, 43, 44, 255]);
 }
 
+#[cfg(feature = "alloc")]
 #[test]
 fn jxl_odd_dim_fir_upsample_1x1_and_3x5() {
     use super::upsample::fir_upsample_plane_u8;
@@ -3982,6 +3992,7 @@ fn jxl_multipass_progressive_accumulation_smoke() {
     assert_eq!(toc.total_bytes, 15);
 }
 
+#[cfg(feature = "alloc")]
 #[test]
 fn jxl_encode_options_lossless_and_vardct_and_color_encoding() {
     let w = 16u32;
@@ -4068,6 +4079,7 @@ fn jxl_nostd_small_image_smoke() {
     assert_eq!(out, rgba);
 }
 
+#[cfg(feature = "alloc")]
 #[test]
 fn jxl_perceptual_rd_progressive_and_rans_x4() {
     // Branchless 4-way rANS renormalization parity
@@ -4109,6 +4121,7 @@ fn jxl_perceptual_rd_progressive_and_rans_x4() {
     assert_eq!((dw, dh), (w, h));
 }
 
+#[cfg(feature = "alloc")]
 #[test]
 fn jxl_gain_map_and_animation_encoder_smoke() {
     let w = 8u32;
@@ -4141,6 +4154,7 @@ fn jxl_gain_map_and_animation_encoder_smoke() {
     assert_eq!(&out[..2], &[0xFF, 0x0A]);
 }
 
+#[cfg(feature = "alloc")]
 #[test]
 fn jxl_ring_strip_buffer_and_jxlp_rejects_dup() {
     let mut ring = super::vardct::RingStripBuffer::new(16, 8).expect("ring alloc");
@@ -4171,6 +4185,7 @@ fn jxl_ring_strip_buffer_and_jxlp_rejects_dup() {
     assert!(parse_jxl_info(&dup, &SecurityPolicy::default()).is_err());
 }
 
+#[cfg(feature = "alloc")]
 #[test]
 fn jxl_learn_ma_leaf_predictor_selects_optimal() {
     let flat = [42i32; 16 * 16];
@@ -4538,9 +4553,15 @@ fn jxl_jbrd_parallel_mcu_row_reconstruct_byte_exact() {
     let runner = ParallelTestRunner {
         map_calls: AtomicUsize::new(0),
     };
-    let par = super::reconstruct_jxl_to_jpeg_with_runner(&jxl, &runner)
-        .expect("parallel reconstruct");
+    let par =
+        super::reconstruct_jxl_to_jpeg_with_runner(&jxl, &runner).expect("parallel reconstruct");
     assert_eq!(runner.map_calls.load(Ordering::Relaxed), 1);
-    assert_eq!(par, seq, "parallel JPEG output must match sequential byte-for-byte");
-    assert_eq!(par, jpg, "parallel JPEG output must match original JPEG byte-for-byte");
+    assert_eq!(
+        par, seq,
+        "parallel JPEG output must match sequential byte-for-byte"
+    );
+    assert_eq!(
+        par, jpg,
+        "parallel JPEG output must match original JPEG byte-for-byte"
+    );
 }

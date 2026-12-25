@@ -1047,7 +1047,10 @@ fn ycbcr_block_grid(width: u32, height: u32, sub: JpegSubsampling) -> [(usize, u
     let (cx, cy) = match sub {
         JpegSubsampling::S444 => (bx, by),
         JpegSubsampling::S422 => ((width as usize).div_ceil(16), by),
-        JpegSubsampling::S420 => ((width as usize).div_ceil(16), (height as usize).div_ceil(16)),
+        JpegSubsampling::S420 => (
+            (width as usize).div_ceil(16),
+            (height as usize).div_ceil(16),
+        ),
     };
     [(bx, by), (cx, cy), (cx, cy)]
 }
@@ -1244,7 +1247,8 @@ impl<'a> YdctMsbBitWriter<'a> {
         self.bit_count = self.bit_count.saturating_add(nbits);
         while self.bit_count >= 8 {
             self.bit_count -= 8;
-            self.out.push(((self.bit_buf >> self.bit_count) & 0xFF) as u8);
+            self.out
+                .push(((self.bit_buf >> self.bit_count) & 0xFF) as u8);
         }
     }
 
@@ -1300,7 +1304,12 @@ impl<'a> YdctMsbBitReader<'a> {
         Ok(((self.bit_buf >> self.bit_count) & mask) as u32)
     }
 
-    fn read_sym(&mut self, max_code: &[i32; 16], val_off: &[usize; 16], values: &[u8]) -> Result<u8, DiamError> {
+    fn read_sym(
+        &mut self,
+        max_code: &[i32; 16],
+        val_off: &[usize; 16],
+        values: &[u8],
+    ) -> Result<u8, DiamError> {
         let mut code = 0i32;
         for len in 1..=15usize {
             let bit = self.read_bits(1)? as i32;

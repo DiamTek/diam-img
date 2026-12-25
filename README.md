@@ -178,16 +178,16 @@ Measured with `cargo bench -p diam-img-codecs --bench jxl_bench`:
 | --- | --- | --- |
 | `encode_modular_seq` | `881.48 ms` (`1.19 MP/s`) | `3524.98 ms` (`1.19 MP/s`) |
 | `encode_modular_par` | `265.18 ms` (`3.95 MP/s`) | `951.94 ms` (`4.41 MP/s`) |
-| `decode_modular_seq` | `146.08 ms` (`7.18 MP/s`) | `576.70 ms` (`7.27 MP/s`) |
-| `decode_modular_par` | `46.77 ms` (`22.42 MP/s`) | `150.59 ms` (`27.85 MP/s`) |
+| `decode_modular_seq` | `59.34 ms` (`17.67 MP/s`) | `231.63 ms` (`18.11 MP/s`) |
+| `decode_modular_par` | `21.21 ms` (`49.43 MP/s`) | `76.22 ms` (`55.03 MP/s`, `72.06 ms` min) |
 | `decode_palette_par` | `6.22 ms` (`168.71 MP/s`) | `20.52 ms` (`204.35 MP/s`) |
-| `decode_vardct_par` | `100.38 ms` (`10.45 MP/s`) | `389.88 ms` (`10.76 MP/s`) |
+| `decode_vardct_par` | `25.38 ms` (`41.32 MP/s`, `24.20 ms` min) | `108.90 ms` (`38.52 MP/s`, `107.65 ms` min) |
 | `transcode_jpeg_to_jxl` | `5.57 ms` (`188.22 MP/s`) | `20.09 ms` (`208.82 MP/s`) |
 | `reconstruct_jxl_to_jpeg` | `3.67 ms` (`285.72 MP/s`) | `12.71 ms` (`330.01 MP/s`) |
 
 - **Compression & Quality:**
-  - `1024×1024` (1 MP): Modular `1,574,572 B` (`12.013 bpp`, `PSNR = inf`), Palette `139,537 B` (`1.065 bpp`, `PSNR = inf`), VarDCT `413,986 B` (`3.158 bpp`, `PSNR = 50.29 dB`)
-  - `2048×2048` (4 MP): Modular `6,329,238 B` (`12.072 bpp`, `PSNR = inf`), Palette `558,097 B` (`1.064 bpp`, `PSNR = inf`), VarDCT `1,008,757 B` (`1.924 bpp`, `PSNR = 53.56 dB`)
+  - `1024×1024` (1 MP): Modular `1,574,572 B` (`12.013 bpp`, `PSNR = inf`), Palette `139,537 B` (`1.065 bpp`, `PSNR = inf`), VarDCT `413,986 B` (`3.158 bpp`, `PSNR = 50.27 dB`)
+  - `2048×2048` (4 MP): Modular `6,329,238 B` (`12.072 bpp`, `PSNR = inf`), Palette `558,097 B` (`1.064 bpp`, `PSNR = inf`), VarDCT `1,008,757 B` (`1.924 bpp`, `PSNR = 53.50 dB`)
 - **Test & Conformance Stats:** `157` unit tests passing in `diam-img-codecs` (`0` failed, `2` ignored; `185` total tests passing across workspace including doctests), `40` `libjxl` conformance vectors (`tests/jxl_conformance.rs`), `21`-file interop gallery (`tests/jxl_interop.rs`), `49` fuzz corpus seeds (`seed_fuzz_jxl`), `0` external dependencies, `0` `unsafe` blocks (`#![forbid(unsafe_code)]`), `0` warnings across `--no-default-features`, `--all-features`, `clippy -D warnings`, and `RUSTDOCFLAGS="-D warnings" cargo doc`, and `0` `allow(dead_code)` suppressions in `src/jxl/`.
 
 ## Security Guarantees & Defaults

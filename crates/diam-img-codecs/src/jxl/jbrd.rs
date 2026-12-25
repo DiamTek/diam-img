@@ -866,11 +866,18 @@ pub(crate) fn reconstruct_jpeg_from_jbrd_and_coeffs_with_runner<
                             .ok_or(DiamError::InvalidHeader)?;
                         let h_samp = usize::from(comp.h_samp);
                         let v_samp = usize::from(comp.v_samp);
-                        let blocks_per_row = mcu_w
-                            .checked_mul(h_samp)
-                            .ok_or(DiamError::InvalidHeader)?;
+                        let blocks_per_row =
+                            mcu_w.checked_mul(h_samp).ok_or(DiamError::InvalidHeader)?;
                         let blocks = comp_blocks.get(c_idx).ok_or(DiamError::InvalidHeader)?;
-                        scan_plans.push((c_idx, h_samp, v_samp, blocks_per_row, dc_tbl, ac_tbl, blocks));
+                        scan_plans.push((
+                            c_idx,
+                            h_samp,
+                            v_samp,
+                            blocks_per_row,
+                            dc_tbl,
+                            ac_tbl,
+                            blocks,
+                        ));
                     }
 
                     // Encode coarse MCU-row strips independently into unstuffed bit buffers.
@@ -908,13 +915,25 @@ pub(crate) fn reconstruct_jpeg_from_jbrd_and_coeffs_with_runner<
                             let mut rw = RawJpegBitWriter::new(cap);
                             for mcu_y in row_start..row_end {
                                 for mcu_x in 0..mcu_w {
-                                    for &(c_idx, h_samp, v_samp, blocks_per_row, dc_tbl, ac_tbl, blocks) in &scan_plans {
+                                    for &(
+                                        c_idx,
+                                        h_samp,
+                                        v_samp,
+                                        blocks_per_row,
+                                        dc_tbl,
+                                        ac_tbl,
+                                        blocks,
+                                    ) in &scan_plans
+                                    {
                                         for by in 0..v_samp {
                                             for bx in 0..h_samp {
                                                 let gx = mcu_x * h_samp + bx;
                                                 let gy = mcu_y * v_samp + by;
                                                 let b_idx = gy * blocks_per_row + gx;
-                                                let block = blocks.get(b_idx).copied().unwrap_or([0i32; 64]);
+                                                let block = blocks
+                                                    .get(b_idx)
+                                                    .copied()
+                                                    .unwrap_or([0i32; 64]);
 
                                                 let dc = block.first().copied().unwrap_or(0);
                                                 let diff = dc.saturating_sub(
@@ -950,7 +969,9 @@ pub(crate) fn reconstruct_jpeg_from_jbrd_and_coeffs_with_runner<
                                                                 .copied()
                                                                 .ok_or(DiamError::InvalidHeader)?;
                                                             if zrl.len == 0 {
-                                                                return Err(DiamError::InvalidHeader);
+                                                                return Err(
+                                                                    DiamError::InvalidHeader,
+                                                                );
                                                             }
                                                             rw.write_bits(zrl.code, zrl.len);
                                                             zero_run -= 16;
@@ -1872,74 +1893,72 @@ pub(crate) fn extract_baseline_jpeg_dct_with_runner<R: super::JxlParallelRunner 
         if interval_ranges.len() == num_intervals {
             used_parallel = true;
             type IntervalOut = Option<(Vec<Vec<(usize, usize, [i16; 64])>>, Vec<u8>)>;
-            let interval_results: Vec<IntervalOut> =
-                runner.run_map(num_intervals, &|iv_idx| {
-                    let (start_off, end_off) = *interval_ranges.get(iv_idx)?;
-                    let slice = jpeg_bytes.get(start_off..end_off)?;
-                    let mut br = JpegScanBitReader::new(slice, 0);
-                    let mut local_dc = [0i32; 3];
-                    let mcu_start = iv_idx.checked_mul(ri)?;
-                    let mcu_end = mcu_start.saturating_add(ri).min(total_mcus);
-                    let mut per_comp: Vec<Vec<(usize, usize, [i16; 64])>> =
-                        alloc::vec![Vec::new(); 3];
-                    for mcu_idx in mcu_start..mcu_end {
-                        let mcu_x = mcu_idx % mcu_w;
-                        let mcu_y = mcu_idx / mcu_w;
-                        for sc in &scan.components {
-                            let c_idx = components.iter().position(|c| c.id == sc.cs)?;
-                            let comp = components.get(c_idx)?;
-                            let dc_tbl = dc_dec.get(usize::from(sc.td))?.as_ref()?;
-                            let ac_tbl = ac_dec.get(usize::from(sc.ta))?.as_ref()?;
-                            let blocks_per_row = mcu_w.checked_mul(usize::from(comp.h_samp))?;
-                            for by in 0..usize::from(comp.v_samp) {
-                                for bx in 0..usize::from(comp.h_samp) {
-                                    let gx = mcu_x * usize::from(comp.h_samp) + bx;
-                                    let gy = mcu_y * usize::from(comp.v_samp) + by;
-                                    let b_idx = gy * blocks_per_row + gx;
-                                    let mut blk = [0i16; 64];
-                                    let dc_cat = br.decode_huff(dc_tbl)?;
-                                    if dc_cat > 11 {
+            let interval_results: Vec<IntervalOut> = runner.run_map(num_intervals, &|iv_idx| {
+                let (start_off, end_off) = *interval_ranges.get(iv_idx)?;
+                let slice = jpeg_bytes.get(start_off..end_off)?;
+                let mut br = JpegScanBitReader::new(slice, 0);
+                let mut local_dc = [0i32; 3];
+                let mcu_start = iv_idx.checked_mul(ri)?;
+                let mcu_end = mcu_start.saturating_add(ri).min(total_mcus);
+                let mut per_comp: Vec<Vec<(usize, usize, [i16; 64])>> = alloc::vec![Vec::new(); 3];
+                for mcu_idx in mcu_start..mcu_end {
+                    let mcu_x = mcu_idx % mcu_w;
+                    let mcu_y = mcu_idx / mcu_w;
+                    for sc in &scan.components {
+                        let c_idx = components.iter().position(|c| c.id == sc.cs)?;
+                        let comp = components.get(c_idx)?;
+                        let dc_tbl = dc_dec.get(usize::from(sc.td))?.as_ref()?;
+                        let ac_tbl = ac_dec.get(usize::from(sc.ta))?.as_ref()?;
+                        let blocks_per_row = mcu_w.checked_mul(usize::from(comp.h_samp))?;
+                        for by in 0..usize::from(comp.v_samp) {
+                            for bx in 0..usize::from(comp.h_samp) {
+                                let gx = mcu_x * usize::from(comp.h_samp) + bx;
+                                let gy = mcu_y * usize::from(comp.v_samp) + by;
+                                let b_idx = gy * blocks_per_row + gx;
+                                let mut blk = [0i16; 64];
+                                let dc_cat = br.decode_huff(dc_tbl)?;
+                                if dc_cat > 11 {
+                                    return None;
+                                }
+                                let dc_bits = br.read_bits(dc_cat)?;
+                                let diff = receive_extend(dc_bits, dc_cat);
+                                let dc_slot = local_dc.get_mut(c_idx)?;
+                                *dc_slot = dc_slot.checked_add(diff)?;
+                                *blk.first_mut()? = i16::try_from(*dc_slot).ok()?;
+                                let mut k = 1usize;
+                                while k < 64 {
+                                    let sym = br.decode_huff(ac_tbl)?;
+                                    if sym == 0x00 {
+                                        break;
+                                    }
+                                    if sym == 0xF0 {
+                                        k += 16;
+                                        continue;
+                                    }
+                                    let run = usize::from(sym >> 4);
+                                    let cat = sym & 0x0F;
+                                    if cat == 0 || cat > 10 {
                                         return None;
                                     }
-                                    let dc_bits = br.read_bits(dc_cat)?;
-                                    let diff = receive_extend(dc_bits, dc_cat);
-                                    let dc_slot = local_dc.get_mut(c_idx)?;
-                                    *dc_slot = dc_slot.checked_add(diff)?;
-                                    *blk.first_mut()? = i16::try_from(*dc_slot).ok()?;
-                                    let mut k = 1usize;
-                                    while k < 64 {
-                                        let sym = br.decode_huff(ac_tbl)?;
-                                        if sym == 0x00 {
-                                            break;
-                                        }
-                                        if sym == 0xF0 {
-                                            k += 16;
-                                            continue;
-                                        }
-                                        let run = usize::from(sym >> 4);
-                                        let cat = sym & 0x0F;
-                                        if cat == 0 || cat > 10 {
-                                            return None;
-                                        }
-                                        k = k.checked_add(run)?;
-                                        if k >= 64 {
-                                            return None;
-                                        }
-                                        let ac_bits = br.read_bits(cat)?;
-                                        let val = receive_extend(ac_bits, cat);
-                                        let zz = *JPEG_ZIGZAG.get(k)?;
-                                        *blk.get_mut(zz)? = i16::try_from(val).ok()?;
-                                        k += 1;
+                                    k = k.checked_add(run)?;
+                                    if k >= 64 {
+                                        return None;
                                     }
-                                    per_comp.get_mut(c_idx)?.push((c_idx, b_idx, blk));
+                                    let ac_bits = br.read_bits(cat)?;
+                                    let val = receive_extend(ac_bits, cat);
+                                    let zz = *JPEG_ZIGZAG.get(k)?;
+                                    *blk.get_mut(zz)? = i16::try_from(val).ok()?;
+                                    k += 1;
                                 }
+                                per_comp.get_mut(c_idx)?.push((c_idx, b_idx, blk));
                             }
                         }
                     }
-                    let mut pad = Vec::new();
-                    br.drain_pad_bits(&mut pad);
-                    Some((per_comp, pad))
-                });
+                }
+                let mut pad = Vec::new();
+                br.drain_pad_bits(&mut pad);
+                Some((per_comp, pad))
+            });
             for res in interval_results {
                 let (per_comp, pad) = res?;
                 for list in per_comp {

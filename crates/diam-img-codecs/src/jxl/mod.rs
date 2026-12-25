@@ -1233,16 +1233,7 @@ fn decode_iso_jxl_codestream<R: JxlParallelRunner + ?Sized>(
                 return Err(DiamError::InvalidHeader);
             }
             let (dw, dh) = decode_iso_jxl_single_frame(
-                &mut fbr,
-                &toc,
-                fh_slice,
-                frame_w,
-                frame_h,
-                &meta,
-                &fh,
-                group_dim,
-                dst_rgba,
-                runner,
+                &mut fbr, &toc, fh_slice, frame_w, frame_h, &meta, &fh, group_dim, dst_rgba, runner,
             )?;
             if meta.alpha_associated {
                 if let Some(s) = dst_rgba.get_mut(..req) {

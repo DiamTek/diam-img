@@ -201,7 +201,7 @@ pub(crate) fn epf_step_row(
     );
 }
 
-#[cfg(feature = "alloc")]
+#[cfg(any(feature = "alloc", test))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn epf_step_row_at(
     src: &[&[f32]; 3],
@@ -229,16 +229,16 @@ pub(crate) fn epf_step_row_at(
         let mut acc = [[0.0_f32; 8]; 3];
         let mut sum_w = [1.0_f32; 8];
         let mut all_skip = true;
+        let base_row = y * pw + x;
+        for (acc_p, &src_p) in acc.iter_mut().zip(src.iter()) {
+            if let Some(s) = src_p.get(base_row..base_row + 8) {
+                acc_p.copy_from_slice(s);
+            }
+        }
         for lane in 0..8usize {
             let xl = x + lane;
             let bi = by * bw + (xl / 8);
             let sigma_val = epf_sigma.get(bi).copied().unwrap_or(0.0);
-            let base_idx = y * pw + xl;
-            for (acc_p, &src_p) in acc.iter_mut().zip(src.iter()) {
-                if let Some(slot) = acc_p.get_mut(lane) {
-                    *slot = src_p.get(base_idx).copied().unwrap_or(0.0);
-                }
-            }
             if sigma_val < 0.3_f32 {
                 if let Some(sm) = skip_mask.get_mut(lane) {
                     *sm = true;
@@ -264,14 +264,15 @@ pub(crate) fn epf_step_row_at(
                     for &(ix, iy) in dist_offsets {
                         let kny = (y as isize + ky + iy) as usize;
                         let bny = (y as isize + iy) as usize;
-                        let row_k = kny * pw;
-                        let row_b = bny * pw;
-                        let off_k = (x as isize + kx + ix) as usize;
-                        let off_b = (x as isize + ix) as usize;
-                        for (lane, s_slot) in sad.iter_mut().enumerate() {
-                            let c0 = plane.get(row_k + off_k + lane).copied().unwrap_or(0.0);
-                            let c1 = plane.get(row_b + off_b + lane).copied().unwrap_or(0.0);
-                            *s_slot += (c0 - c1).abs();
+                        let off_k = kny * pw + (x as isize + kx + ix) as usize;
+                        let off_b = bny * pw + (x as isize + ix) as usize;
+                        if let (Some(k8), Some(b8)) =
+                            (plane.get(off_k..off_k + 8), plane.get(off_b..off_b + 8))
+                        {
+                            for (s_slot, (&c0, &c1)) in sad.iter_mut().zip(k8.iter().zip(b8.iter()))
+                            {
+                                *s_slot += (c0 - c1).abs();
+                            }
                         }
                     }
                     for (d_slot, &s_val) in dist.iter_mut().zip(sad.iter()) {
@@ -279,34 +280,40 @@ pub(crate) fn epf_step_row_at(
                     }
                 }
                 let ny = (y as isize + ky) as usize;
-                let row_n = ny * pw;
-                let off_n = (x as isize + kx) as usize;
-                for (lane, ((sw, d), nis)) in sum_w
+                let off_n = ny * pw + (x as isize + kx) as usize;
+                let mut wt_arr = [0.0_f32; 8];
+                for (((wt_slot, sw), (&d, &nis)), &skip) in wt_arr
                     .iter_mut()
-                    .zip(dist.iter())
-                    .zip(neg_inv_sigma.iter())
-                    .enumerate()
+                    .zip(sum_w.iter_mut())
+                    .zip(dist.iter().zip(neg_inv_sigma.iter()))
+                    .zip(skip_mask.iter())
                 {
-                    if skip_mask.get(lane).copied().unwrap_or(true) {
-                        continue;
-                    }
-                    let wt = (1.0_f32 + d * nis).max(0.0_f32);
+                    let wt = if skip {
+                        0.0_f32
+                    } else {
+                        (1.0_f32 + d * nis).max(0.0_f32)
+                    };
+                    *wt_slot = wt;
                     *sw += wt;
-                    let nidx = row_n + off_n + lane;
-                    for (acc_p, &src_p) in acc.iter_mut().zip(src.iter()) {
-                        if let Some(a) = acc_p.get_mut(lane) {
-                            *a += wt * src_p.get(nidx).copied().unwrap_or(0.0);
+                }
+                for (acc_p, &src_p) in acc.iter_mut().zip(src.iter()) {
+                    if let Some(n8) = src_p.get(off_n..off_n + 8) {
+                        for (a, (&wt, &n)) in acc_p.iter_mut().zip(wt_arr.iter().zip(n8.iter())) {
+                            *a += wt * n;
                         }
                     }
                 }
             }
         }
-        for (lane, (&skip, &sw)) in skip_mask.iter().zip(sum_w.iter()).enumerate() {
-            let dst_idx = dst_row_offset + x + lane;
-            let inv_w = if skip { 1.0_f32 } else { 1.0_f32 / sw };
-            for (dst_p, acc_p) in dst.iter_mut().zip(acc.iter()) {
-                if let (Some(d), Some(&a)) = (dst_p.get_mut(dst_idx), acc_p.get(lane)) {
-                    *d = a * inv_w;
+        let mut inv_w = [1.0_f32; 8];
+        for (iw, (&skip, &sw)) in inv_w.iter_mut().zip(skip_mask.iter().zip(sum_w.iter())) {
+            *iw = if skip { 1.0_f32 } else { 1.0_f32 / sw };
+        }
+        let dst_start = dst_row_offset + x;
+        for (dst_p, acc_p) in dst.iter_mut().zip(acc.iter()) {
+            if let Some(d8) = dst_p.get_mut(dst_start..dst_start + 8) {
+                for (d, (&a, &iw)) in d8.iter_mut().zip(acc_p.iter().zip(inv_w.iter())) {
+                    *d = a * iw;
                 }
             }
         }
@@ -661,7 +668,7 @@ pub(crate) fn idct32_row8(io: [f32; 32]) -> [f32; 32] {
 
 /// Fast `log2(x)` for positive finite `x` matching `jxl_log2_f32`.
 #[inline]
-fn log2_f32(x: f32) -> f32 {
+const fn log2_f32(x: f32) -> f32 {
     let bits = x.to_bits();
     let exp = ((bits >> 23) & 0xFF) as i32 - 127;
     let m = f32::from_bits((bits & 0x007F_FFFF) | 0x3F80_0000);
@@ -673,12 +680,18 @@ fn log2_f32(x: f32) -> f32 {
 
 /// Fast `exp2(x)` matching `jxl_exp2_f32`.
 #[inline]
-fn exp2_f32(x: f32) -> f32 {
-    let xc = x.clamp(-126.0, 126.0);
+const fn exp2_f32(x: f32) -> f32 {
+    let xc = if x < -126.0 {
+        -126.0
+    } else if x > 126.0 {
+        126.0
+    } else {
+        x
+    };
     let xi = if xc >= 0.0 {
         xc as i32
     } else {
-        xc as i32 - i32::from(xc != (xc as i32) as f32)
+        xc as i32 - if xc != (xc as i32) as f32 { 1 } else { 0 }
     };
     let xf = xc - xi as f32;
     let u = xf * core::f32::consts::LN_2;
@@ -686,6 +699,36 @@ fn exp2_f32(x: f32) -> f32 {
         1.0 + u * (1.0 + u * (0.5 + u * (0.166_666_67 + u * (0.041_666_668 + u * 0.008_333_334))));
     let pow2i = f32::from_bits(((xi + 127) as u32) << 23);
     pow2i * p
+}
+
+/// Compile-time 4096-entry linear `[0, 1]` to sRGB `u8` OETF lookup table.
+const LINEAR_TO_SRGB_LUT: [u8; 4096] = build_linear_to_srgb_lut();
+
+/// Builds the 4096-entry linear-to-sRGB OETF table at compile time (`#![no_std]`).
+const fn build_linear_to_srgb_lut() -> [u8; 4096] {
+    let mut lut = [0u8; 4096];
+    let mut i = 0usize;
+    while i < 4096 {
+        let vc = i as f32 / 4095.0;
+        let srgb = if vc <= 0.003_130_8 {
+            12.92 * vc
+        } else {
+            1.055 * exp2_f32(log2_f32(vc) * (1.0 / 2.4)) - 0.055
+        };
+        let clamped = if srgb < 0.0 {
+            0.0
+        } else if srgb > 1.0 {
+            1.0
+        } else {
+            srgb
+        };
+        #[allow(clippy::indexing_slicing)]
+        {
+            lut[i] = (clamped * 255.0 + 0.5) as u8;
+        }
+        i += 1;
+    }
+    lut
 }
 
 /// Cube root for non-negative `f32` matching `jxl_vardct_enc::f32_cbrt`.
@@ -706,16 +749,11 @@ fn cbrt_f32(x: f32) -> f32 {
     g
 }
 
-/// Linear `[0, 1]` to sRGB `u8` matching `jxl_linear_to_srgb_u8`.
+/// Linear `[0, 1]` to sRGB `u8` via 4096-entry compile-time LUT.
 #[inline]
 fn linear_to_srgb_u8(v: f32) -> u8 {
-    let vc = v.clamp(0.0, 1.0);
-    let srgb = if vc <= 0.003_130_8 {
-        12.92 * vc
-    } else {
-        1.055 * exp2_f32(log2_f32(vc) * (1.0 / 2.4)) - 0.055
-    };
-    (srgb.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+    let idx = (v.clamp(0.0, 1.0) * 4095.0 + 0.5) as usize;
+    LINEAR_TO_SRGB_LUT.get(idx).copied().unwrap_or(255)
 }
 
 /// sRGB `u8` to linear `[0, 1]` matching `jxl_vardct_enc::srgb_u8_to_linear`.
@@ -912,7 +950,6 @@ pub(crate) fn epf_step_x8(
 
 /// Converts a row of tightly packed `RGBA8` pixels into planar `XYB` `f32` slices in 8-pixel batches.
 #[cfg(feature = "alloc")]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
 pub(crate) fn srgb_rgba8_to_xyb_row(
     rgba: &[u8],
     out_x: &mut [f32],
@@ -977,54 +1014,39 @@ pub(crate) fn srgb_rgba8_to_xyb_row(
 
 /// Converts a row of planar `XYB` `f32` slices into tightly packed `RGBA8` pixels in 8-pixel batches.
 #[cfg(feature = "alloc")]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
 pub(crate) fn xyb_to_srgb_rgba8_row(px: &[f32], py: &[f32], pb: &[f32], out_rgba: &mut [u8]) {
     let n = px.len().min(py.len()).min(pb.len()).min(out_rgba.len() / 4);
-    let mut i = 0usize;
-    while i + 8 <= n {
-        let mut x8 = [0.0_f32; 8];
-        let mut y8 = [0.0_f32; 8];
-        let mut b8 = [0.0_f32; 8];
-        if let (Some(sx), Some(sy), Some(sb)) =
-            (px.get(i..i + 8), py.get(i..i + 8), pb.get(i..i + 8))
-        {
-            x8.copy_from_slice(sx);
-            y8.copy_from_slice(sy);
-            b8.copy_from_slice(sb);
-        }
+    let Some(px) = px.get(..n) else { return };
+    let Some(py) = py.get(..n) else { return };
+    let Some(pb) = pb.get(..n) else { return };
+    let Some(out_rgba) = out_rgba.get_mut(..n * 4) else {
+        return;
+    };
+
+    let (x_chunks, x_rem) = px.as_chunks::<8>();
+    let (y_chunks, y_rem) = py.as_chunks::<8>();
+    let (b_chunks, b_rem) = pb.as_chunks::<8>();
+    let (out_chunks, out_rem) = out_rgba.as_chunks_mut::<32>();
+
+    for (((&x8, &y8), &b8), dst32) in x_chunks
+        .iter()
+        .zip(y_chunks.iter())
+        .zip(b_chunks.iter())
+        .zip(out_chunks.iter_mut())
+    {
         let rgba8 = xyb_to_srgb_rgba8_x8(x8, y8, b8);
-        for (k, px4) in rgba8.iter().enumerate() {
-            let di = (i + k) * 4;
-            if let Some(dst) = out_rgba.get_mut(di..di + 4) {
-                dst.copy_from_slice(px4);
-            }
+        for (dst4, &px4) in dst32.as_chunks_mut::<4>().0.iter_mut().zip(rgba8.iter()) {
+            *dst4 = px4;
         }
-        i += 8;
     }
-    if i < n {
-        let rem = n - i;
-        let mut x8 = [0.0_f32; 8];
-        let mut y8 = [0.0_f32; 8];
-        let mut b8 = [0.0_f32; 8];
-        if let (Some(sx), Some(sy), Some(sb), Some(dx), Some(dy), Some(db)) = (
-            px.get(i..n),
-            py.get(i..n),
-            pb.get(i..n),
-            x8.get_mut(..rem),
-            y8.get_mut(..rem),
-            b8.get_mut(..rem),
-        ) {
-            dx.copy_from_slice(sx);
-            dy.copy_from_slice(sy);
-            db.copy_from_slice(sb);
-        }
-        let rgba8 = xyb_to_srgb_rgba8_x8(x8, y8, b8);
-        for (k, px4) in rgba8.iter().take(rem).enumerate() {
-            let di = (i + k) * 4;
-            if let Some(dst) = out_rgba.get_mut(di..di + 4) {
-                dst.copy_from_slice(px4);
-            }
-        }
+
+    for (((&xv, &yv), &bv), dst4) in x_rem
+        .iter()
+        .zip(y_rem.iter())
+        .zip(b_rem.iter())
+        .zip(out_rem.as_chunks_mut::<4>().0.iter_mut())
+    {
+        *dst4 = xyb_to_srgb_rgba8_one(xv, yv, bv);
     }
 }
 
@@ -1235,7 +1257,8 @@ mod tests {
                 for (p, &scale) in cscale.iter().enumerate() {
                     let mut sad = 0.0_f32;
                     for &(ix, iy) in &dist {
-                        let c0 = src[p][((5 + ky + iy) as usize) * w + ((x as isize + kx + ix) as usize)];
+                        let c0 = src[p]
+                            [((5 + ky + iy) as usize) * w + ((x as isize + kx + ix) as usize)];
                         let c1 = src[p][((5 + iy) as usize) * w + ((x as isize + ix) as usize)];
                         sad += (c0 - c1).abs();
                     }

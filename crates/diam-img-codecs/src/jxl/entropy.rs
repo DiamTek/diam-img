@@ -937,6 +937,7 @@ impl JxlBrotliPrefix {
         })
     }
 
+    #[inline]
     pub(super) fn decode_sym(&self, br: &mut LsbBitReader<'_>) -> Result<u32, DiamError> {
         if self.count <= 1 || self.max_len == 0 {
             return Ok(u32::from(self.symbols.first().copied().unwrap_or(0)));
@@ -1211,6 +1212,7 @@ pub(super) struct IsoJxlPrefixDecoder {
 }
 
 impl IsoJxlPrefixDecoder {
+    #[inline]
     pub(super) fn read_varint(
         &self,
         br: &mut LsbBitReader<'_>,
@@ -1930,6 +1932,7 @@ impl JxlPrefixTable {
     }
 
     /// Decodes one symbol from `br` using this canonical LSB-first prefix table.
+    #[inline]
     pub(super) fn decode_sym(&self, br: &mut LsbBitReader<'_>) -> Result<u32, DiamError> {
         if self.count <= 1 {
             return Ok(u32::from(self.symbols.first().copied().unwrap_or(0)));
