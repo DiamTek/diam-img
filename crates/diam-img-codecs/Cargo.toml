@@ -25,6 +25,23 @@ diam-img-core = { version = "0.2.0", path = "../diam-img-core", default-features
 [[bench]]
 name = "jxl_bench"
 harness = false
+required-features = ["alloc"]
+
+[[example]]
+name = "seed_fuzz_jxl"
+required-features = ["alloc"]
+
+[[test]]
+name = "jxl_conformance"
+required-features = ["alloc"]
+
+[[test]]
+name = "jxl_interop"
+required-features = ["alloc"]
+
+[[test]]
+name = "roundtrip_and_adversarial"
+required-features = ["std"]
 
 [features]
 default = ["std"]

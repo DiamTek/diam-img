@@ -1050,6 +1050,300 @@ pub(crate) fn xyb_to_srgb_rgba8_row(px: &[f32], py: &[f32], pb: &[f32], out_rgba
     }
 }
 
+/// Computes `base^exp` for non-negative finite `base` using `#![no_std]` `log2_f32`/`exp2_f32`.
+#[inline]
+const fn pow_f32_const(base: f32, exp: f32) -> f32 {
+    if base <= 0.0 {
+        0.0
+    } else if exp == 0.0 {
+        1.0
+    } else {
+        exp2_f32(log2_f32(base) * exp)
+    }
+}
+
+/// SMPTE ST 2084 (Rec. 2100 PQ) EOTF: electrical `[0, 1]` -> linear light `[0, 1]` (`1.0` = 10,000 nits).
+#[cfg(test)]
+#[inline]
+#[must_use]
+pub(crate) const fn pq_eotf(v: f32) -> f32 {
+    const M1_INV: f32 = 16_384.0 / 2610.0;
+    const M2_INV: f32 = 32.0 / 2523.0;
+    const C1: f32 = 3424.0 / 4096.0;
+    const C2: f32 = 2413.0 / 128.0;
+    const C3: f32 = 2392.0 / 128.0;
+    let vc = if v < 0.0 {
+        0.0
+    } else if v > 1.0 {
+        1.0
+    } else {
+        v
+    };
+    let vp = pow_f32_const(vc, M2_INV);
+    let num = if vp > C1 { vp - C1 } else { 0.0 };
+    let den = C2 - C3 * vp;
+    if den <= 0.0 {
+        0.0
+    } else {
+        pow_f32_const(num / den, M1_INV)
+    }
+}
+
+/// SMPTE ST 2084 (Rec. 2100 PQ) inverse EOTF / OETF: linear light `[0, 1]` (`1.0` = 10,000 nits) -> electrical `[0, 1]`.
+#[inline]
+#[must_use]
+pub(crate) const fn pq_oetf(l: f32) -> f32 {
+    const M1: f32 = 2610.0 / 16_384.0;
+    const M2: f32 = 2523.0 / 32.0;
+    const C1: f32 = 3424.0 / 4096.0;
+    const C2: f32 = 2413.0 / 128.0;
+    const C3: f32 = 2392.0 / 128.0;
+    let lc = if l < 0.0 {
+        0.0
+    } else if l > 1.0 {
+        1.0
+    } else {
+        l
+    };
+    let lm = pow_f32_const(lc, M1);
+    let v = pow_f32_const((C1 + C2 * lm) / (1.0 + C3 * lm), M2);
+    if v < 0.0 {
+        0.0
+    } else if v > 1.0 {
+        1.0
+    } else {
+        v
+    }
+}
+
+/// Rec. 2100 HLG (ARIB STD-B67) inverse OETF: electrical `[0, 1]` -> scene-referred linear `[0, 1]`.
+#[cfg(test)]
+#[inline]
+#[must_use]
+pub(crate) const fn hlg_eotf(v: f32) -> f32 {
+    const A: f32 = 0.178_832_77;
+    const B: f32 = 0.284_668_92;
+    const C: f32 = 0.559_910_7;
+    let vc = if v < 0.0 {
+        0.0
+    } else if v > 1.0 {
+        1.0
+    } else {
+        v
+    };
+    if vc <= 0.5 {
+        (vc * vc) * (1.0 / 3.0)
+    } else {
+        (exp2_f32(((vc - C) / A) * core::f32::consts::LOG2_E) + B) * (1.0 / 12.0)
+    }
+}
+
+/// Rec. 2100 HLG (ARIB STD-B67) OETF: scene-referred linear `[0, 1]` -> electrical `[0, 1]`.
+#[inline]
+#[must_use]
+pub(crate) const fn hlg_oetf(l: f32) -> f32 {
+    const A: f32 = 0.178_832_77;
+    const B: f32 = 0.284_668_92;
+    const C: f32 = 0.559_910_7;
+    let lc = if l < 0.0 {
+        0.0
+    } else if l > 1.0 {
+        1.0
+    } else {
+        l
+    };
+    let v = if lc <= (1.0 / 12.0) {
+        pow_f32_const(3.0 * lc, 0.5)
+    } else {
+        A * (log2_f32(12.0 * lc - B) * core::f32::consts::LN_2) + C
+    };
+    if v < 0.0 {
+        0.0
+    } else if v > 1.0 {
+        1.0
+    } else {
+        v
+    }
+}
+
+/// Linear `[0, 1]` to sRGB `f32` OETF using `#![no_std]` `log2_f32`/`exp2_f32`.
+#[inline]
+#[must_use]
+pub(crate) const fn linear_to_srgb_f32(v: f32) -> f32 {
+    let vc = if v < 0.0 {
+        0.0
+    } else if v > 1.0 {
+        1.0
+    } else {
+        v
+    };
+    let srgb = if vc <= 0.003_130_8 {
+        12.92 * vc
+    } else {
+        1.055 * exp2_f32(log2_f32(vc) * (1.0 / 2.4)) - 0.055
+    };
+    if srgb < 0.0 {
+        0.0
+    } else if srgb > 1.0 {
+        1.0
+    } else {
+        srgb
+    }
+}
+
+/// Applies the target `JxlTransferFunction` OETF to a linear-light sample `v`.
+#[inline]
+#[must_use]
+pub(crate) fn apply_transfer_f32(
+    v: f32,
+    tf: crate::jxl::icc::JxlTransferFunction,
+    intensity_target: f32,
+) -> f32 {
+    use crate::jxl::icc::JxlTransferFunction;
+    match tf {
+        JxlTransferFunction::Linear => v,
+        JxlTransferFunction::Srgb | JxlTransferFunction::Unknown => linear_to_srgb_f32(v),
+        JxlTransferFunction::Pq => pq_oetf(v.max(0.0) * (intensity_target.max(1.0) / 10_000.0)),
+        JxlTransferFunction::Hlg => hlg_oetf(v),
+        JxlTransferFunction::Gamma(g) => {
+            if g > 0.0 && g.is_finite() {
+                pow_f32_const(v.max(0.0), g)
+            } else {
+                linear_to_srgb_f32(v)
+            }
+        }
+        JxlTransferFunction::Bt709 => {
+            let vc = v.clamp(0.0, 1.0);
+            if vc < 0.018_053_968 {
+                4.5 * vc
+            } else {
+                (1.099_296_8 * pow_f32_const(vc, 0.45) - 0.099_296_8).clamp(0.0, 1.0)
+            }
+        }
+        JxlTransferFunction::Dci => pow_f32_const(v.max(0.0), 1.0 / 2.6),
+    }
+}
+
+/// Linear sRGB (D65) -> Display P3 (D65) 3x3 conversion matrix.
+pub(crate) const LINEAR_SRGB_TO_P3: [[f32; 3]; 3] = [
+    [0.822_462_1, 0.177_538, 0.0],
+    [0.033_194_2, 0.966_805_8, 0.0],
+    [0.017_082_6, 0.072_397_4, 0.910_52],
+];
+
+/// Linear sRGB (D65) -> Rec. 2020 / Rec. 2100 (D65) 3x3 conversion matrix.
+pub(crate) const LINEAR_SRGB_TO_REC2020: [[f32; 3]; 3] = [
+    [0.627_404, 0.329_282, 0.043_313_6],
+    [0.069_097_0, 0.919_54, 0.011_361_2],
+    [0.016_391_6, 0.088_013_2, 0.895_595],
+];
+
+/// Returns the 3x3 matrix mapping Linear sRGB (D65) into `primaries`.
+#[inline]
+#[must_use]
+pub(crate) fn linear_srgb_to_primaries_matrix(
+    primaries: crate::jxl::icc::JxlPrimaries,
+) -> [[f32; 3]; 3] {
+    use crate::jxl::icc::JxlPrimaries;
+    match primaries {
+        JxlPrimaries::P3 => LINEAR_SRGB_TO_P3,
+        JxlPrimaries::Rec2100 => LINEAR_SRGB_TO_REC2020,
+        JxlPrimaries::Srgb | JxlPrimaries::Custom { .. } => {
+            [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+        }
+    }
+}
+
+/// Converts a single JXL `XYB` triplet directly into `RGBA` `f32` in the target `encoding`.
+#[inline]
+fn xyb_to_color_rgba_f32_one(
+    x: f32,
+    y: f32,
+    b: f32,
+    mat: &[[f32; 3]; 3],
+    tf: crate::jxl::icc::JxlTransferFunction,
+    intensity_target: f32,
+) -> [f32; 4] {
+    let g_l = (y + x) - CBRT_OPSIN_BIAS;
+    let g_m = (y - x) - CBRT_OPSIN_BIAS;
+    let g_s = b - CBRT_OPSIN_BIAS;
+    let l = g_l * g_l * g_l + OPSIN_BIAS;
+    let m = g_m * g_m * g_m + OPSIN_BIAS;
+    let s = g_s * g_s * g_s + OPSIN_BIAS;
+    let r_lin = 11.031_567 * l - 9.866_944 * m - 0.164_623 * s;
+    let g_lin = -3.254_147_3 * l + 4.418_770_3 * m - 0.164_623 * s;
+    let b_lin = -3.658_851_4 * l + 2.712_923 * m + 1.945_928_2 * s;
+    let rgb = crate::jxl::icc::mat3_mul_vec(mat, [r_lin, g_lin, b_lin]);
+    [
+        apply_transfer_f32(rgb[0], tf, intensity_target),
+        apply_transfer_f32(rgb[1], tf, intensity_target),
+        apply_transfer_f32(rgb[2], tf, intensity_target),
+        1.0,
+    ]
+}
+
+/// Converts a row of planar `XYB` `f32` slices directly into packed `RGBA` `f32` pixels
+/// in the target `JxlColourEncoding` without 8-bit intermediate quantization.
+pub(crate) fn xyb_to_color_rgba_f32_row(
+    rx: &[f32],
+    ry: &[f32],
+    rb: &[f32],
+    encoding: &crate::jxl::icc::JxlColourEncoding,
+    dst: &mut [f32],
+) {
+    let n = rx.len().min(ry.len()).min(rb.len()).min(dst.len() / 4);
+    let (Some(rx), Some(ry), Some(rb), Some(dst)) =
+        (rx.get(..n), ry.get(..n), rb.get(..n), dst.get_mut(..n * 4))
+    else {
+        return;
+    };
+    let mat = linear_srgb_to_primaries_matrix(encoding.primaries);
+    let tf = encoding.transfer_function;
+    let target = encoding.intensity_target;
+    for (((&xv, &yv), &bv), out4) in rx
+        .iter()
+        .zip(ry.iter())
+        .zip(rb.iter())
+        .zip(dst.as_chunks_mut::<4>().0.iter_mut())
+    {
+        *out4 = xyb_to_color_rgba_f32_one(xv, yv, bv, &mat, tf, target);
+    }
+}
+
+/// Converts a row of planar `XYB` `f32` slices directly into packed `RGBA16` (`0..=65535`) pixels
+/// in the target `JxlColourEncoding` without 8-bit intermediate quantization.
+pub(crate) fn xyb_to_color_rgba16_row(
+    rx: &[f32],
+    ry: &[f32],
+    rb: &[f32],
+    encoding: &crate::jxl::icc::JxlColourEncoding,
+    dst: &mut [u16],
+) {
+    let n = rx.len().min(ry.len()).min(rb.len()).min(dst.len() / 4);
+    let (Some(rx), Some(ry), Some(rb), Some(dst)) =
+        (rx.get(..n), ry.get(..n), rb.get(..n), dst.get_mut(..n * 4))
+    else {
+        return;
+    };
+    let mat = linear_srgb_to_primaries_matrix(encoding.primaries);
+    let tf = encoding.transfer_function;
+    let target = encoding.intensity_target;
+    for (((&xv, &yv), &bv), out4) in rx
+        .iter()
+        .zip(ry.iter())
+        .zip(rb.iter())
+        .zip(dst.as_chunks_mut::<4>().0.iter_mut())
+    {
+        let px = xyb_to_color_rgba_f32_one(xv, yv, bv, &mat, tf, target);
+        *out4 = [
+            (px[0].clamp(0.0, 1.0) * 65_535.0 + 0.5) as u16,
+            (px[1].clamp(0.0, 1.0) * 65_535.0 + 0.5) as u16,
+            (px[2].clamp(0.0, 1.0) * 65_535.0 + 0.5) as u16,
+            65_535,
+        ];
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

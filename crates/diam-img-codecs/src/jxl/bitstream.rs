@@ -301,7 +301,7 @@ pub(super) fn write_iso_image_metadata(
 }
 
 /// Writes an ISO/IEC 18181-1 `FrameHeader` for a regular lossless Modular frame (`group_dim = 256`).
-#[cfg(test)]
+#[cfg(all(test, feature = "alloc"))]
 pub(super) fn write_iso_frame_header(
     bw: &mut LsbBitWriter<'_>,
     has_alpha: bool,

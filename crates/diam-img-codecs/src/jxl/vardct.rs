@@ -1699,7 +1699,7 @@ pub(super) fn decode_iso_jxl_vardct_with_alpha(
     height: u32,
     meta: &IsoJxlImageMetadata,
     fh: &IsoJxlFrameHeader,
-    dst_rgba: &mut [u8],
+    dst: &mut super::JxlPixelDst<'_>,
 ) -> Result<(u32, u32), DiamError> {
     let wi = width as usize;
     let hi = height as usize;
@@ -1901,11 +1901,75 @@ pub(super) fn decode_iso_jxl_vardct_with_alpha(
         }
     }
     let _ = fh;
-    iso_jxl_xyb_f32_to_rgba8(&xyb_f, dst_rgba)?;
-    if meta.alpha_index.is_some() {
-        for i in 0..(wi * hi) {
-            if let Some(dst_a) = dst_rgba.get_mut(i * 4 + 3) {
-                *dst_a = saved_alpha.get(i).copied().unwrap_or(255);
+    match dst {
+        super::JxlPixelDst::Rgba8(dst_rgba) => {
+            iso_jxl_xyb_f32_to_rgba8(&xyb_f, dst_rgba)?;
+            if meta.alpha_index.is_some() {
+                for i in 0..(wi * hi) {
+                    if let Some(dst_a) = dst_rgba.get_mut(i * 4 + 3) {
+                        *dst_a = saved_alpha.get(i).copied().unwrap_or(255);
+                    }
+                }
+            }
+        }
+        super::JxlPixelDst::Rgba16(dst_rgba16) => {
+            for y in 0..hi {
+                let row_start = y * 16;
+                let row_end = row_start + wi;
+                let dst_start = y * wi * 4;
+                let dst_end = dst_start + wi * 4;
+                if let (Some(rx), Some(ry), Some(rb), Some(dst_row)) = (
+                    xyb_f.first().and_then(|g| g.get(row_start..row_end)),
+                    xyb_f.get(1).and_then(|g| g.get(row_start..row_end)),
+                    xyb_f.get(2).and_then(|g| g.get(row_start..row_end)),
+                    dst_rgba16.get_mut(dst_start..dst_end),
+                ) {
+                    crate::jxl::simd::xyb_to_color_rgba16_row(
+                        rx,
+                        ry,
+                        rb,
+                        &meta.colour_encoding,
+                        dst_row,
+                    );
+                }
+            }
+            if meta.alpha_index.is_some() {
+                for i in 0..(wi * hi) {
+                    if let Some(dst_a) = dst_rgba16.get_mut(i * 4 + 3) {
+                        let a8 = saved_alpha.get(i).copied().unwrap_or(255);
+                        *dst_a = u16::from(a8) * 257;
+                    }
+                }
+            }
+        }
+        super::JxlPixelDst::RgbaF32(dst_f32) => {
+            for y in 0..hi {
+                let row_start = y * 16;
+                let row_end = row_start + wi;
+                let dst_start = y * wi * 4;
+                let dst_end = dst_start + wi * 4;
+                if let (Some(rx), Some(ry), Some(rb), Some(dst_row)) = (
+                    xyb_f.first().and_then(|g| g.get(row_start..row_end)),
+                    xyb_f.get(1).and_then(|g| g.get(row_start..row_end)),
+                    xyb_f.get(2).and_then(|g| g.get(row_start..row_end)),
+                    dst_f32.get_mut(dst_start..dst_end),
+                ) {
+                    crate::jxl::simd::xyb_to_color_rgba_f32_row(
+                        rx,
+                        ry,
+                        rb,
+                        &meta.colour_encoding,
+                        dst_row,
+                    );
+                }
+            }
+            if meta.alpha_index.is_some() {
+                for i in 0..(wi * hi) {
+                    if let Some(dst_a) = dst_f32.get_mut(i * 4 + 3) {
+                        let a8 = saved_alpha.get(i).copied().unwrap_or(255);
+                        *dst_a = f32::from(a8) * (1.0 / 255.0);
+                    }
+                }
             }
         }
     }
@@ -1941,6 +2005,236 @@ pub(super) const JXL_SEC_HALF_32: [f32; 16] = [
     2.057_781,
     3.407_608_5,
     10.190_008,
+];
+pub(super) const JXL_SEC_HALF_64: [f32; 32] = [
+    0.500_150_6,
+    0.501_358_5,
+    0.503_788_7,
+    0.507_471_2,
+    0.512_451_5,
+    0.518_792_7,
+    0.526_577_3,
+    0.535_909_8,
+    0.546_920_4,
+    0.559_769_8,
+    0.574_655_2,
+    0.591_818_5,
+    0.611_557_3,
+    0.634_238_9,
+    0.660_319_8,
+    0.690_372_1,
+    0.725_120_5,
+    0.765_494_2,
+    0.812_702_1,
+    0.868_344_7,
+    0.934_583_6,
+    1.014_408,
+    1.112_072,
+    1.233_833,
+    1.389_294,
+    1.593_972,
+    1.874_676,
+    2.282_05,
+    2.924_628,
+    4.084_611,
+    6.796_751,
+    20.373_88,
+];
+pub(super) const JXL_SEC_HALF_128: [f32; 64] = [
+    0.500_037_7,
+    0.500_339,
+    0.500_942_7,
+    0.501_850_5,
+    0.503_065_2,
+    0.504_590_4,
+    0.506_431,
+    0.508_592_4,
+    0.511_081_6,
+    0.513_906_3,
+    0.517_075_7,
+    0.520_599_9,
+    0.524_490_5,
+    0.528_760_7,
+    0.533_424_9,
+    0.538_499_4,
+    0.544_002_2,
+    0.549_953_4,
+    0.556_375,
+    0.563_291_7,
+    0.570_730_6,
+    0.578_721_9,
+    0.587_298_9,
+    0.596_498_8,
+    0.606_362_5,
+    0.616_935_7,
+    0.628_269_4,
+    0.640_420_3,
+    0.653_451_9,
+    0.667_435_2,
+    0.682_450_1,
+    0.698_586_7,
+    0.715_946_5,
+    0.734_644_8,
+    0.754_812_9,
+    0.776_600_7,
+    0.800_179_9,
+    0.825_748_8,
+    0.853_536_8,
+    0.883_811,
+    0.916_884_4,
+    0.953_125_9,
+    0.992_973,
+    1.036_949,
+    1.085_685,
+    1.139_949,
+    1.200_683,
+    1.269_061,
+    1.346_558,
+    1.435_055,
+    1.536_994,
+    1.655_597,
+    1.795_205,
+    1.961_818,
+    2.163_958,
+    2.414_16,
+    2.731_645,
+    3.147_462,
+    3.715_243,
+    4.536_291,
+    5.827_688,
+    8.153_849,
+    13.584_29,
+    40.744_69,
+];
+pub(super) const JXL_SEC_HALF_256: [f32; 128] = [
+    0.500_009_4,
+    0.500_084_7,
+    0.500_235_4,
+    0.500_461_6,
+    0.500_763_4,
+    0.501_141_1,
+    0.501_594_9,
+    0.502_125_3,
+    0.502_732_6,
+    0.503_417_2,
+    0.504_179_8,
+    0.505_020_8,
+    0.505_941,
+    0.506_941,
+    0.508_021_6,
+    0.509_183_7,
+    0.510_428_2,
+    0.511_756,
+    0.513_168_2,
+    0.514_666,
+    0.516_250_5,
+    0.517_923,
+    0.519_684_9,
+    0.521_537_7,
+    0.523_482_8,
+    0.525_522,
+    0.527_656_8,
+    0.529_889_2,
+    0.532_221_1,
+    0.534_654_4,
+    0.537_191_4,
+    0.539_834_2,
+    0.542_585_3,
+    0.545_447_2,
+    0.548_422_4,
+    0.551_513_8,
+    0.554_724_2,
+    0.558_056_7,
+    0.561_514_6,
+    0.565_101_3,
+    0.568_820_3,
+    0.572_675_4,
+    0.576_670_5,
+    0.580_809_9,
+    0.585_097_8,
+    0.589_539,
+    0.594_138_2,
+    0.598_900_7,
+    0.603_831_9,
+    0.608_937_4,
+    0.614_223_2,
+    0.619_695_8,
+    0.625_361_7,
+    0.631_228_2,
+    0.637_302_7,
+    0.643_593,
+    0.650_107_7,
+    0.656_855_5,
+    0.663_845_9,
+    0.671_088_9,
+    0.678_594_9,
+    0.686_375_3,
+    0.694_442,
+    0.702_807_7,
+    0.711_485_8,
+    0.720_490_7,
+    0.729_837_9,
+    0.739_543_6,
+    0.749_625_3,
+    0.760_101_7,
+    0.770_992_9,
+    0.782_320_3,
+    0.794_106_8,
+    0.806_377_2,
+    0.819_158_1,
+    0.832_478,
+    0.846_367_8,
+    0.860_860_9,
+    0.875_993_1,
+    0.891_803_6,
+    0.908_334_6,
+    0.925_632,
+    0.943_745_9,
+    0.962_730_8,
+    0.982_646_2,
+    1.003_557,
+    1.025_536,
+    1.048_659,
+    1.073_015,
+    1.098_699,
+    1.125_816,
+    1.154_484,
+    1.184_833,
+    1.217_009,
+    1.251_175,
+    1.287_515,
+    1.326_234,
+    1.367_566,
+    1.411_777,
+    1.459_169,
+    1.510_089,
+    1.564_935,
+    1.624_17,
+    1.688_329,
+    1.758_041,
+    1.834_046,
+    1.917_221,
+    2.008_616,
+    2.109_495,
+    2.221_394,
+    2.346_203,
+    2.486_268,
+    2.644_542,
+    2.824_791,
+    3.031_899,
+    3.272_312,
+    3.554_715,
+    3.891_108,
+    4.298_538,
+    4.802_076,
+    5.440_166,
+    6.274_908,
+    7.413_567,
+    9.058_751,
+    11.644_63,
+    16.300_02,
+    27.163_98,
+    81.487_84,
 ];
 
 pub(super) const JXL_SCALE_F: [f32; 32] = [
@@ -2078,6 +2372,9 @@ pub(super) fn jxl_dct_1d(io: &mut [f32], scratch: &mut [f32], forward: bool) {
         8 => &JXL_SEC_HALF_8,
         16 => &JXL_SEC_HALF_16,
         32 => &JXL_SEC_HALF_32,
+        64 => &JXL_SEC_HALF_64,
+        128 => &JXL_SEC_HALF_128,
+        256 => &JXL_SEC_HALF_256,
         _ => return,
     };
     if forward {
@@ -2168,7 +2465,7 @@ pub(super) fn jxl_dct_1d(io: &mut [f32], scratch: &mut [f32], forward: bool) {
 /// EPF -> RGB` reconstruction (`#![no_std]`, zero `unsafe`).
 #[cfg(feature = "alloc")]
 #[derive(Debug)]
-pub(crate) struct RingStripBuffer {
+pub struct RingStripBuffer {
     stride: usize,
     ring_rows: usize,
     data: alloc::vec::Vec<f32>,
@@ -2177,7 +2474,7 @@ pub(crate) struct RingStripBuffer {
 #[cfg(feature = "alloc")]
 impl RingStripBuffer {
     /// Allocates a ring buffer holding `ring_rows` rows of `stride` `f32` samples.
-    pub(crate) fn new(stride: usize, ring_rows: usize) -> Result<Self, DiamError> {
+    pub fn new(stride: usize, ring_rows: usize) -> Result<Self, DiamError> {
         let len = stride
             .checked_mul(ring_rows.max(1))
             .ok_or(DiamError::DecompressionBomb)?;
@@ -2189,7 +2486,7 @@ impl RingStripBuffer {
     }
 
     /// Returns a mutable slice for image row `y` mapped modulo `ring_rows`.
-    pub(crate) fn row_mut(&mut self, y: usize) -> Option<&mut [f32]> {
+    pub fn row_mut(&mut self, y: usize) -> Option<&mut [f32]> {
         let slot = y % self.ring_rows;
         let start = slot.checked_mul(self.stride)?;
         let end = start.checked_add(self.stride)?;
@@ -2197,7 +2494,7 @@ impl RingStripBuffer {
     }
 
     /// Returns an immutable slice for image row `y` clamped to `[0, max_y]`.
-    pub(crate) fn row_clamped(&self, y: isize, max_y: usize) -> Option<&[f32]> {
+    pub fn row_clamped(&self, y: isize, max_y: usize) -> Option<&[f32]> {
         let cy = y.clamp(0, max_y as isize) as usize;
         let slot = cy % self.ring_rows;
         let start = slot.checked_mul(self.stride)?;
@@ -2206,20 +2503,14 @@ impl RingStripBuffer {
     }
 }
 
-pub(crate) fn jxl_dct_2d_rect(buf: &mut [f32], w: usize, h: usize, forward: bool) {
-    if w == 0 || h == 0 || w > 64 || h > 64 {
-        return;
-    }
-    if !forward
-        && w == 8
-        && h == 8
-        && let Ok(arr) = <&mut [f32; 64]>::try_from(&mut *buf)
-    {
-        super::simd::idct8x8_simd(arr);
-        return;
-    }
-    let mut row = [0.0_f32; 64];
-    let mut scratch = [0.0_f32; 64];
+fn jxl_dct_2d_rect_with_scratch(
+    buf: &mut [f32],
+    w: usize,
+    h: usize,
+    forward: bool,
+    row: &mut [f32],
+    scratch: &mut [f32],
+) {
     if w > 1 {
         for y in 0..h {
             if let (Some(r), Some(sc)) = (buf.get_mut(y * w..y * w + w), scratch.get_mut(..w)) {
@@ -2266,8 +2557,36 @@ pub(crate) fn jxl_dct_2d_rect(buf: &mut [f32], w: usize, h: usize, forward: bool
     }
 }
 
+pub(crate) fn jxl_dct_2d_rect(buf: &mut [f32], w: usize, h: usize, forward: bool) {
+    if w == 0 || h == 0 || w > 256 || h > 256 || buf.len() < w.saturating_mul(h) {
+        return;
+    }
+    if !forward
+        && w == 8
+        && h == 8
+        && let Ok(arr) = <&mut [f32; 64]>::try_from(&mut *buf)
+    {
+        super::simd::idct8x8_simd(arr);
+        return;
+    }
+    if w <= 32 && h <= 32 {
+        let mut row = [0.0_f32; 32];
+        let mut scratch = [0.0_f32; 32];
+        jxl_dct_2d_rect_with_scratch(buf, w, h, forward, &mut row, &mut scratch);
+        return;
+    }
+    #[cfg(feature = "alloc")]
+    {
+        let max_dim = w.max(h);
+        let mut row = alloc::vec![0.0_f32; max_dim];
+        let mut scratch = alloc::vec![0.0_f32; max_dim];
+        jxl_dct_2d_rect_with_scratch(buf, w, h, forward, &mut row, &mut scratch);
+    }
+}
+
 #[inline]
 #[cfg(any(feature = "alloc", test))]
+#[cfg(feature = "alloc")]
 pub(super) fn jxl_scale_f(c: usize, logb: usize) -> f32 {
     const SCALE_F: [f32; 32] = [
         1.000_000_0,
@@ -2308,6 +2627,7 @@ pub(super) fn jxl_scale_f(c: usize, logb: usize) -> f32 {
 }
 
 #[cfg(any(feature = "alloc", test))]
+#[cfg(feature = "alloc")]
 pub(super) const JXL_AFV_BASIS: [[f32; 16]; 16] = [
     [0.25; 16],
     [
@@ -2583,6 +2903,7 @@ pub(super) const JXL_AFV_BASIS: [[f32; 16]; 16] = [
 ];
 
 #[cfg(any(feature = "alloc", test))]
+#[cfg(feature = "alloc")]
 pub(super) fn jxl_aux_idct2_in_place(buf: &mut [f32], stride: usize, size: usize) {
     let half = size / 2;
     let mut scratch = [0.0_f32; 64];
@@ -2620,6 +2941,7 @@ pub(super) fn jxl_aux_idct2_in_place(buf: &mut [f32], stride: usize, size: usize
 }
 
 #[cfg(any(feature = "alloc", test))]
+#[cfg(feature = "alloc")]
 pub(super) fn jxl_transform_dct2(buf: &mut [f32]) {
     jxl_aux_idct2_in_place(buf, 8, 2);
     jxl_aux_idct2_in_place(buf, 8, 4);
@@ -2627,6 +2949,7 @@ pub(super) fn jxl_transform_dct2(buf: &mut [f32]) {
 }
 
 #[cfg(any(feature = "alloc", test))]
+#[cfg(feature = "alloc")]
 pub(super) fn jxl_transform_dct4(buf: &mut [f32]) {
     jxl_aux_idct2_in_place(buf, 8, 2);
     let mut scratch = [0.0_f32; 64];
@@ -2665,6 +2988,7 @@ pub(super) fn jxl_transform_dct4(buf: &mut [f32]) {
 }
 
 #[cfg(any(feature = "alloc", test))]
+#[cfg(feature = "alloc")]
 pub(super) fn jxl_transform_hornuss(buf: &mut [f32]) {
     jxl_aux_idct2_in_place(buf, 8, 2);
     let mut scratch = [0.0_f32; 64];
@@ -2716,6 +3040,7 @@ pub(super) fn jxl_transform_hornuss(buf: &mut [f32]) {
 }
 
 #[cfg(any(feature = "alloc", test))]
+#[cfg(feature = "alloc")]
 pub(super) fn jxl_transform_dct4x8(buf: &mut [f32], tr: bool) {
     let c0 = buf.first().copied().unwrap_or(0.0);
     let c1 = buf.get(8).copied().unwrap_or(0.0);
@@ -2755,6 +3080,7 @@ pub(super) fn jxl_transform_dct4x8(buf: &mut [f32], tr: bool) {
 }
 
 #[cfg(any(feature = "alloc", test))]
+#[cfg(feature = "alloc")]
 pub(super) fn jxl_transform_afv(buf: &mut [f32], n: usize) {
     let flip_x = n % 2;
     let flip_y = n / 2;
@@ -2848,6 +3174,7 @@ pub(super) fn jxl_transform_afv(buf: &mut [f32], n: usize) {
 }
 
 #[cfg(any(feature = "alloc", test))]
+#[cfg(feature = "alloc")]
 pub(super) fn jxl_transform_varblock(buf: &mut [f32], vw: usize, vh: usize, dct_select: u8) {
     match dct_select {
         1 => jxl_transform_hornuss(buf),
@@ -4129,9 +4456,9 @@ pub(super) fn decode_iso_jxl_vardct_general(
     br: &mut LsbBitReader<'_>,
     width: u32,
     height: u32,
-    _meta: &IsoJxlImageMetadata,
+    meta: &IsoJxlImageMetadata,
     fh: &IsoJxlFrameHeader,
-    dst_rgba: &mut [u8],
+    dst: &mut super::JxlPixelDst<'_>,
 ) -> Result<(u32, u32), DiamError> {
     let wi = width as usize;
     let hi = height as usize;
@@ -4552,10 +4879,58 @@ pub(super) fn decode_iso_jxl_vardct_general(
         }
         jxl_apply_epf_grid(&mut xyb_f, pw, ph, bw, &epf_sigma, fh);
     }
-    if fh.do_ycbcr {
-        jxl_ycbcr_f32_to_rgba8_crop(&xyb_f, pw, wi, hi, fh.jpeg_upsampling, dst_rgba)?;
-    } else {
-        iso_jxl_xyb_f32_to_rgba8_crop(&xyb_f, pw, wi, hi, dst_rgba)?;
+    match dst {
+        super::JxlPixelDst::Rgba8(dst_rgba) => {
+            if fh.do_ycbcr {
+                jxl_ycbcr_f32_to_rgba8_crop(&xyb_f, pw, wi, hi, fh.jpeg_upsampling, dst_rgba)?;
+            } else {
+                iso_jxl_xyb_f32_to_rgba8_crop(&xyb_f, pw, wi, hi, dst_rgba)?;
+            }
+        }
+        super::JxlPixelDst::Rgba16(dst_rgba16) => {
+            for y in 0..hi {
+                let row_start = y * pw;
+                let row_end = row_start + wi;
+                let dst_start = y * wi * 4;
+                let dst_end = dst_start + wi * 4;
+                if let (Some(rx), Some(ry), Some(rb), Some(dst_row)) = (
+                    xyb_f.first().and_then(|g| g.get(row_start..row_end)),
+                    xyb_f.get(1).and_then(|g| g.get(row_start..row_end)),
+                    xyb_f.get(2).and_then(|g| g.get(row_start..row_end)),
+                    dst_rgba16.get_mut(dst_start..dst_end),
+                ) {
+                    crate::jxl::simd::xyb_to_color_rgba16_row(
+                        rx,
+                        ry,
+                        rb,
+                        &meta.colour_encoding,
+                        dst_row,
+                    );
+                }
+            }
+        }
+        super::JxlPixelDst::RgbaF32(dst_f32) => {
+            for y in 0..hi {
+                let row_start = y * pw;
+                let row_end = row_start + wi;
+                let dst_start = y * wi * 4;
+                let dst_end = dst_start + wi * 4;
+                if let (Some(rx), Some(ry), Some(rb), Some(dst_row)) = (
+                    xyb_f.first().and_then(|g| g.get(row_start..row_end)),
+                    xyb_f.get(1).and_then(|g| g.get(row_start..row_end)),
+                    xyb_f.get(2).and_then(|g| g.get(row_start..row_end)),
+                    dst_f32.get_mut(dst_start..dst_end),
+                ) {
+                    crate::jxl::simd::xyb_to_color_rgba_f32_row(
+                        rx,
+                        ry,
+                        rb,
+                        &meta.colour_encoding,
+                        dst_row,
+                    );
+                }
+            }
+        }
     }
     Ok((width, height))
 }
@@ -4571,8 +4946,9 @@ pub(super) fn decode_iso_jxl_vardct_multigroup<R: super::JxlParallelRunner + ?Si
     meta: &IsoJxlImageMetadata,
     fh: &IsoJxlFrameHeader,
     group_dim: u32,
-    dst_rgba: &mut [u8],
+    dst: &mut super::JxlPixelDst<'_>,
     runner: &R,
+    ref_frames: &[Option<IsoJxlReferenceFrame>; 4],
 ) -> Result<(u32, u32), DiamError> {
     let wi = width as usize;
     let hi = height as usize;
@@ -4589,8 +4965,17 @@ pub(super) fn decode_iso_jxl_vardct_multigroup<R: super::JxlParallelRunner + ?Si
         .checked_mul(hi)
         .and_then(|v| v.checked_mul(4))
         .ok_or(DiamError::InvalidHeader)?;
-    if dst_rgba.len() < required {
-        return Err(DiamError::OutputBufferTooSmall);
+    match dst {
+        super::JxlPixelDst::Rgba8(b) if b.len() < required => {
+            return Err(DiamError::OutputBufferTooSmall);
+        }
+        super::JxlPixelDst::Rgba16(b) if b.len() < required => {
+            return Err(DiamError::OutputBufferTooSmall);
+        }
+        super::JxlPixelDst::RgbaF32(b) if b.len() < required => {
+            return Err(DiamError::OutputBufferTooSmall);
+        }
+        _ => {}
     }
 
     // 1. LfGlobal
@@ -5753,8 +6138,7 @@ pub(super) fn decode_iso_jxl_vardct_multigroup<R: super::JxlParallelRunner + ?Si
 
     // 5c. Auxiliary coding tools: patches, splines, procedural noise (Clauses 10.2-10.4)
     if let Some(dict) = patches_dict {
-        let ref_frames: [Option<IsoJxlReferenceFrame>; 4] = [None, None, None, None];
-        jxl_apply_patches_xyb(&mut xyb_f, pw, wi, hi, &dict, &ref_frames)?;
+        jxl_apply_patches_xyb(&mut xyb_f, pw, wi, hi, &dict, ref_frames)?;
     }
     if let Some(bundle) = splines_bundle {
         jxl_render_splines_xyb(&mut xyb_f, pw, wi, hi, &bundle);
@@ -5769,47 +6153,95 @@ pub(super) fn decode_iso_jxl_vardct_multigroup<R: super::JxlParallelRunner + ?Si
         jxl_apply_noise_xyb(&mut planes, pw, wi, hi, &noise, 0, ytox, ytob, 0.5, 0.5);
     }
 
-    // 6. YCbCr or XYB -> sRGB RGBA8
-    if fh.do_ycbcr {
-        jxl_ycbcr_f32_to_rgba8_crop(&xyb_f, pw, wi, hi, fh.jpeg_upsampling, dst_rgba)?;
-    } else if use_par {
-        const STRIP_HEIGHT: usize = 64;
-        let chunk_bytes = STRIP_HEIGHT * wi * 4;
-        let out_bytes = hi * wi * 4;
-        if let Some(dst_slice) = dst_rgba.get_mut(..out_bytes) {
-            runner.run_chunks_mut(dst_slice, chunk_bytes, &|s, strip_rgba| {
-                let y0 = s * STRIP_HEIGHT;
-                let y1 = (y0 + STRIP_HEIGHT).min(hi);
-                for y in y0..y1 {
+    // 6. YCbCr or XYB -> output pixel format
+    match dst {
+        super::JxlPixelDst::Rgba8(dst_rgba) => {
+            if fh.do_ycbcr {
+                jxl_ycbcr_f32_to_rgba8_crop(&xyb_f, pw, wi, hi, fh.jpeg_upsampling, dst_rgba)?;
+            } else if use_par {
+                const STRIP_HEIGHT: usize = 64;
+                let chunk_bytes = STRIP_HEIGHT * wi * 4;
+                let out_bytes = hi * wi * 4;
+                if let Some(dst_slice) = dst_rgba.get_mut(..out_bytes) {
+                    runner.run_chunks_mut(dst_slice, chunk_bytes, &|s, strip_rgba| {
+                        let y0 = s * STRIP_HEIGHT;
+                        let y1 = (y0 + STRIP_HEIGHT).min(hi);
+                        for y in y0..y1 {
+                            let row_start = y * pw;
+                            let row_end = row_start + wi;
+                            let dst_start = (y - y0) * wi * 4;
+                            let dst_end = dst_start + wi * 4;
+                            if let (Some(rx), Some(ry), Some(rb), Some(dst_row)) = (
+                                xyb_f.first().and_then(|g| g.get(row_start..row_end)),
+                                xyb_f.get(1).and_then(|g| g.get(row_start..row_end)),
+                                xyb_f.get(2).and_then(|g| g.get(row_start..row_end)),
+                                strip_rgba.get_mut(dst_start..dst_end),
+                            ) {
+                                crate::jxl::simd::xyb_to_srgb_rgba8_row(rx, ry, rb, dst_row);
+                            }
+                        }
+                        Ok(())
+                    })?;
+                }
+            } else {
+                for y in 0..hi {
                     let row_start = y * pw;
                     let row_end = row_start + wi;
-                    let dst_start = (y - y0) * wi * 4;
+                    let dst_start = y * wi * 4;
                     let dst_end = dst_start + wi * 4;
                     if let (Some(rx), Some(ry), Some(rb), Some(dst_row)) = (
                         xyb_f.first().and_then(|g| g.get(row_start..row_end)),
                         xyb_f.get(1).and_then(|g| g.get(row_start..row_end)),
                         xyb_f.get(2).and_then(|g| g.get(row_start..row_end)),
-                        strip_rgba.get_mut(dst_start..dst_end),
+                        dst_rgba.get_mut(dst_start..dst_end),
                     ) {
                         crate::jxl::simd::xyb_to_srgb_rgba8_row(rx, ry, rb, dst_row);
                     }
                 }
-                Ok(())
-            })?;
+            }
         }
-    } else {
-        for y in 0..hi {
-            let row_start = y * pw;
-            let row_end = row_start + wi;
-            let dst_start = y * wi * 4;
-            let dst_end = dst_start + wi * 4;
-            if let (Some(rx), Some(ry), Some(rb), Some(dst_row)) = (
-                xyb_f.first().and_then(|g| g.get(row_start..row_end)),
-                xyb_f.get(1).and_then(|g| g.get(row_start..row_end)),
-                xyb_f.get(2).and_then(|g| g.get(row_start..row_end)),
-                dst_rgba.get_mut(dst_start..dst_end),
-            ) {
-                crate::jxl::simd::xyb_to_srgb_rgba8_row(rx, ry, rb, dst_row);
+        super::JxlPixelDst::Rgba16(dst_rgba16) => {
+            for y in 0..hi {
+                let row_start = y * pw;
+                let row_end = row_start + wi;
+                let dst_start = y * wi * 4;
+                let dst_end = dst_start + wi * 4;
+                if let (Some(rx), Some(ry), Some(rb), Some(dst_row)) = (
+                    xyb_f.first().and_then(|g| g.get(row_start..row_end)),
+                    xyb_f.get(1).and_then(|g| g.get(row_start..row_end)),
+                    xyb_f.get(2).and_then(|g| g.get(row_start..row_end)),
+                    dst_rgba16.get_mut(dst_start..dst_end),
+                ) {
+                    crate::jxl::simd::xyb_to_color_rgba16_row(
+                        rx,
+                        ry,
+                        rb,
+                        &meta.colour_encoding,
+                        dst_row,
+                    );
+                }
+            }
+        }
+        super::JxlPixelDst::RgbaF32(dst_f32) => {
+            for y in 0..hi {
+                let row_start = y * pw;
+                let row_end = row_start + wi;
+                let dst_start = y * wi * 4;
+                let dst_end = dst_start + wi * 4;
+                if let (Some(rx), Some(ry), Some(rb), Some(dst_row)) = (
+                    xyb_f.first().and_then(|g| g.get(row_start..row_end)),
+                    xyb_f.get(1).and_then(|g| g.get(row_start..row_end)),
+                    xyb_f.get(2).and_then(|g| g.get(row_start..row_end)),
+                    dst_f32.get_mut(dst_start..dst_end),
+                ) {
+                    crate::jxl::simd::xyb_to_color_rgba_f32_row(
+                        rx,
+                        ry,
+                        rb,
+                        &meta.colour_encoding,
+                        dst_row,
+                    );
+                }
             }
         }
     }
@@ -5944,11 +6376,13 @@ pub(super) fn parse_iso_jxl_noise_params(
 }
 
 /// Deterministic ISO/IEC 18181-1 Xorshift128+ PRNG seeded per `128×128` noise block.
+#[cfg(any(feature = "alloc", test))]
 pub(super) struct IsoJxlXorshift128Plus {
     pub(super) s0: u64,
     pub(super) s1: u64,
 }
 
+#[cfg(any(feature = "alloc", test))]
 impl IsoJxlXorshift128Plus {
     pub(super) const fn new(frame_seed: u64, group_x: u32, group_y: u32) -> Self {
         let seed_mix = frame_seed ^ ((group_x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
@@ -5981,7 +6415,8 @@ impl IsoJxlXorshift128Plus {
 }
 
 /// Synthesizes deterministic procedural noise onto XYB planes in `128×128` blocks (Clause 10.4).
-#[allow(clippy::too_many_arguments, dead_code)]
+#[allow(clippy::too_many_arguments)]
+#[cfg(any(feature = "alloc", test))]
 pub(super) fn jxl_apply_noise_xyb(
     xyb: &mut [&mut [f32]; 3],
     stride: usize,

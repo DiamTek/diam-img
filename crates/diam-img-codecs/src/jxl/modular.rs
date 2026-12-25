@@ -3315,7 +3315,7 @@ pub(super) struct IsoModHeader {
     pub(super) nb_transforms: usize,
     pub(super) channels: [IsoModChannelInfo; ISO_MAX_MOD_CHANNELS],
     pub(super) num_ch: usize,
-    #[cfg(any(feature = "alloc", test))]
+    #[cfg(feature = "alloc")]
     pub(super) nb_meta: usize,
 }
 
@@ -3537,6 +3537,7 @@ pub(super) fn parse_iso_mod_header(
         channels,
         num_ch,
         #[cfg(any(feature = "alloc", test))]
+        #[cfg(feature = "alloc")]
         nb_meta,
     })
 }
@@ -3786,6 +3787,16 @@ pub(super) fn mod_sample_to_u8(val: i32, bits_per_sample: u32) -> u8 {
     }
 }
 
+pub(super) fn mod_sample_to_u16(val: i32, bits_per_sample: u32) -> u16 {
+    let max_in = (1i32 << bits_per_sample.min(24)).saturating_sub(1).max(1);
+    if bits_per_sample == 16 {
+        val.clamp(0, 65_535) as u16
+    } else {
+        ((i64::from(val.clamp(0, max_in)) * 65_535 + i64::from(max_in / 2)) / i64::from(max_in))
+            .clamp(0, 65_535) as u16
+    }
+}
+
 /// Decodes a `PassGroup` tile directly to packed `RGBA8` when the group header specifies
 /// a single zero-delta `Palette` transform with `<= 256` entries and no extra channels.
 #[cfg(feature = "alloc")]
@@ -3968,9 +3979,11 @@ pub(super) fn decode_iso_jxl_modular_frame<R: crate::jxl::JxlParallelRunner + ?S
     width: u32,
     height: u32,
     meta: &IsoJxlImageMetadata,
+    #[cfg_attr(not(feature = "alloc"), allow(unused_variables))] fh: &IsoJxlFrameHeader,
     group_dim: u32,
-    dst_rgba: &mut [u8],
+    dst: &mut super::JxlPixelDst<'_>,
     #[cfg_attr(not(feature = "alloc"), allow(unused_variables))] runner: &R,
+    #[cfg(feature = "alloc")] ref_frames: &[Option<super::vardct::IsoJxlReferenceFrame>; 4],
 ) -> Result<(u32, u32), DiamError> {
     let wi = width as usize;
     let hi = height as usize;
@@ -4041,6 +4054,21 @@ pub(super) fn decode_iso_jxl_modular_frame<R: crate::jxl::JxlParallelRunner + ?S
             } else {
                 None
             };
+            let patches_dict = if fh.has_patches() {
+                Some(super::vardct::parse_iso_jxl_patches_dictionary(&mut lf_br)?)
+            } else {
+                None
+            };
+            let splines_bundle = if fh.has_splines() {
+                Some(super::vardct::parse_iso_jxl_splines_bundle(&mut lf_br)?)
+            } else {
+                None
+            };
+            let noise_params = if fh.has_noise() {
+                Some(super::vardct::parse_iso_jxl_noise_params(&mut lf_br)?)
+            } else {
+                None
+            };
             let initial_dims = dims.get(..total_chs).ok_or(DiamError::InvalidHeader)?;
             let mut hdr = parse_iso_mod_header(&mut lf_br, initial_dims)?;
 
@@ -4062,13 +4090,17 @@ pub(super) fn decode_iso_jxl_modular_frame<R: crate::jxl::JxlParallelRunner + ?S
 
             // Fused parallel path: decode each PassGroup tile, apply inverse RCT or palette LUT,
             // and pack RGBA8 inside each worker without allocating full-frame i32 planes.
-            if toc.num_groups > 1
+            if let super::JxlPixelDst::Rgba8(dst_rgba) = dst
+                && toc.num_groups > 1
                 && toc.num_passes == 1
                 && hdr.nb_meta == 0
                 && hdr.num_ch >= color_chs
                 && !has_global_ch
                 && all_unshifted
                 && all_rct
+                && patches_dict.is_none()
+                && splines_bundle.is_none()
+                && noise_params.is_none()
             {
                 type GroupRgbaResult = Result<(usize, usize, usize, usize, Vec<u8>), DiamError>;
                 let num_groups_x = wi.div_ceil(group_size);
@@ -4444,6 +4476,89 @@ pub(super) fn decode_iso_jxl_modular_frame<R: crate::jxl::JxlParallelRunner + ?S
                 tr_slice,
                 meta.bits_per_sample,
             )?;
+            if patches_dict.is_some() || splines_bundle.is_some() || noise_params.is_some() {
+                let npix = wi.checked_mul(hi).ok_or(DiamError::InvalidHeader)?;
+                let max_val =
+                    ((1u64 << meta.bits_per_sample.clamp(1, 31)).saturating_sub(1)) as f32;
+                let inv_max = if max_val > 0.0 { 1.0 / max_val } else { 1.0 };
+                let c0 = hdr.channels.first().copied().unwrap_or_default();
+                let c1 = hdr.channels.get(1).copied().unwrap_or(c0);
+                let c2 = hdr.channels.get(2).copied().unwrap_or(c0);
+                let mut xyb_f = [
+                    alloc::vec![0.0_f32; npix],
+                    alloc::vec![0.0_f32; npix],
+                    alloc::vec![0.0_f32; npix],
+                ];
+                for i in 0..npix {
+                    let v0 = arena.data.get(c0.offset + i).copied().unwrap_or(0) as f32 * inv_max;
+                    let v1 = if color_chs == 1 {
+                        v0
+                    } else {
+                        arena.data.get(c1.offset + i).copied().unwrap_or(0) as f32 * inv_max
+                    };
+                    let v2 = if color_chs == 1 {
+                        v0
+                    } else {
+                        arena.data.get(c2.offset + i).copied().unwrap_or(0) as f32 * inv_max
+                    };
+                    if let Some(p) = xyb_f[0].get_mut(i) {
+                        *p = v0;
+                    }
+                    if let Some(p) = xyb_f[1].get_mut(i) {
+                        *p = v1;
+                    }
+                    if let Some(p) = xyb_f[2].get_mut(i) {
+                        *p = v2;
+                    }
+                }
+                if let Some(dict) = patches_dict {
+                    super::vardct::jxl_apply_patches_xyb(
+                        &mut xyb_f, wi, wi, hi, &dict, ref_frames,
+                    )?;
+                }
+                if let Some(bundle) = splines_bundle {
+                    super::vardct::jxl_render_splines_xyb(&mut xyb_f, wi, wi, hi, &bundle);
+                }
+                if let Some(noise) = noise_params {
+                    let [ch_x, ch_y, ch_b] = &mut xyb_f;
+                    let mut planes: [&mut [f32]; 3] = [
+                        ch_x.as_mut_slice(),
+                        ch_y.as_mut_slice(),
+                        ch_b.as_mut_slice(),
+                    ];
+                    super::vardct::jxl_apply_noise_xyb(
+                        &mut planes,
+                        wi,
+                        wi,
+                        hi,
+                        &noise,
+                        0,
+                        0.0,
+                        1.0,
+                        0.5,
+                        0.5,
+                    );
+                }
+                for i in 0..npix {
+                    if let (Some(&v0), Some(dst0)) =
+                        (xyb_f[0].get(i), arena.data.get_mut(c0.offset + i))
+                    {
+                        *dst0 = (v0 * max_val + if v0 >= 0.0 { 0.5 } else { -0.5 }) as i32;
+                    }
+                    if color_chs > 1 {
+                        if let (Some(&v1), Some(dst1)) =
+                            (xyb_f[1].get(i), arena.data.get_mut(c1.offset + i))
+                        {
+                            *dst1 = (v1 * max_val + if v1 >= 0.0 { 0.5 } else { -0.5 }) as i32;
+                        }
+                        if let (Some(&v2), Some(dst2)) =
+                            (xyb_f[2].get(i), arena.data.get_mut(c2.offset + i))
+                        {
+                            *dst2 = (v2 * max_val + if v2 >= 0.0 { 0.5 } else { -0.5 }) as i32;
+                        }
+                    }
+                }
+            }
             (hdr.channels, hdr.num_ch)
         }
     };
@@ -4481,65 +4596,260 @@ pub(super) fn decode_iso_jxl_modular_frame<R: crate::jxl::JxlParallelRunner + ?S
             } else {
                 arena.data.get(c2.offset + idx).copied().unwrap_or(0)
             };
-            let (r, g, b) = if fast_srgb8 {
-                (
-                    mod_sample_to_u8(raw0, 8),
-                    mod_sample_to_u8(raw1, 8),
-                    mod_sample_to_u8(raw2, 8),
-                )
-            } else {
-                let rgb_f = [
-                    crate::jxl::icc::normalize_sample_to_f32(
-                        raw0,
-                        meta.bits_per_sample,
-                        meta.exp_bits,
-                    ),
-                    crate::jxl::icc::normalize_sample_to_f32(
-                        raw1,
-                        meta.bits_per_sample,
-                        meta.exp_bits,
-                    ),
-                    crate::jxl::icc::normalize_sample_to_f32(
-                        raw2,
-                        meta.bits_per_sample,
-                        meta.exp_bits,
-                    ),
-                ];
-                let lin = meta.colour_encoding.to_linear_srgb(rgb_f, &color_mat);
-                (
-                    crate::jxl::icc::linear_srgb_to_u8(lin[0]),
-                    crate::jxl::icc::linear_srgb_to_u8(lin[1]),
-                    crate::jxl::icc::linear_srgb_to_u8(lin[2]),
-                )
-            };
-            let a = if let Some(ac) = alpha_ch {
+            let raw_a_opt = alpha_ch.map(|ac| {
                 let ax = x.min(ac.width.saturating_sub(1));
                 let ay = y.min(ac.height.saturating_sub(1));
-                let raw_a = arena
+                arena
                     .data
                     .get(ac.offset + ay * ac.width + ax)
                     .copied()
-                    .unwrap_or(0);
-                if alpha_eb == 0 && alpha_bps == 8 {
-                    mod_sample_to_u8(raw_a, 8)
-                } else {
-                    crate::jxl::icc::normalize_alpha_to_u8(raw_a, alpha_bps, alpha_eb)
-                }
-            } else {
-                255
-            };
+                    .unwrap_or(0)
+            });
             let off = idx * 4;
-            if let Some(out) = dst_rgba.get_mut(off..off + 4)
-                && let [o0, o1, o2, o3] = out
-            {
-                *o0 = r;
-                *o1 = g;
-                *o2 = b;
-                *o3 = a;
+            match dst {
+                super::JxlPixelDst::Rgba8(dst_rgba) => {
+                    let (r, g, b) = if fast_srgb8 {
+                        (
+                            mod_sample_to_u8(raw0, 8),
+                            mod_sample_to_u8(raw1, 8),
+                            mod_sample_to_u8(raw2, 8),
+                        )
+                    } else {
+                        let rgb_f = [
+                            crate::jxl::icc::normalize_sample_to_f32(
+                                raw0,
+                                meta.bits_per_sample,
+                                meta.exp_bits,
+                            ),
+                            crate::jxl::icc::normalize_sample_to_f32(
+                                raw1,
+                                meta.bits_per_sample,
+                                meta.exp_bits,
+                            ),
+                            crate::jxl::icc::normalize_sample_to_f32(
+                                raw2,
+                                meta.bits_per_sample,
+                                meta.exp_bits,
+                            ),
+                        ];
+                        let lin = meta.colour_encoding.to_linear_srgb(rgb_f, &color_mat);
+                        (
+                            crate::jxl::icc::linear_srgb_to_u8(lin[0]),
+                            crate::jxl::icc::linear_srgb_to_u8(lin[1]),
+                            crate::jxl::icc::linear_srgb_to_u8(lin[2]),
+                        )
+                    };
+                    let a = if let Some(raw_a) = raw_a_opt {
+                        if alpha_eb == 0 && alpha_bps == 8 {
+                            mod_sample_to_u8(raw_a, 8)
+                        } else {
+                            crate::jxl::icc::normalize_alpha_to_u8(raw_a, alpha_bps, alpha_eb)
+                        }
+                    } else {
+                        255
+                    };
+                    if let Some(out) = dst_rgba.get_mut(off..off + 4)
+                        && let [o0, o1, o2, o3] = out
+                    {
+                        *o0 = r;
+                        *o1 = g;
+                        *o2 = b;
+                        *o3 = a;
+                    }
+                }
+                super::JxlPixelDst::Rgba16(dst_rgba16) => {
+                    let (r, g, b) = if meta.exp_bits == 0 {
+                        (
+                            mod_sample_to_u16(raw0, meta.bits_per_sample),
+                            mod_sample_to_u16(raw1, meta.bits_per_sample),
+                            mod_sample_to_u16(raw2, meta.bits_per_sample),
+                        )
+                    } else {
+                        let f0 = crate::jxl::icc::normalize_sample_to_f32(
+                            raw0,
+                            meta.bits_per_sample,
+                            meta.exp_bits,
+                        );
+                        let f1 = crate::jxl::icc::normalize_sample_to_f32(
+                            raw1,
+                            meta.bits_per_sample,
+                            meta.exp_bits,
+                        );
+                        let f2 = crate::jxl::icc::normalize_sample_to_f32(
+                            raw2,
+                            meta.bits_per_sample,
+                            meta.exp_bits,
+                        );
+                        (
+                            (f0.clamp(0.0, 1.0) * 65_535.0 + 0.5) as u16,
+                            (f1.clamp(0.0, 1.0) * 65_535.0 + 0.5) as u16,
+                            (f2.clamp(0.0, 1.0) * 65_535.0 + 0.5) as u16,
+                        )
+                    };
+                    let a = if let Some(raw_a) = raw_a_opt {
+                        if alpha_eb == 0 {
+                            mod_sample_to_u16(raw_a, alpha_bps)
+                        } else {
+                            let fa = crate::jxl::icc::normalize_sample_to_f32(
+                                raw_a, alpha_bps, alpha_eb,
+                            );
+                            (fa.clamp(0.0, 1.0) * 65_535.0 + 0.5) as u16
+                        }
+                    } else {
+                        65_535
+                    };
+                    if let Some(out) = dst_rgba16.get_mut(off..off + 4)
+                        && let [o0, o1, o2, o3] = out
+                    {
+                        *o0 = r;
+                        *o1 = g;
+                        *o2 = b;
+                        *o3 = a;
+                    }
+                }
+                super::JxlPixelDst::RgbaF32(dst_f32) => {
+                    let r = crate::jxl::icc::normalize_sample_to_f32(
+                        raw0,
+                        meta.bits_per_sample,
+                        meta.exp_bits,
+                    );
+                    let g = crate::jxl::icc::normalize_sample_to_f32(
+                        raw1,
+                        meta.bits_per_sample,
+                        meta.exp_bits,
+                    );
+                    let b = crate::jxl::icc::normalize_sample_to_f32(
+                        raw2,
+                        meta.bits_per_sample,
+                        meta.exp_bits,
+                    );
+                    let a = if let Some(raw_a) = raw_a_opt {
+                        crate::jxl::icc::normalize_sample_to_f32(raw_a, alpha_bps, alpha_eb)
+                    } else {
+                        1.0
+                    };
+                    if let Some(out) = dst_f32.get_mut(off..off + 4)
+                        && let [o0, o1, o2, o3] = out
+                    {
+                        *o0 = r;
+                        *o1 = g;
+                        *o2 = b;
+                        *o3 = a;
+                    }
+                }
             }
         }
     }
     Ok((width, height))
+}
+
+/// Learned single- or two-leaf Modular MA decision tree over the `|W - NW|` gradient property.
+#[cfg(feature = "alloc")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LearnedMaTree {
+    /// Gradient magnitude property index used for splitting (`|W - NW|`).
+    pub(crate) split_property: u8,
+    /// Threshold separating left (`<= threshold`) and right (`> threshold`) leaves.
+    pub(crate) split_threshold: i32,
+    /// Predictor ID for the low-gradient leaf.
+    pub(crate) left_pred: u8,
+    /// Predictor ID for the high-gradient leaf.
+    pub(crate) right_pred: u8,
+    /// `true` when splitting reduced total SAD compared to a single leaf.
+    pub(crate) is_split: bool,
+    /// Total SAD cost of the learned tree.
+    pub(crate) sad_cost: u64,
+}
+
+/// Learns a multi-level Modular MA decision tree over a residual tile.
+///
+/// When `effort >= 5` and `width * height >= 64`, evaluates candidate gradient-magnitude
+/// thresholds (`[4, 8, 16, 32]`) on `|W - NW|` and selects the lowest-SAD `(left_pred, right_pred)`
+/// leaf pair.
+#[cfg(feature = "alloc")]
+pub(crate) fn learn_ma_decision_tree(
+    plane: &[i32],
+    width: usize,
+    height: usize,
+    effort: u8,
+) -> LearnedMaTree {
+    let (base_pred, base_cost) = learn_ma_leaf_predictor(plane, width, height);
+    let mut best = LearnedMaTree {
+        split_property: 1,
+        split_threshold: 8,
+        left_pred: base_pred,
+        right_pred: base_pred,
+        is_split: false,
+        sad_cost: base_cost,
+    };
+    if effort < 5 || width.saturating_mul(height) < 64 {
+        return best;
+    }
+
+    let candidates: [u8; 5] = [0, 1, 2, 4, 5];
+    let thresholds: [i32; 4] = [4, 8, 16, 32];
+    for &thresh in &thresholds {
+        let mut left_costs = [0u64; 5];
+        let mut right_costs = [0u64; 5];
+        for y in 0..height {
+            for x in 0..width {
+                let cur = plane.get(y * width + x).copied().unwrap_or(0);
+                let w = if x > 0 {
+                    plane.get(y * width + x - 1).copied().unwrap_or(0)
+                } else {
+                    0
+                };
+                let n = if y > 0 {
+                    plane.get((y - 1) * width + x).copied().unwrap_or(0)
+                } else {
+                    0
+                };
+                let nw = if x > 0 && y > 0 {
+                    plane.get((y - 1) * width + x - 1).copied().unwrap_or(0)
+                } else {
+                    0
+                };
+                let is_right = w.abs_diff(nw) > thresh.unsigned_abs();
+                let target = if is_right {
+                    &mut right_costs
+                } else {
+                    &mut left_costs
+                };
+                for (slot, &pred_id) in target.iter_mut().zip(candidates.iter()) {
+                    let p = match pred_id {
+                        0 => 0,
+                        1 => w,
+                        2 => n,
+                        4 => (w + n) / 2,
+                        _ => (w + n - nw).clamp(w.min(n), w.max(n)),
+                    };
+                    *slot = slot.saturating_add(cur.abs_diff(p) as u64);
+                }
+            }
+        }
+        let (l_idx, &l_cost) = left_costs
+            .iter()
+            .enumerate()
+            .min_by_key(|&(_, &c)| c)
+            .unwrap_or((4, &u64::MAX));
+        let (r_idx, &r_cost) = right_costs
+            .iter()
+            .enumerate()
+            .min_by_key(|&(_, &c)| c)
+            .unwrap_or((4, &u64::MAX));
+        let total = l_cost.saturating_add(r_cost);
+        if total < best.sad_cost {
+            best = LearnedMaTree {
+                split_property: 1,
+                split_threshold: thresh,
+                left_pred: candidates.get(l_idx).copied().unwrap_or(5),
+                right_pred: candidates.get(r_idx).copied().unwrap_or(5),
+                is_split: true,
+                sad_cost: total,
+            };
+        }
+    }
+    best
 }
 
 /// Evaluates candidate Modular predictors (`Zero=0`, `West=1`, `North=2`, `AvgWN=4`, `Gradient=5`)

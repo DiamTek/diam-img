@@ -69,6 +69,116 @@ pub(super) const JXL_CONTAINER_SIG: [u8; 12] = [
     0x00, 0x00, 0x00, 0x0C, b'J', b'X', b'L', b' ', 0x0D, 0x0A, 0x87, 0x0A,
 ];
 
+/// Extracts currently available codestream bytes from a bare `FF 0A` codestream or a potentially
+/// truncated ISOBMFF container (`jxlc` / `jxlp` boxes), returning `(is_container, codestream)`.
+#[cfg(feature = "alloc")]
+pub(super) fn unwrap_jxl_container_partial(input: &[u8]) -> Result<(bool, Vec<u8>), DiamError> {
+    if input.len() < 2 {
+        return Err(DiamError::UnexpectedEof);
+    }
+    if input.get(..2) == Some(&[0xFF, 0x0A]) {
+        return Ok((false, input.to_vec()));
+    }
+    if input.len() < 12 {
+        if JXL_CONTAINER_SIG.starts_with(input) {
+            return Err(DiamError::UnexpectedEof);
+        }
+        return Err(DiamError::InvalidHeader);
+    }
+    if input.get(..12) != Some(&JXL_CONTAINER_SIG) {
+        return Err(DiamError::InvalidHeader);
+    }
+
+    let mut pos = 12usize;
+    let mut out = Vec::new();
+    let mut parts: Vec<(u32, &[u8])> = Vec::new();
+
+    while pos < input.len() {
+        let rem = input.len() - pos;
+        if rem < 8 {
+            break;
+        }
+        let s = input.get(pos..pos + 4).ok_or(DiamError::UnexpectedEof)?;
+        let size32 =
+            u32::from_be_bytes(<[u8; 4]>::try_from(s).map_err(|_| DiamError::UnexpectedEof)?);
+        let box_type = input
+            .get(pos + 4..pos + 8)
+            .ok_or(DiamError::UnexpectedEof)?;
+
+        let (header_len, box_end, truncated) = match size32 {
+            0 => (8usize, input.len(), false),
+            1 => {
+                if rem < 16 {
+                    break;
+                }
+                let s64 = input
+                    .get(pos + 8..pos + 16)
+                    .ok_or(DiamError::UnexpectedEof)?;
+                let size64 = u64::from_be_bytes(
+                    <[u8; 8]>::try_from(s64).map_err(|_| DiamError::UnexpectedEof)?,
+                );
+                if size64 < 16 {
+                    return Err(DiamError::InvalidHeader);
+                }
+                let size = usize::try_from(size64).map_err(|_| DiamError::InvalidHeader)?;
+                let end = pos.checked_add(size).ok_or(DiamError::InvalidHeader)?;
+                if end > input.len() {
+                    (16usize, input.len(), true)
+                } else {
+                    (16usize, end, false)
+                }
+            }
+            2..=7 => return Err(DiamError::InvalidHeader),
+            n => {
+                let end = pos
+                    .checked_add(n as usize)
+                    .ok_or(DiamError::InvalidHeader)?;
+                if end > input.len() {
+                    (8usize, input.len(), true)
+                } else {
+                    (8usize, end, false)
+                }
+            }
+        };
+
+        let payload_start = pos
+            .checked_add(header_len)
+            .ok_or(DiamError::InvalidHeader)?;
+        let payload = input.get(payload_start..box_end).unwrap_or(&[]);
+
+        if box_type == b"jxlc" {
+            out.clear();
+            out.extend_from_slice(payload);
+            return Ok((true, out));
+        } else if box_type == b"jxlp" && payload.len() >= 4 {
+            let seq_bytes = payload.get(..4).ok_or(DiamError::UnexpectedEof)?;
+            let seq = u32::from_be_bytes(
+                <[u8; 4]>::try_from(seq_bytes).map_err(|_| DiamError::UnexpectedEof)?,
+            ) & 0x7FFF_FFFF;
+            let data = payload.get(4..).unwrap_or(&[]);
+            parts.push((seq, data));
+        }
+
+        if truncated {
+            break;
+        }
+        pos = box_end;
+    }
+
+    if !parts.is_empty() {
+        parts.sort_by_key(|(seq, _)| *seq);
+        for (_, data) in parts {
+            out.extend_from_slice(data);
+        }
+    }
+
+    if out.is_empty() {
+        Err(DiamError::UnexpectedEof)
+    } else {
+        Ok((true, out))
+    }
+}
+
 /// Returns `true` when `input` is a bare JXL codestream (`FF 0A`) or ISOBMFF JXL container.
 #[must_use]
 pub fn is_jxl(input: &[u8]) -> bool {

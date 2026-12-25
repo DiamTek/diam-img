@@ -182,7 +182,7 @@ pub fn bradford_adapt(src_wp: [f32; 3], dst_wp: [f32; 3]) -> [[f32; 3]; 3] {
 /// D65 white point in XYZ (`Y = 1.0`).
 pub const D65_XYZ: [f32; 3] = [0.950_47, 1.0, 1.088_83];
 /// D50 white point in XYZ (`Y = 1.0`).
-#[cfg(any(feature = "alloc", test))]
+#[cfg(feature = "alloc")]
 pub const D50_XYZ: [f32; 3] = [0.964_22, 1.0, 0.825_21];
 
 /// XYZ (D65) -> Linear sRGB (D65) 3×3 matrix.
@@ -193,7 +193,7 @@ pub const XYZ_D65_TO_SRGB: [[f32; 3]; 3] = [
 ];
 
 /// Converts an ICC PCS XYZ (D50) triplet to linear sRGB (D65).
-#[cfg(any(feature = "alloc", test))]
+#[cfg(feature = "alloc")]
 #[inline]
 #[must_use]
 pub fn xyz_d50_to_linear_srgb(xyz: [f32; 3]) -> [f32; 3] {
@@ -203,7 +203,7 @@ pub fn xyz_d50_to_linear_srgb(xyz: [f32; 3]) -> [f32; 3] {
 }
 
 /// Converts CIE `L*a*b*` (D50) to linear sRGB (D65).
-#[cfg(any(feature = "alloc", test))]
+#[cfg(feature = "alloc")]
 #[must_use]
 pub fn lab_d50_to_linear_srgb(lab: [f32; 3]) -> [f32; 3] {
     let fy = (lab[0] + 16.0) / 116.0;

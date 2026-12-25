@@ -3432,16 +3432,266 @@ fn jxl_stream_decoder_chunked_roundtrip() {
     for chunk in jxl.chunks(7) {
         last = dec.push(chunk).expect("push chunk");
     }
-    assert_eq!(
-        last,
-        JxlStreamStatus::Complete {
-            width: w,
-            height: h
-        }
-    );
+    assert_eq!(last, JxlStreamStatus::FrameComplete);
     let (dw, dh, out) = dec.take_preview().expect("decoded image");
     assert_eq!((dw, dh), (w, h));
     assert_eq!(out, rgba);
+}
+
+#[test]
+#[cfg(feature = "alloc")]
+fn jxl_streaming_decoder_vardct_and_modular_chunks() {
+    // 1. Multi-pass VarDCT JXL fed in 64-byte and 512-byte chunks
+    let vw = 32u32;
+    let vh = 32u32;
+    let mut vrgba = alloc::vec![0u8; (vw * vh * 4) as usize];
+    for y in 0..vh {
+        for x in 0..vw {
+            let off = ((y * vw + x) * 4) as usize;
+            vrgba[off] = ((x * 255) / vw) as u8;
+            vrgba[off + 1] = ((y * 255) / vh) as u8;
+            vrgba[off + 2] = ((x ^ y) & 0xFF) as u8;
+            vrgba[off + 3] = 255;
+        }
+    }
+    let mut vopts = JxlEncodeOptions::default().with_progressive(true);
+    vopts.lossless = false;
+    vopts.effort = 7;
+    vopts.distance = 1.0;
+    vopts.group_size_shift = 1;
+
+    let mut vjxl = alloc::vec![0u8; 256 * 1024];
+    let vlen = encode_jxl_with_options(&vrgba, vw, vh, &vopts, &mut vjxl).expect("encode vardct");
+    vjxl.truncate(vlen);
+
+    let mut expected_v = alloc::vec![0u8; vrgba.len()];
+    let (evw, evh) =
+        decode_jxl(&vjxl, &SecurityPolicy::default(), &mut expected_v).expect("oneshot vardct");
+    assert_eq!((evw, evh), (vw, vh));
+
+    for chunk_size in [64usize, 512usize] {
+        let mut dec = JxlStreamingDecoder::new();
+        let mut saw_header = false;
+        let mut saw_preview = false;
+        let mut preview_buf = alloc::vec![0u8; vrgba.len()];
+        let mut last = JxlStreamStatus::NeedMoreData;
+
+        for chunk in vjxl.chunks(chunk_size) {
+            last = dec.feed(chunk).expect("feed vardct chunk");
+            if let Some(info) = dec.header() {
+                assert_eq!(info.width, vw);
+                assert_eq!(info.height, vh);
+                assert!(!info.is_container);
+                saw_header = true;
+            }
+            if matches!(
+                last,
+                JxlStreamStatus::ProgressUpdated | JxlStreamStatus::FrameComplete
+            ) {
+                let lvl = dec
+                    .render_preview_rgba8(&mut preview_buf)
+                    .expect("render preview");
+                assert!(lvl >= JxlPassLevel::DcOnly);
+                saw_preview = true;
+            }
+        }
+        assert!(saw_header, "header should be available before EOF");
+        assert!(saw_preview, "preview should be renderable");
+        assert_eq!(last, JxlStreamStatus::FrameComplete);
+        let decoded = dec.finish().expect("finish vardct");
+        assert_eq!((decoded.width, decoded.height), (vw, vh));
+        assert_eq!(decoded.data, expected_v);
+    }
+
+    // 2. Multi-group Modular JXL fed in 64-byte and 512-byte chunks
+    let mw = 140u32;
+    let mh = 140u32;
+    let mut mrgba = alloc::vec![0u8; (mw * mh * 4) as usize];
+    for y in 0..mh {
+        for x in 0..mw {
+            let off = ((y * mw + x) * 4) as usize;
+            mrgba[off] = (x.wrapping_mul(37) ^ y.wrapping_mul(73)) as u8;
+            mrgba[off + 1] = (y.wrapping_mul(53) ^ x.wrapping_mul(19)) as u8;
+            mrgba[off + 2] = (x.wrapping_mul(11).wrapping_add(y.wrapping_mul(29))) as u8;
+            mrgba[off + 3] = 255;
+        }
+    }
+    let mopts = JxlEncodeOptions {
+        lossless: true,
+        group_size_shift: 0,
+        ..Default::default()
+    };
+
+    let mut mjxl = alloc::vec![0u8; 256 * 1024];
+    let mlen = encode_jxl_with_options(&mrgba, mw, mh, &mopts, &mut mjxl).expect("encode modular");
+    mjxl.truncate(mlen);
+
+    let mut expected_m = alloc::vec![0u8; mrgba.len()];
+    let (emw, emh) =
+        decode_jxl(&mjxl, &SecurityPolicy::default(), &mut expected_m).expect("oneshot modular");
+    assert_eq!((emw, emh), (mw, mh));
+
+    for chunk_size in [64usize, 512usize] {
+        let mut dec = JxlStreamingDecoder::new();
+        let mut saw_header = false;
+        let mut saw_progress = false;
+        let mut preview_buf = alloc::vec![0u8; mrgba.len()];
+        let mut last = JxlStreamStatus::NeedMoreData;
+
+        for chunk in mjxl.chunks(chunk_size) {
+            last = dec.feed(chunk).expect("feed modular chunk");
+            if let Some(info) = dec.header() {
+                assert_eq!(info.width, mw);
+                assert_eq!(info.height, mh);
+                assert_eq!(info.bits_per_sample, 8);
+                saw_header = true;
+            }
+            if matches!(
+                last,
+                JxlStreamStatus::ProgressUpdated | JxlStreamStatus::FrameComplete
+            ) {
+                let lvl = dec
+                    .render_preview_rgba8(&mut preview_buf)
+                    .expect("render modular preview");
+                assert!(lvl >= JxlPassLevel::DcOnly);
+                saw_progress = true;
+            }
+        }
+        assert!(saw_header, "header should be available before EOF");
+        assert!(saw_progress, "expected preview to be renderable");
+        assert_eq!(last, JxlStreamStatus::FrameComplete);
+        let decoded = dec.finish().expect("finish modular");
+        assert_eq!((decoded.width, decoded.height), (mw, mh));
+        assert_eq!(decoded.data, expected_m);
+    }
+
+    // 3. ISOBMFF container-wrapped JXL fed in small chunks
+    let mut container = alloc::vec::Vec::new();
+    container.extend_from_slice(&JXL_CONTAINER_SIG);
+    let ftyp_payload = b"jxl \x00\x00\x00\x00jxl ";
+    container.extend_from_slice(&((8 + ftyp_payload.len()) as u32).to_be_bytes());
+    container.extend_from_slice(b"ftyp");
+    container.extend_from_slice(ftyp_payload);
+    container.extend_from_slice(&((8 + mjxl.len()) as u32).to_be_bytes());
+    container.extend_from_slice(b"jxlc");
+    container.extend_from_slice(&mjxl);
+
+    let mut dec = JxlStreamingDecoder::new();
+    let mut last = JxlStreamStatus::NeedMoreData;
+    for chunk in container.chunks(64) {
+        last = dec.feed(chunk).expect("feed container chunk");
+    }
+    assert_eq!(last, JxlStreamStatus::FrameComplete);
+    let info = dec.header().expect("container header");
+    assert!(info.is_container);
+    assert_eq!((info.width, info.height), (mw, mh));
+    let decoded = dec.finish().expect("finish container");
+    assert_eq!(decoded.data, expected_m);
+}
+
+#[test]
+#[cfg(feature = "alloc")]
+fn jxl_adaptive_vardct_and_multinode_ma_tree_roundtrip() {
+    // 1. Adaptive AcStrategy block-size selection across 32x32, 16x16, and 8x8 regions.
+    let mut vars = alloc::vec![0.0_f32; 8 * 4];
+    for i in 0..4usize {
+        for j in 0..4usize {
+            // Left 4x4 macroblock: ultra-smooth -> Dct32x32 (5)
+            vars[j * 8 + i] = 0.0005;
+        }
+    }
+    for j in 0..2usize {
+        for i in 4..6usize {
+            // Top-middle 2x2 macroblock: mild gradient -> Dct16x16 (4)
+            vars[j * 8 + i] = 0.008;
+        }
+    }
+    for j in 2..4usize {
+        for i in 4..8usize {
+            // High-frequency texture/edge -> Dct8x8 (0)
+            vars[j * 8 + i] = 0.25;
+        }
+    }
+    let strat = super::vardct_enc::select_adaptive_ac_strategy(&vars, 8, 4);
+    assert_eq!(strat[0], 5);
+    assert_eq!(strat[4], 4);
+    assert_eq!(strat[2 * 8 + 4], 0);
+
+    // 2. VarDCT effort = 7 round-trip on mixed smooth + detail image.
+    let vw = 32u32;
+    let vh = 32u32;
+    let mut vrgba = alloc::vec![0u8; (vw * vh * 4) as usize];
+    for y in 0..vh {
+        for x in 0..vw {
+            let off = ((y * vw + x) * 4) as usize;
+            if x < 16 {
+                vrgba[off] = (y * 8) as u8;
+                vrgba[off + 1] = (y * 8) as u8;
+                vrgba[off + 2] = 128;
+            } else {
+                vrgba[off] = if (x + y) % 2 == 0 { 220 } else { 30 };
+                vrgba[off + 1] = if x % 3 == 0 { 200 } else { 40 };
+                vrgba[off + 2] = 90;
+            }
+            vrgba[off + 3] = 255;
+        }
+    }
+    let vopts = JxlEncodeOptions {
+        lossless: false,
+        effort: 7,
+        distance: 1.0,
+        ..Default::default()
+    };
+    let mut vjxl = alloc::vec![0u8; 64 * 1024];
+    let vlen =
+        encode_jxl_with_options(&vrgba, vw, vh, &vopts, &mut vjxl).expect("encode vardct e7");
+    let mut vdec = alloc::vec![0u8; vrgba.len()];
+    let (dw, dh) =
+        decode_jxl(&vjxl[..vlen], &SecurityPolicy::default(), &mut vdec).expect("decode vardct e7");
+    assert_eq!((dw, dh), (vw, vh));
+
+    // 3. Multi-node MA decision tree learning and lossless Modular exactness (PSNR = inf).
+    let mw = 32usize;
+    let mh = 32usize;
+    let mut plane = alloc::vec![0i32; mw * mh];
+    for y in 0..mh {
+        for x in 0..mw {
+            plane[y * mw + x] = if y < 16 {
+                // Smooth horizontal gradient
+                (x * 4) as i32
+            } else if x % 4 == 0 {
+                // Sharp vertical line art
+                220
+            } else {
+                20
+            };
+        }
+    }
+    let (_single_pred, single_cost) = super::modular::learn_ma_leaf_predictor(&plane, mw, mh);
+    let tree = super::modular::learn_ma_decision_tree(&plane, mw, mh, 7);
+    assert!(tree.sad_cost <= single_cost);
+
+    let mut mrgba = alloc::vec![0u8; mw * mh * 4];
+    for i in 0..(mw * mh) {
+        let v = plane[i].clamp(0, 255) as u8;
+        mrgba[i * 4] = v;
+        mrgba[i * 4 + 1] = v;
+        mrgba[i * 4 + 2] = v;
+        mrgba[i * 4 + 3] = 255;
+    }
+    let mopts = JxlEncodeOptions {
+        lossless: true,
+        effort: 7,
+        ..Default::default()
+    };
+    let mut mjxl = alloc::vec![0u8; 64 * 1024];
+    let mlen = encode_jxl_with_options(&mrgba, mw as u32, mh as u32, &mopts, &mut mjxl)
+        .expect("encode modular e7");
+    let mut mdec = alloc::vec![0u8; mrgba.len()];
+    let (mdw, mdh) = decode_jxl(&mjxl[..mlen], &SecurityPolicy::default(), &mut mdec)
+        .expect("decode modular e7");
+    assert_eq!((mdw, mdh), (mw as u32, mh as u32));
+    assert_eq!(mdec, mrgba);
 }
 
 #[test]
@@ -4563,5 +4813,298 @@ fn jxl_jbrd_parallel_mcu_row_reconstruct_byte_exact() {
     assert_eq!(
         par, jpg,
         "parallel JPEG output must match original JPEG byte-for-byte"
+    );
+}
+
+#[test]
+fn pq_and_hlg_transfer_roundtrip() {
+    let samples = [0.0_f32, 0.001, 0.01, 0.05, 0.1, 0.25, 0.5, 0.75, 1.0];
+    for &l in &samples {
+        let pq = super::simd::pq_oetf(l);
+        let l_pq = super::simd::pq_eotf(pq);
+        let pq_rt = super::simd::pq_oetf(l_pq);
+        assert!(
+            (pq - pq_rt).abs() < 1e-2,
+            "PQ round-trip mismatch at {l}: pq={pq} pq_rt={pq_rt} l_pq={l_pq}"
+        );
+        let hlg = super::simd::hlg_oetf(l);
+        let l_hlg = super::simd::hlg_eotf(hlg);
+        assert!(
+            (l - l_hlg).abs() < 2e-3,
+            "HLG round-trip mismatch at {l}: got {l_hlg} (hlg={hlg})"
+        );
+    }
+}
+
+#[test]
+fn xyb_to_color_rows_across_gamuts_and_transfers() {
+    let x = [0.0_f32, 0.02, -0.01, 0.01];
+    let y = [0.1_f32, 0.3, 0.5, 0.7];
+    let b = [0.1_f32, 0.35, 0.55, 0.75];
+    let primaries_list = [
+        super::JxlPrimaries::Srgb,
+        super::JxlPrimaries::P3,
+        super::JxlPrimaries::Rec2100,
+    ];
+    let tf_list = [
+        super::JxlTransferFunction::Srgb,
+        super::JxlTransferFunction::Linear,
+        super::JxlTransferFunction::Pq,
+        super::JxlTransferFunction::Hlg,
+    ];
+    let mut out_f32 = [0.0_f32; 16];
+    let mut out_u16 = [0u16; 16];
+    for &primaries in &primaries_list {
+        for &transfer_function in &tf_list {
+            let enc = super::JxlColorEncoding {
+                primaries,
+                transfer_function,
+                intensity_target: 1000.0,
+                ..super::JxlColorEncoding::default()
+            };
+            super::simd::xyb_to_color_rgba_f32_row(&x, &y, &b, &enc, &mut out_f32);
+            super::simd::xyb_to_color_rgba16_row(&x, &y, &b, &enc, &mut out_u16);
+            for i in 0..4 {
+                assert_eq!(out_f32[i * 4 + 3], 1.0);
+                assert_eq!(out_u16[i * 4 + 3], 65_535);
+                for c in 0..3 {
+                    let f = out_f32[i * 4 + c];
+                    assert!(f.is_finite());
+                    let u = out_u16[i * 4 + c];
+                    let expected_u = (f.clamp(0.0, 1.0) * 65_535.0 + 0.5) as u16;
+                    assert_eq!(u, expected_u);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn modular_high_bit_depth_sample_scaling_exactness() {
+    assert_eq!(super::modular::mod_sample_to_u16(0, 10), 0);
+    assert_eq!(super::modular::mod_sample_to_u16(1023, 10), 65_535);
+    assert_eq!(super::modular::mod_sample_to_u16(0, 12), 0);
+    assert_eq!(super::modular::mod_sample_to_u16(4095, 12), 65_535);
+    assert_eq!(super::modular::mod_sample_to_u16(0, 16), 0);
+    assert_eq!(super::modular::mod_sample_to_u16(12_345, 16), 12_345);
+    assert_eq!(super::modular::mod_sample_to_u16(65_535, 16), 65_535);
+}
+
+#[test]
+fn decode_jxl_rgba16_and_f32_into_roundtrip() {
+    let rgba = [
+        0u8, 64, 128, 255, 255, 192, 32, 255, 10, 200, 250, 255, 128, 128, 128, 255,
+    ];
+    let mut enc_buf = [0u8; 4096];
+    let enc_len = super::encode_jxl(&rgba, 2, 2, &mut enc_buf).expect("encode jxl");
+    let cs = &enc_buf[..enc_len];
+    let policy = SecurityPolicy::default();
+
+    let mut out16 = [0u16; 16];
+    let (w16, h16, _ce16) =
+        super::decode_jxl_rgba16_into(cs, &policy, &mut out16).expect("decode rgba16_into");
+    assert_eq!((w16, h16), (2, 2));
+    for i in 0..16 {
+        assert_eq!(out16[i], u16::from(rgba[i]) * 257);
+    }
+
+    let mut outf = [0.0_f32; 16];
+    let (wf, hf, _cef) =
+        super::decode_jxl_f32_into(cs, &policy, &mut outf).expect("decode f32_into");
+    assert_eq!((wf, hf), (2, 2));
+    for i in 0..16 {
+        let expected = f32::from(rgba[i]) / 255.0;
+        assert!((outf[i] - expected).abs() < 1e-5);
+    }
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn decode_jxl_rgba16_and_f32_alloc_api() {
+    let rgba = [
+        255u8, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+    ];
+    let mut enc_buf = [0u8; 4096];
+    let enc_len = super::encode_jxl(&rgba, 2, 2, &mut enc_buf).expect("encode jxl");
+    let cs = &enc_buf[..enc_len];
+    let policy = SecurityPolicy::default();
+
+    let img16 = super::decode_jxl_rgba16(cs, &policy).expect("decode rgba16");
+    assert_eq!((img16.width, img16.height), (2, 2));
+    assert_eq!(img16.data.len(), 16);
+    assert_eq!(img16.data[0], 65_535);
+    assert_eq!(img16.data[1], 0);
+
+    let imgf = super::decode_jxl_f32(cs, &policy).expect("decode f32");
+    assert_eq!((imgf.width, imgf.height), (2, 2));
+    assert_eq!(imgf.data.len(), 16);
+    assert!((imgf.data[0] - 1.0).abs() < 1e-5);
+    assert!(imgf.data[1].abs() < 1e-5);
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn test_jxl_idct_64x64_and_extended_rect_roundtrip() {
+    let dims: [(usize, usize); 7] = [
+        (16, 32),
+        (32, 64),
+        (64, 64),
+        (64, 128),
+        (128, 128),
+        (128, 256),
+        (256, 256),
+    ];
+    for (w, h) in dims {
+        let len = w * h;
+        let mut orig = alloc::vec![0.0_f32; len];
+        for y in 0..h {
+            for x in 0..w {
+                let s = ((x * 7 + y * 13) % 97) as f32 / 97.0 - 0.5;
+                orig[y * w + x] = s;
+            }
+        }
+        let mut work = orig.clone();
+        super::vardct::jxl_dct_2d_rect(&mut work, w, h, true);
+        super::vardct::jxl_dct_2d_rect(&mut work, w, h, false);
+        let max_err = orig
+            .iter()
+            .zip(work.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_err < 1e-3,
+            "DCT roundtrip failed for {w}x{h}: max_err={max_err}"
+        );
+    }
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn test_jxl_patch_compositing() {
+    let ref_frame = super::vardct::IsoJxlReferenceFrame {
+        width: 4,
+        height: 4,
+        stride: 4,
+        xyb: [
+            alloc::vec![0.2_f32; 16],
+            alloc::vec![0.5_f32; 16],
+            alloc::vec![0.8_f32; 16],
+        ],
+        alpha: Some(alloc::vec![0.5_f32; 16]),
+    };
+    let refs: [Option<super::vardct::IsoJxlReferenceFrame>; 4] =
+        [Some(ref_frame), None, None, None];
+    let dict = super::vardct::IsoJxlPatchesDictionary {
+        patches: alloc::vec![super::vardct::IsoJxlPatch {
+            ref_slot: 0,
+            x0: 0,
+            y0: 0,
+            width: 2,
+            height: 2,
+            positions: alloc::vec![
+                super::vardct::IsoJxlPatchPosition {
+                    x: 0,
+                    y: 0,
+                    blend_mode: super::vardct::IsoJxlPatchBlendMode::Replace,
+                    alpha_channel: 0,
+                    clamp: true,
+                },
+                super::vardct::IsoJxlPatchPosition {
+                    x: 2,
+                    y: 0,
+                    blend_mode: super::vardct::IsoJxlPatchBlendMode::Add,
+                    alpha_channel: 0,
+                    clamp: false,
+                },
+                super::vardct::IsoJxlPatchPosition {
+                    x: 0,
+                    y: 2,
+                    blend_mode: super::vardct::IsoJxlPatchBlendMode::AlphaWeightedAdd,
+                    alpha_channel: 0,
+                    clamp: false,
+                },
+            ],
+        }],
+    };
+    let mut xyb = [
+        alloc::vec![0.1_f32; 16],
+        alloc::vec![0.1_f32; 16],
+        alloc::vec![0.1_f32; 16],
+    ];
+    super::vardct::jxl_apply_patches_xyb(&mut xyb, 4, 4, 4, &dict, &refs).expect("apply patches");
+    // Replace at (0, 0)
+    assert!((xyb[1][0] - 0.5).abs() < 1e-6);
+    // Add at (2, 0)
+    assert!((xyb[1][2] - 0.6).abs() < 1e-6);
+    // AlphaWeightedAdd at (0, 2): 0.1 + 0.5 * 0.5 = 0.35
+    assert!((xyb[1][8] - 0.35).abs() < 1e-6);
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn test_jxl_spline_rasterization() {
+    let mut color_y = [0.0_f32; 32];
+    color_y[0] = 0.5;
+    let mut sigma_dct = [0.0_f32; 32];
+    sigma_dct[0] = 1.0;
+    let bundle = super::vardct::IsoJxlSplinesBundle {
+        quant_points: 0,
+        quant_dct: 0,
+        splines: alloc::vec![super::vardct::IsoJxlSpline {
+            control_points: alloc::vec![(2.0, 2.0), (8.0, 2.0), (14.0, 2.0)],
+            color_dct: [[0.0_f32; 32], color_y, [0.0_f32; 32]],
+            sigma_dct,
+        }],
+    };
+    let mut xyb = [
+        alloc::vec![0.0_f32; 32 * 32],
+        alloc::vec![0.0_f32; 32 * 32],
+        alloc::vec![0.0_f32; 32 * 32],
+    ];
+    super::vardct::jxl_render_splines_xyb(&mut xyb, 32, 32, 32, &bundle);
+    assert!(xyb[1][2 * 32 + 8] > 0.0, "expected spline energy on curve");
+    assert!(
+        xyb[1][28 * 32 + 28].abs() < 1e-6,
+        "expected zero spline energy far from curve"
+    );
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn test_jxl_synthetic_noise_deterministic() {
+    let noise = super::vardct::IsoJxlNoiseParams {
+        lut_u16: [0; 8],
+        lut: [0.05; 8],
+    };
+    let make_buf = || {
+        [
+            alloc::vec![0.0_f32; 16 * 16],
+            alloc::vec![0.5_f32; 16 * 16],
+            alloc::vec![0.25_f32; 16 * 16],
+        ]
+    };
+    let mut a = make_buf();
+    let mut b = make_buf();
+    let mut c = make_buf();
+    {
+        let [ax, ay, ab] = &mut a;
+        let mut ap: [&mut [f32]; 3] = [ax.as_mut_slice(), ay.as_mut_slice(), ab.as_mut_slice()];
+        super::vardct::jxl_apply_noise_xyb(&mut ap, 16, 16, 16, &noise, 42, 0.0, 1.0, 0.5, 0.5);
+    }
+    {
+        let [bx, by, bb] = &mut b;
+        let mut bp: [&mut [f32]; 3] = [bx.as_mut_slice(), by.as_mut_slice(), bb.as_mut_slice()];
+        super::vardct::jxl_apply_noise_xyb(&mut bp, 16, 16, 16, &noise, 42, 0.0, 1.0, 0.5, 0.5);
+    }
+    {
+        let [cx, cy, cb] = &mut c;
+        let mut cp: [&mut [f32]; 3] = [cx.as_mut_slice(), cy.as_mut_slice(), cb.as_mut_slice()];
+        super::vardct::jxl_apply_noise_xyb(&mut cp, 16, 16, 16, &noise, 99, 0.0, 1.0, 0.5, 0.5);
+    }
+    assert_eq!(a, b, "same seed must produce identical noise");
+    assert_ne!(a[1], c[1], "different seeds must produce different noise");
+    assert!(
+        a[1].iter().any(|&v| (v - 0.5).abs() > 1e-6),
+        "noise must perturb the plane"
     );
 }

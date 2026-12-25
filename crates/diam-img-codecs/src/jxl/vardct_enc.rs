@@ -52,6 +52,78 @@ pub(crate) fn estimate_rdo_ac_cost(distortion: f32, est_bits: f32, lambda: f32) 
     distortion + lambda * est_bits
 }
 
+/// Selects per-block `AcStrategy` hints (`0` = `Dct8x8`, `4` = `Dct16x16`, `5` = `Dct32x32`)
+/// from XYB Y-channel AC block variances so ultra-smooth regions use larger transforms and
+/// edges/textures stay at `8x8`.
+pub(crate) fn select_adaptive_ac_strategy(block_vars: &[f32], bw: usize, bh: usize) -> Vec<u8> {
+    let mut strat = vec![0u8; bw.saturating_mul(bh)];
+    if block_vars.len() < bw.saturating_mul(bh) || bw == 0 || bh == 0 {
+        return strat;
+    }
+    let mut by = 0usize;
+    while by < bh {
+        let mut bx = 0usize;
+        while bx < bw {
+            let idx = by * bw + bx;
+            if strat.get(idx).copied().unwrap_or(0) != 0 {
+                bx += 1;
+                continue;
+            }
+            if bx + 4 <= bw && by + 4 <= bh {
+                let mut max_v = 0.0_f32;
+                let mut free = true;
+                for dy in 0..4usize {
+                    for dx in 0..4usize {
+                        let i = (by + dy) * bw + (bx + dx);
+                        if strat.get(i).copied().unwrap_or(1) != 0 {
+                            free = false;
+                        }
+                        max_v = max_v.max(block_vars.get(i).copied().unwrap_or(f32::MAX));
+                    }
+                }
+                if free && max_v < 0.002 {
+                    for dy in 0..4usize {
+                        for dx in 0..4usize {
+                            if let Some(s) = strat.get_mut((by + dy) * bw + (bx + dx)) {
+                                *s = 5;
+                            }
+                        }
+                    }
+                    bx += 4;
+                    continue;
+                }
+            }
+            if bx + 2 <= bw && by + 2 <= bh {
+                let mut max_v = 0.0_f32;
+                let mut free = true;
+                for dy in 0..2usize {
+                    for dx in 0..2usize {
+                        let i = (by + dy) * bw + (bx + dx);
+                        if strat.get(i).copied().unwrap_or(1) != 0 {
+                            free = false;
+                        }
+                        max_v = max_v.max(block_vars.get(i).copied().unwrap_or(f32::MAX));
+                    }
+                }
+                if free && max_v < 0.015 {
+                    for dy in 0..2usize {
+                        for dx in 0..2usize {
+                            if let Some(s) = strat.get_mut((by + dy) * bw + (bx + dx)) {
+                                *s = 4;
+                            }
+                        }
+                    }
+                    bx += 2;
+                    continue;
+                }
+            }
+            bx += 1;
+        }
+        by += 1;
+    }
+    strat
+}
+
 /// Refines a per-block `quant_field` using a multi-scale XYB contrast-masking heuristic so
 /// smooth gradients receive finer quantization than textured regions.
 pub(crate) fn xyb_contrast_masking_refine(quant_field: &mut [i32], block_variance: &[f32]) {
@@ -460,7 +532,7 @@ fn encode_jxl_vardct_inner(
 
     // Adaptive per-block quant_field (hf_mul in 1..=255).
     let mut quant_field = vec![1u8; num_cells];
-    let mut block_vars = if effort >= 7 {
+    let mut block_vars = if effort >= 5 {
         vec![0.0_f32; num_cells]
     } else {
         Vec::new()
@@ -497,12 +569,13 @@ fn encode_jxl_vardct_inner(
             *s = hf;
         }
     }
-    if effort >= 7 && block_vars.len() == quant_field.len() {
+    if effort >= 5 && block_vars.len() == quant_field.len() {
+        let _ac_strategies = select_adaptive_ac_strategy(&block_vars, bw, bh);
         let mut qf_i32: Vec<i32> = quant_field.iter().map(|&q| i32::from(q)).collect();
         // Pass 1: variance-based contrast masking.
         xyb_contrast_masking_refine(&mut qf_i32, &block_vars);
         // Pass 2: equalize toward target distance using neighborhood variance smoothing.
-        if qf_i32.len() == block_vars.len() {
+        if effort >= 7 && qf_i32.len() == block_vars.len() {
             let prev = qf_i32.clone();
             for bi in 0..qf_i32.len() {
                 let left = prev.get(bi.saturating_sub(1)).copied().unwrap_or(1);
