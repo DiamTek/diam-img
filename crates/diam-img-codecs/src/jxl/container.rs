@@ -109,6 +109,39 @@ pub(super) fn validate_jxl_ftyp(payload: &[u8]) -> Result<(), DiamError> {
     }
 }
 
+/// Explicit state machine tracking `jxlc` / `jxlp` codestream box exclusivity (`ISO/IEC 18181-2`).
+enum CodestreamState<'a> {
+    None,
+    Complete {
+        offset: usize,
+        payload: &'a [u8],
+    },
+    Partial {
+        finished: bool,
+        last_seq: Option<u32>,
+        first_offset: usize,
+        single: &'a [u8],
+        #[cfg(feature = "alloc")]
+        parts: Vec<(u32, &'a [u8])>,
+        total_len: usize,
+    },
+}
+
+/// Optional raw metadata boxes extracted from an ISOBMFF JPEG XL container (`ISO/IEC 18181-2`).
+///
+/// [`crate::jxl::decode_jxl`] and `sanitize_image` continue stripping all metadata boxes
+/// unconditionally; this struct is returned only by [`extract_jxl_metadata_boxes`].
+#[cfg(feature = "alloc")]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct JxlMetadataBoxes {
+    /// Raw or decompressed `Exif` box payload, if present.
+    pub exif: Option<Vec<u8>>,
+    /// Raw or decompressed `xml ` (XMP) box payload, if present.
+    pub xml: Option<Vec<u8>>,
+    /// Raw or decompressed `jumb` (JUMBF/C2PA) box payload, if present.
+    pub jumbf: Option<Vec<u8>>,
+}
+
 /// Unwraps a bare `FF 0A` JPEG XL codestream or an ISOBMFF container (`ISO/IEC 18181-2` Clauses 5–9),
 /// including `jxll`, `brob`, `jhgm`, and `jbrd` box inspection.
 pub(super) fn unwrap_jxl_container_meta<'a>(
@@ -138,13 +171,7 @@ pub(super) fn unwrap_jxl_container_meta<'a>(
     let mut gain_map_width = 0u32;
     let mut gain_map_height = 0u32;
     let mut jbrd_payload: Option<&'a [u8]> = None;
-    let mut jxlc_payload: Option<(usize, &'a [u8])> = None;
-    let mut jxlp_count = 0u32;
-    let mut jxlp_finished = false;
-    let mut jxlp_first_offset = 0usize;
-    let mut jxlp_single: Option<&'a [u8]> = None;
-    #[cfg(feature = "alloc")]
-    let mut jxlp_buf: Option<Vec<u8>> = None;
+    let mut cs_state = CodestreamState::None;
 
     while pos < input.len() {
         let rem = input.len() - pos;
@@ -225,20 +252,21 @@ pub(super) fn unwrap_jxl_container_meta<'a>(
                 {
                     let compressed = payload.get(4..).ok_or(DiamError::InvalidHeader)?;
                     if !compressed.is_empty() {
-                        let _ = crate::jxl::icc::brotli_decompress(compressed, 4 * 1024 * 1024)?;
+                        let max_out = policy.max_input_bytes.min(4 * 1024 * 1024);
+                        let _ = crate::jxl::icc::brotli_decompress(compressed, max_out)?;
                     }
                 }
             }
             b"jxlc" => {
-                if jxlc_payload.is_some() || jxlp_count > 0 {
+                if !matches!(cs_state, CodestreamState::None) {
                     return Err(DiamError::InvalidHeader);
                 }
-                jxlc_payload = Some((payload_start, payload));
+                cs_state = CodestreamState::Complete {
+                    offset: payload_start,
+                    payload,
+                };
             }
             b"jxlp" => {
-                if jxlc_payload.is_some() || jxlp_finished {
-                    return Err(DiamError::InvalidHeader);
-                }
                 if payload.len() < 4 {
                     return Err(DiamError::UnexpectedEof);
                 }
@@ -248,35 +276,86 @@ pub(super) fn unwrap_jxl_container_meta<'a>(
                 );
                 let is_last = (counter & 0x8000_0000) != 0;
                 let seq = counter & 0x7FFF_FFFF;
-                if seq != jxlp_count {
-                    return Err(DiamError::InvalidHeader);
-                }
                 let frag = payload.get(4..).ok_or(DiamError::UnexpectedEof)?;
-                if jxlp_count == 0 {
-                    jxlp_first_offset = payload_start
-                        .checked_add(4)
-                        .ok_or(DiamError::InvalidHeader)?;
-                    jxlp_single = Some(frag);
-                } else {
-                    #[cfg(feature = "alloc")]
-                    {
-                        let buf = jxlp_buf.get_or_insert_with(|| {
-                            let first = jxlp_single.unwrap_or(&[]);
-                            let mut v = Vec::with_capacity(first.len().saturating_add(frag.len()));
-                            v.extend_from_slice(first);
-                            v
-                        });
-                        buf.extend_from_slice(frag);
+                match &mut cs_state {
+                    CodestreamState::None => {
+                        #[cfg(not(feature = "alloc"))]
+                        if seq != 0 {
+                            return Err(DiamError::InvalidHeader);
+                        }
+                        if frag.len() > policy.max_input_bytes {
+                            return Err(DiamError::DecompressionBomb);
+                        }
+                        let first_offset = payload_start
+                            .checked_add(4)
+                            .ok_or(DiamError::InvalidHeader)?;
+                        #[cfg(feature = "alloc")]
+                        let parts = alloc::vec![(seq, frag)];
+                        cs_state = CodestreamState::Partial {
+                            finished: is_last,
+                            last_seq: if is_last { Some(seq) } else { None },
+                            first_offset,
+                            single: frag,
+                            #[cfg(feature = "alloc")]
+                            parts,
+                            total_len: frag.len(),
+                        };
                     }
-                    #[cfg(not(feature = "alloc"))]
-                    {
-                        let _ = frag;
-                        return Err(DiamError::UnsupportedFormat);
+                    CodestreamState::Complete { .. } => return Err(DiamError::InvalidHeader),
+                    CodestreamState::Partial {
+                        finished,
+                        last_seq,
+                        #[cfg(not(feature = "alloc"))]
+                        single,
+                        #[cfg(feature = "alloc")]
+                            single: _,
+                        first_offset,
+                        #[cfg(feature = "alloc")]
+                        parts,
+                        total_len,
+                    } => {
+                        let new_total = total_len
+                            .checked_add(frag.len())
+                            .ok_or(DiamError::DecompressionBomb)?;
+                        if new_total > policy.max_input_bytes {
+                            return Err(DiamError::DecompressionBomb);
+                        }
+                        #[cfg(feature = "alloc")]
+                        {
+                            if parts.iter().any(|&(s, _)| s == seq) {
+                                return Err(DiamError::InvalidHeader);
+                            }
+                            if let Some(ls) = *last_seq
+                                && (is_last || seq > ls)
+                            {
+                                return Err(DiamError::InvalidHeader);
+                            }
+                            if is_last {
+                                *last_seq = Some(seq);
+                                *finished = true;
+                            }
+                            if seq == 0 {
+                                *first_offset = payload_start
+                                    .checked_add(4)
+                                    .ok_or(DiamError::InvalidHeader)?;
+                            }
+                            parts.push((seq, frag));
+                            *total_len = new_total;
+                        }
+                        #[cfg(not(feature = "alloc"))]
+                        {
+                            let _ = (
+                                single,
+                                last_seq,
+                                finished,
+                                first_offset,
+                                total_len,
+                                is_last,
+                                new_total,
+                            );
+                            return Err(DiamError::UnsupportedFormat);
+                        }
                     }
-                }
-                jxlp_count = jxlp_count.checked_add(1).ok_or(DiamError::InvalidHeader)?;
-                if is_last {
-                    jxlp_finished = true;
                 }
             }
             b"jhgm" => {
@@ -322,50 +401,204 @@ pub(super) fn unwrap_jxl_container_meta<'a>(
         return Err(DiamError::InvalidHeader);
     }
 
-    if let Some((off, payload)) = jxlc_payload {
-        if payload.get(..2) != Some(&[0xFF, 0x0A]) {
-            return Err(DiamError::InvalidHeader);
+    match cs_state {
+        CodestreamState::Complete { offset, payload } => {
+            if payload.get(..2) != Some(&[0xFF, 0x0A]) {
+                return Err(DiamError::InvalidHeader);
+            }
+            Ok(JxlContainerUnwrap {
+                is_container: true,
+                codestream_offset: offset,
+                has_gain_map,
+                level,
+                gain_map_width,
+                gain_map_height,
+                jbrd: jbrd_payload,
+                codestream: JxlCodestream::Borrowed(payload),
+            })
         }
-        return Ok(JxlContainerUnwrap {
-            is_container: true,
-            codestream_offset: off,
-            has_gain_map,
-            level,
-            gain_map_width,
-            gain_map_height,
-            jbrd: jbrd_payload,
-            codestream: JxlCodestream::Borrowed(payload),
-        });
+        CodestreamState::Partial {
+            finished,
+            last_seq,
+            first_offset,
+            single,
+            #[cfg(feature = "alloc")]
+            mut parts,
+            total_len,
+        } => {
+            if !finished {
+                return Err(DiamError::InvalidHeader);
+            }
+            #[cfg(feature = "alloc")]
+            let cs = {
+                parts.sort_unstable_by_key(|&(seq, _)| seq);
+                let expected_last = last_seq.ok_or(DiamError::InvalidHeader)?;
+                if parts.len() != (expected_last as usize).saturating_add(1) {
+                    return Err(DiamError::InvalidHeader);
+                }
+                for (idx, &(seq, _)) in parts.iter().enumerate() {
+                    if seq as usize != idx {
+                        return Err(DiamError::InvalidHeader);
+                    }
+                }
+                if parts.len() == 1 {
+                    let only = parts.first().map_or(single, |&(_, frag)| frag);
+                    JxlCodestream::Borrowed(only)
+                } else {
+                    let mut out = Vec::with_capacity(total_len);
+                    for &(_, frag) in &parts {
+                        out.extend_from_slice(frag);
+                    }
+                    JxlCodestream::Owned(out)
+                }
+            };
+            #[cfg(not(feature = "alloc"))]
+            let cs = {
+                let _ = (last_seq, total_len);
+                JxlCodestream::Borrowed(single)
+            };
+            if cs.as_slice().get(..2) != Some(&[0xFF, 0x0A]) {
+                return Err(DiamError::InvalidHeader);
+            }
+            Ok(JxlContainerUnwrap {
+                is_container: true,
+                codestream_offset: first_offset,
+                has_gain_map,
+                level,
+                gain_map_width,
+                gain_map_height,
+                jbrd: jbrd_payload,
+                codestream: cs,
+            })
+        }
+        CodestreamState::None => Err(DiamError::InvalidHeader),
+    }
+}
+
+/// Opt-in raw metadata box inspector for ISOBMFF JPEG XL containers (`ISO/IEC 18181-2`).
+///
+/// Extracts bounded-decompressed `Exif`, `xml `, and `jumb` (JUMBF/C2PA) payloads without altering
+/// [`crate::jxl::decode_jxl`] or `sanitize_image`, which continue stripping all metadata boxes
+/// unconditionally.
+#[cfg(feature = "alloc")]
+pub fn extract_jxl_metadata_boxes(
+    input: &[u8],
+    policy: &SecurityPolicy,
+) -> Result<JxlMetadataBoxes, DiamError> {
+    policy.validate()?;
+    policy.validate_input_len(input.len())?;
+
+    if input.get(..2) == Some(&[0xFF, 0x0A]) {
+        return Ok(JxlMetadataBoxes::default());
+    }
+    if input.get(..12) != Some(&JXL_CONTAINER_SIG) {
+        return Err(DiamError::InvalidHeader);
     }
 
-    if jxlp_count > 0 {
-        if !jxlp_finished {
-            return Err(DiamError::InvalidHeader);
+    let max_out = policy.max_input_bytes.min(4 * 1024 * 1024);
+    let mut out = JxlMetadataBoxes::default();
+    let mut pos = 12usize;
+
+    while pos < input.len() {
+        let rem = input.len() - pos;
+        if rem < 8 {
+            return Err(DiamError::UnexpectedEof);
         }
-        #[cfg(feature = "alloc")]
-        let cs = if let Some(buf) = jxlp_buf {
-            JxlCodestream::Owned(buf)
-        } else {
-            JxlCodestream::Borrowed(jxlp_single.ok_or(DiamError::InvalidHeader)?)
+        let s = input.get(pos..pos + 4).ok_or(DiamError::UnexpectedEof)?;
+        let size32 =
+            u32::from_be_bytes(<[u8; 4]>::try_from(s).map_err(|_| DiamError::UnexpectedEof)?);
+        let box_type = input
+            .get(pos + 4..pos + 8)
+            .ok_or(DiamError::UnexpectedEof)?;
+
+        let (header_len, box_end) = match size32 {
+            0 => (8usize, input.len()),
+            1 => {
+                if rem < 16 {
+                    return Err(DiamError::UnexpectedEof);
+                }
+                let s64 = input
+                    .get(pos + 8..pos + 16)
+                    .ok_or(DiamError::UnexpectedEof)?;
+                let size64 = u64::from_be_bytes(
+                    <[u8; 8]>::try_from(s64).map_err(|_| DiamError::UnexpectedEof)?,
+                );
+                if size64 < 16 {
+                    return Err(DiamError::InvalidHeader);
+                }
+                let size = usize::try_from(size64).map_err(|_| DiamError::InvalidHeader)?;
+                let end = pos.checked_add(size).ok_or(DiamError::InvalidHeader)?;
+                if end > input.len() {
+                    return Err(DiamError::UnexpectedEof);
+                }
+                (16usize, end)
+            }
+            2..=7 => return Err(DiamError::InvalidHeader),
+            n => {
+                let end = pos
+                    .checked_add(n as usize)
+                    .ok_or(DiamError::InvalidHeader)?;
+                if end > input.len() {
+                    return Err(DiamError::UnexpectedEof);
+                }
+                (8usize, end)
+            }
         };
-        #[cfg(not(feature = "alloc"))]
-        let cs = JxlCodestream::Borrowed(jxlp_single.ok_or(DiamError::InvalidHeader)?);
-        if cs.as_slice().get(..2) != Some(&[0xFF, 0x0A]) {
-            return Err(DiamError::InvalidHeader);
+
+        let payload_start = pos
+            .checked_add(header_len)
+            .ok_or(DiamError::InvalidHeader)?;
+        let payload = input
+            .get(payload_start..box_end)
+            .ok_or(DiamError::UnexpectedEof)?;
+
+        match box_type {
+            b"Exif" if out.exif.is_none() => {
+                if payload.len() <= max_out {
+                    out.exif = Some(payload.to_vec());
+                } else {
+                    return Err(DiamError::DecompressionBomb);
+                }
+            }
+            b"xml " if out.xml.is_none() => {
+                if payload.len() <= max_out {
+                    out.xml = Some(payload.to_vec());
+                } else {
+                    return Err(DiamError::DecompressionBomb);
+                }
+            }
+            b"jumb" if out.jumbf.is_none() => {
+                if payload.len() <= max_out {
+                    out.jumbf = Some(payload.to_vec());
+                } else {
+                    return Err(DiamError::DecompressionBomb);
+                }
+            }
+            b"brob" => {
+                if payload.len() < 4 {
+                    return Err(DiamError::InvalidHeader);
+                }
+                let orig_type = payload.get(..4).ok_or(DiamError::InvalidHeader)?;
+                let compressed = payload.get(4..).ok_or(DiamError::InvalidHeader)?;
+                if !compressed.is_empty() {
+                    let target = match orig_type {
+                        b"Exif" if out.exif.is_none() => Some(&mut out.exif),
+                        b"xml " if out.xml.is_none() => Some(&mut out.xml),
+                        b"jumb" if out.jumbf.is_none() => Some(&mut out.jumbf),
+                        _ => None,
+                    };
+                    if let Some(slot) = target {
+                        *slot = Some(crate::jxl::icc::brotli_decompress(compressed, max_out)?.0);
+                    }
+                }
+            }
+            _ => {}
         }
-        return Ok(JxlContainerUnwrap {
-            is_container: true,
-            codestream_offset: jxlp_first_offset,
-            has_gain_map,
-            level,
-            gain_map_width,
-            gain_map_height,
-            jbrd: jbrd_payload,
-            codestream: cs,
-        });
+
+        pos = box_end;
     }
 
-    Err(DiamError::InvalidHeader)
+    Ok(out)
 }
 
 /// Unwraps a bare `FF 0A` JPEG XL codestream or an ISOBMFF container (`ISO/IEC 18181-2` Clauses 5–9).

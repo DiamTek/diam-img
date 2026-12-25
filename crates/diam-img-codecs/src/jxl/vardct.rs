@@ -38,69 +38,6 @@ pub fn xyb_to_rgba(x: f32, y: f32, b: f32) -> [u8; 4] {
     ]
 }
 
-#[inline]
-#[cfg(any(feature = "alloc", test))]
-pub(super) fn jxl_log2_f32(x: f32) -> f32 {
-    let bits = x.to_bits();
-    let exp = ((bits >> 23) & 0xFF) as i32 - 127;
-    let m = f32::from_bits((bits & 0x007F_FFFF) | 0x3F80_0000);
-    let t = (m - 1.0) / (m + 1.0);
-    let t2 = t * t;
-    let ln_m = 2.0 * t * (1.0 + t2 * (0.333_333_34 + t2 * (0.2 + t2 * 0.142_857_15)));
-    exp as f32 + ln_m * core::f32::consts::LOG2_E
-}
-
-#[inline]
-#[cfg(any(feature = "alloc", test))]
-pub(super) fn jxl_exp2_f32(x: f32) -> f32 {
-    let xc = x.clamp(-126.0, 126.0);
-    let xi = if xc >= 0.0 {
-        xc as i32
-    } else {
-        xc as i32 - if xc == (xc as i32) as f32 { 0 } else { 1 }
-    };
-    let xf = xc - xi as f32;
-    let u = xf * core::f32::consts::LN_2;
-    let p =
-        1.0 + u * (1.0 + u * (0.5 + u * (0.166_666_67 + u * (0.041_666_668 + u * 0.008_333_334))));
-    let pow2i = f32::from_bits(((xi + 127) as u32) << 23);
-    pow2i * p
-}
-
-#[inline]
-#[cfg(any(feature = "alloc", test))]
-pub(super) fn jxl_linear_to_srgb_u8(v: f32) -> u8 {
-    let vc = v.clamp(0.0, 1.0);
-    let srgb = if vc <= 0.003_130_8 {
-        12.92 * vc
-    } else {
-        1.055 * jxl_exp2_f32(jxl_log2_f32(vc) * (1.0 / 2.4)) - 0.055
-    };
-    (srgb.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
-}
-
-#[inline]
-#[cfg(any(feature = "alloc", test))]
-pub(super) fn jxl_xyb_to_srgb_rgba(x: f32, y: f32, b: f32) -> [u8; 4] {
-    const OB: f32 = -0.003_793_073_4;
-    const CBRT_OB: f32 = -0.155_954_2;
-    let g_l = (y + x) - CBRT_OB;
-    let g_m = (y - x) - CBRT_OB;
-    let g_s = b - CBRT_OB;
-    let l = g_l * g_l * g_l + OB;
-    let m = g_m * g_m * g_m + OB;
-    let s = g_s * g_s * g_s + OB;
-    let r_lin = 11.031_567 * l - 9.866_944 * m - 0.164_623 * s;
-    let g_lin = -3.254_147_3 * l + 4.418_770_3 * m - 0.164_623 * s;
-    let b_lin = -3.658_851_4 * l + 2.712_923 * m + 1.945_928_2 * s;
-    [
-        jxl_linear_to_srgb_u8(r_lin),
-        jxl_linear_to_srgb_u8(g_lin),
-        jxl_linear_to_srgb_u8(b_lin),
-        255,
-    ]
-}
-
 /// Fixed-point 8×8 inverse DCT for JXL VarDCT block reconstruction.
 pub fn jxl_idct8x8(coeffs: &[i32; 64], out: &mut [i32; 64]) {
     const C: [[i32; 8]; 8] = [
@@ -193,6 +130,9 @@ pub(super) fn parse_iso_jxl_lf_global(
     };
     let global_scale = br.read_u32_var([11, 11, 12, 16], [1, 2049, 4097, 8193])? as u16;
     let quant_dc = br.read_u32_var([0, 5, 8, 16], [16, 1, 1, 1])? as u16;
+    if global_scale == 0 || quant_dc == 0 {
+        return Err(DiamError::InvalidHeader);
+    }
     let all_default_hf_ctx = br.read_bits(1)? == 1;
     let num_block_clusters = if all_default_hf_ctx {
         15u32
@@ -451,6 +391,7 @@ impl IsoJxlBlockContextMap {
     }
 }
 
+#[cfg(test)]
 pub(super) const JXL_NAT8_ORDER: [(u8, u8); 64] = [
     (0, 0),
     (1, 0),
@@ -518,7 +459,7 @@ pub(super) const JXL_NAT8_ORDER: [(u8, u8); 64] = [
     (7, 7),
 ];
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(super) fn decode_iso_jxl_ans_hf_group(
     br: &mut LsbBitReader<'_>,
     hist: &JxlAnsHistogram,
@@ -581,7 +522,7 @@ pub(super) fn jxl_no_std_powf(base: f32, exp: f32) -> f32 {
     er * f32::from_bits(((k + 127).clamp(1, 254) as u32) << 23)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(super) fn jxl_dct8_dequant_matrix(params: &[f32; 6]) -> [f32; 64] {
     let mult = |x: f32| if x > 0.0 { 1.0 + x } else { 1.0 / (1.0 - x) };
     let mut bands = [0.0_f32; 6];
@@ -691,25 +632,12 @@ pub(super) fn jxl_transform_dct2_f32(coeffs: &[f32; 64], out: &mut [f32; 64]) {
     jxl_aux_idct2_f32(out, 8);
 }
 
-#[allow(dead_code)]
-pub(super) fn jxl_dct4_inv_f32(io: [f32; 4]) -> [f32; 4] {
-    let sec0 = 0.541_196_1_f32;
-    let sec1 = 1.306_563_f32;
-    let t0 = io[0] + io[2];
-    let t1 = io[0] - io[2];
-    let i1 = io[1] * core::f32::consts::SQRT_2;
-    let i3 = io[3] + io[1];
-    let o0 = (i1 + i3) * sec0;
-    let o1 = (i1 - i3) * sec1;
-    [t0 + o0, t1 + o1, t1 - o1, t0 - o0]
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(super) fn jxl_dct8_inv_1d_f32(io: [f32; 8]) -> [f32; 8] {
     crate::jxl::simd::idct8_row8(io)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(super) fn jxl_idct8_f32(coeffs: &[f32; 64], out: &mut [f32; 64]) {
     let mut rows = [0.0_f32; 64];
     for y in 0..8usize {
@@ -987,7 +915,7 @@ pub struct IsoJxlLfGroup {
     pub next_byte_offset: usize,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(super) fn parse_iso_jxl_lf_group(
     br: &mut LsbBitReader<'_>,
     lf: &IsoJxlLfGlobal,
@@ -1136,7 +1064,7 @@ pub struct IsoJxlHfGroup {
 
 /// Parses a checked ISO/IEC 18181-1 `HfGroup` pass prefix using `HybridUintConfig`
 /// and `build_ans_alias_table`.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(super) fn parse_iso_jxl_hf_group(
     br: &mut LsbBitReader<'_>,
 ) -> Result<IsoJxlHfGroup, DiamError> {
@@ -1160,7 +1088,7 @@ pub(super) fn parse_iso_jxl_hf_group(
     })
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(super) fn decode_iso_jxl_block_coeffs(
     br: &mut LsbBitReader<'_>,
     dc_dequant: [i32; 3],
@@ -1206,7 +1134,7 @@ pub(super) fn decode_iso_jxl_block_coeffs(
 }
 
 /// ISO/IEC 18181-1 natural/zigzag scan order for an `8×8` DCT block.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(super) const JXL_ZIGZAG_8X8: [usize; 64] = [
     0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20,
     13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59,
@@ -1214,7 +1142,7 @@ pub(super) const JXL_ZIGZAG_8X8: [usize; 64] = [
 ];
 
 /// ISO/IEC 18181-1 Section 9.3 frequency context mapping for the 63 AC coefficients.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(super) const JXL_COEFF_FREQ_CONTEXT: [u16; 63] = [
     0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 15, 16, 16, 17, 17, 18, 18, 19, 19, 20,
     20, 21, 21, 22, 22, 23, 23, 23, 23, 24, 24, 24, 24, 25, 25, 25, 25, 26, 26, 26, 26, 27, 27, 27,
@@ -1222,7 +1150,7 @@ pub(super) const JXL_COEFF_FREQ_CONTEXT: [u16; 63] = [
 ];
 
 /// ISO/IEC 18181-1 Section 9.3 remaining-nonzero context mapping for the 63 AC coefficients.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(super) const JXL_COEFF_NUM_NONZERO_CONTEXT: [u16; 63] = [
     0, 31, 62, 62, 93, 93, 93, 93, 123, 123, 123, 123, 152, 152, 152, 152, 152, 152, 152, 152, 180,
     180, 180, 180, 180, 180, 180, 180, 180, 180, 180, 180, 206, 206, 206, 206, 206, 206, 206, 206,
@@ -1231,7 +1159,7 @@ pub(super) const JXL_COEFF_NUM_NONZERO_CONTEXT: [u16; 63] = [
 ];
 
 /// ISO/IEC 18181-1 Section 9.3 default 39-entry `HfBlockContext` map (15 clusters).
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(super) const JXL_DEFAULT_BLOCK_CTX_MAP: [u8; 39] = [
     0, 1, 2, 2, 3, 3, 4, 5, 6, 6, 6, 6, 6, 7, 8, 9, 9, 10, 11, 12, 13, 14, 14, 14, 14, 14, 7, 8, 9,
     9, 10, 11, 12, 13, 14, 14, 14, 14, 14,
@@ -1239,7 +1167,7 @@ pub(super) const JXL_DEFAULT_BLOCK_CTX_MAP: [u8; 39] = [
 
 /// Decodes a `2×2` group of `8×8` VarDCT blocks sharing one context map, ANS histogram,
 /// alias table, and initial 12-bit ANS state across all 4 blocks.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(super) fn decode_iso_jxl_group_coeffs(
     br: &mut LsbBitReader<'_>,
     hf: &IsoJxlHfGlobal,
@@ -1426,7 +1354,7 @@ pub(super) fn decode_iso_jxl_group_coeffs(
 }
 
 /// Applies checked Q8 Chroma-from-Luma (`XfromY` / `BfromY`) scaling to one `8×8` XYB block.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(super) fn apply_iso_jxl_cfl_8x8(
     coeffs: &mut [[i32; 64]; 3],
     x_from_y_q8: i32,
@@ -1454,7 +1382,7 @@ pub(super) fn apply_iso_jxl_cfl_8x8(
 
 /// Applies CfL and `jxl_idct8x8` across a `2×2` grid of `8×8` blocks to reconstruct
 /// a `16×16` XYB image.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(super) fn reconstruct_iso_jxl_16x16_xyb(
     blocks: &mut [[[i32; 64]; 3]; 4],
     x_from_y_q8: i32,
@@ -1506,7 +1434,7 @@ pub(super) fn jxl_mirror(mut offset: isize, len: usize) -> usize {
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(super) fn jxl_apply_gabor_16x16(xyb: &mut [[f32; 256]; 3], weights: [[f32; 2]; 3]) {
     let get_px = |plane: &[f32; 256], x: usize, y: usize| -> f32 {
         plane.get(y * 16 + x).copied().unwrap_or(0.0)
@@ -1563,7 +1491,7 @@ pub(super) fn jxl_apply_gabor_16x16(xyb: &mut [[f32; 256]; 3], weights: [[f32; 2
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(super) fn jxl_epf_step_16x16(
     src: &[[f32; 256]; 3],
     dst: &mut [[f32; 256]; 3],
@@ -1690,7 +1618,7 @@ pub(super) fn jxl_epf_step_16x16(
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(super) fn jxl_apply_epf_16x16(
     xyb: &mut [[f32; 256]; 3],
     epf_sigma: &[f32; 4],
@@ -1751,7 +1679,7 @@ pub(super) fn iso_jxl_xyb_f32_to_rgba8(
     Ok(())
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(super) fn iso_jxl_xyb_to_rgba8(xyb: &[[i32; 256]; 3], dst: &mut [u8]) -> Result<(), DiamError> {
     let mut xyb_f = [[0.0_f32; 256]; 3];
     for p in 0..3usize {
@@ -1789,6 +1717,9 @@ pub(super) fn decode_iso_jxl_vardct_with_alpha(
     };
     let global_scale = br.read_u32_var([11, 11, 12, 16], [1, 2049, 4097, 8193])? as u16;
     let quant_dc = br.read_u32_var([0, 5, 8, 16], [16, 1, 1, 1])? as u16;
+    if global_scale == 0 || quant_dc == 0 {
+        return Err(DiamError::InvalidHeader);
+    }
     if br.read_bits(1)? != 1 {
         return Err(DiamError::UnsupportedFormat);
     }
@@ -2232,8 +2163,58 @@ pub(super) fn jxl_dct_1d(io: &mut [f32], scratch: &mut [f32], forward: bool) {
     }
 }
 
+/// Cache-resident sliding ring buffer of row strips for fused VarDCT `IDCT -> CfL -> Gaborish ->
+/// EPF -> RGB` reconstruction (`#![no_std]`, zero `unsafe`).
+#[cfg(feature = "alloc")]
+#[derive(Debug)]
+pub(crate) struct RingStripBuffer {
+    stride: usize,
+    ring_rows: usize,
+    data: alloc::vec::Vec<f32>,
+}
+
+#[cfg(feature = "alloc")]
+impl RingStripBuffer {
+    /// Allocates a ring buffer holding `ring_rows` rows of `stride` `f32` samples.
+    pub(crate) fn new(stride: usize, ring_rows: usize) -> Result<Self, DiamError> {
+        let len = stride
+            .checked_mul(ring_rows.max(1))
+            .ok_or(DiamError::DecompressionBomb)?;
+        Ok(Self {
+            stride,
+            ring_rows: ring_rows.max(1),
+            data: alloc::vec![0.0_f32; len],
+        })
+    }
+
+    /// Returns a mutable slice for image row `y` mapped modulo `ring_rows`.
+    pub(crate) fn row_mut(&mut self, y: usize) -> Option<&mut [f32]> {
+        let slot = y % self.ring_rows;
+        let start = slot.checked_mul(self.stride)?;
+        let end = start.checked_add(self.stride)?;
+        self.data.get_mut(start..end)
+    }
+
+    /// Returns an immutable slice for image row `y` clamped to `[0, max_y]`.
+    pub(crate) fn row_clamped(&self, y: isize, max_y: usize) -> Option<&[f32]> {
+        let cy = y.clamp(0, max_y as isize) as usize;
+        let slot = cy % self.ring_rows;
+        let start = slot.checked_mul(self.stride)?;
+        let end = start.checked_add(self.stride)?;
+        self.data.get(start..end)
+    }
+}
+
 pub(crate) fn jxl_dct_2d_rect(buf: &mut [f32], w: usize, h: usize, forward: bool) {
     if w == 0 || h == 0 || w > 64 || h > 64 {
+        return;
+    }
+    if !forward
+        && w == 8
+        && h == 8
+        && let Ok(arr) = <&mut [f32; 64]>::try_from(&mut *buf)
+    {
+        super::simd::idct8x8_simd(arr);
         return;
     }
     let mut row = [0.0_f32; 64];
@@ -2241,7 +2222,17 @@ pub(crate) fn jxl_dct_2d_rect(buf: &mut [f32], w: usize, h: usize, forward: bool
     if w > 1 {
         for y in 0..h {
             if let (Some(r), Some(sc)) = (buf.get_mut(y * w..y * w + w), scratch.get_mut(..w)) {
-                jxl_dct_1d(r, sc, forward);
+                if !forward && w == 16 {
+                    if let Ok(arr) = <[f32; 16]>::try_from(&*r) {
+                        r.copy_from_slice(&super::simd::idct16_row8(arr));
+                    }
+                } else if !forward && w == 32 {
+                    if let Ok(arr) = <[f32; 32]>::try_from(&*r) {
+                        r.copy_from_slice(&super::simd::idct32_row8(arr));
+                    }
+                } else {
+                    jxl_dct_1d(r, sc, forward);
+                }
             }
         }
     }
@@ -2253,7 +2244,17 @@ pub(crate) fn jxl_dct_2d_rect(buf: &mut [f32], w: usize, h: usize, forward: bool
                 }
             }
             if let (Some(r), Some(sc)) = (row.get_mut(..h), scratch.get_mut(..h)) {
-                jxl_dct_1d(r, sc, forward);
+                if !forward && h == 16 {
+                    if let Ok(arr) = <[f32; 16]>::try_from(&*r) {
+                        r.copy_from_slice(&super::simd::idct16_row8(arr));
+                    }
+                } else if !forward && h == 32 {
+                    if let Ok(arr) = <[f32; 32]>::try_from(&*r) {
+                        r.copy_from_slice(&super::simd::idct32_row8(arr));
+                    }
+                } else {
+                    jxl_dct_1d(r, sc, forward);
+                }
             }
             for y in 0..h {
                 if let Some(d) = buf.get_mut(y * w + x) {
@@ -3332,41 +3333,58 @@ pub(super) fn jxl_apply_gabor_slice(
     hi: usize,
     weights: [[f32; 2]; 3],
 ) {
-    let mut tmp = alloc::vec![0.0_f32; pw * hi];
+    if wi == 0 || hi == 0 {
+        return;
+    }
+    let Ok(mut ring) = RingStripBuffer::new(wi, 3) else {
+        return;
+    };
     for p in 0..3usize {
         let w = weights.get(p).copied().unwrap_or([0.0, 0.0]);
         let norm = 1.0_f32 / (1.0_f32 + 4.0_f32 * (w[0] + w[1]));
-        let Some(plane) = xyb.get(p) else {
+        let Some(plane) = xyb.get_mut(p) else {
             continue;
         };
         for y in 0..hi {
             let ym = jxl_mirror(y as isize - 1, hi);
             let yp = jxl_mirror(y as isize + 1, hi);
-            for x in 0..wi {
-                let xm = jxl_mirror(x as isize - 1, wi);
-                let xp = jxl_mirror(x as isize + 1, wi);
-                let c = plane.get(y * pw + x).copied().unwrap_or(0.0);
-                let cross = plane.get(ym * pw + x).copied().unwrap_or(0.0)
-                    + plane.get(yp * pw + x).copied().unwrap_or(0.0)
-                    + plane.get(y * pw + xm).copied().unwrap_or(0.0)
-                    + plane.get(y * pw + xp).copied().unwrap_or(0.0);
-                let diag = plane.get(ym * pw + xm).copied().unwrap_or(0.0)
-                    + plane.get(ym * pw + xp).copied().unwrap_or(0.0)
-                    + plane.get(yp * pw + xm).copied().unwrap_or(0.0)
-                    + plane.get(yp * pw + xp).copied().unwrap_or(0.0);
-                if let Some(d) = tmp.get_mut(y * pw + x) {
-                    *d = (c + w[0] * cross + w[1] * diag) * norm;
+            if let Some(out_row) = ring.row_mut(y) {
+                for x in 0..wi {
+                    let xm = jxl_mirror(x as isize - 1, wi);
+                    let xp = jxl_mirror(x as isize + 1, wi);
+                    let c = plane.get(y * pw + x).copied().unwrap_or(0.0);
+                    let cross = plane.get(ym * pw + x).copied().unwrap_or(0.0)
+                        + plane.get(yp * pw + x).copied().unwrap_or(0.0)
+                        + plane.get(y * pw + xm).copied().unwrap_or(0.0)
+                        + plane.get(y * pw + xp).copied().unwrap_or(0.0);
+                    let diag = plane.get(ym * pw + xm).copied().unwrap_or(0.0)
+                        + plane.get(ym * pw + xp).copied().unwrap_or(0.0)
+                        + plane.get(yp * pw + xm).copied().unwrap_or(0.0)
+                        + plane.get(yp * pw + xp).copied().unwrap_or(0.0);
+                    if let Some(d) = out_row.get_mut(x) {
+                        *d = (c + w[0] * cross + w[1] * diag) * norm;
+                    }
+                }
+            }
+            if y >= 2 {
+                let commit_y = y - 2;
+                let start = commit_y * pw;
+                if let (Some(dst), Some(src)) = (
+                    plane.get_mut(start..start + wi),
+                    ring.row_clamped(commit_y as isize, hi.saturating_sub(1)),
+                ) {
+                    dst.copy_from_slice(src);
                 }
             }
         }
-        if let Some(dst) = xyb.get_mut(p) {
-            for y in 0..hi {
-                let start = y * pw;
-                if let (Some(d), Some(s)) =
-                    (dst.get_mut(start..start + wi), tmp.get(start..start + wi))
-                {
-                    d.copy_from_slice(s);
-                }
+        let tail_start = hi.saturating_sub(2);
+        for commit_y in tail_start..hi {
+            let start = commit_y * pw;
+            if let (Some(dst), Some(src)) = (
+                plane.get_mut(start..start + wi),
+                ring.row_clamped(commit_y as isize, hi.saturating_sub(1)),
+            ) {
+                dst.copy_from_slice(src);
             }
         }
     }
@@ -3432,7 +3450,32 @@ pub(super) fn jxl_apply_epf_slice(
         };
         for y in 0..hi {
             let is_y_border = (y + 1) & 0b110 == 0;
+            let use_simd_row = y >= 3 && y + 3 < hi && wi >= 14;
+            if use_simd_row
+                && let [src0, src1, src2] = xyb
+                && let [dst0, dst1, dst2] = &mut out
+            {
+                crate::jxl::simd::epf_step_row(
+                    &[src0.as_slice(), src1.as_slice(), src2.as_slice()],
+                    pw,
+                    y,
+                    3,
+                    wi - 3,
+                    bw,
+                    epf_sigma,
+                    fh.epf_channel_scale,
+                    kernel_offsets,
+                    dist_offsets,
+                    NEG_INV_SIGMA_SCALE,
+                    step_multiplier,
+                    fh.epf_sigma_border_sad_mul,
+                    &mut [dst0.as_mut_slice(), dst1.as_mut_slice(), dst2.as_mut_slice()],
+                );
+            }
             for x in 0..wi {
+                if use_simd_row && (3..(wi - 3)).contains(&x) {
+                    continue;
+                }
                 let bi = (y / 8) * bw + (x / 8);
                 let sigma_val = epf_sigma.get(bi).copied().unwrap_or(0.0);
                 let base_idx = y * pw + x;
@@ -3973,8 +4016,16 @@ pub(super) fn decode_iso_jxl_vardct_general(
         1.0_f32,
         jxl_powi_0_8(i32::from(fh.b_qm_scale) - 2),
     ];
-    let kx_hf = lf.ytox + (x_from_y as f32 / lf.colour_factor.max(1) as f32);
-    let kb_hf = lf.ytob + (b_from_y as f32 / lf.colour_factor.max(1) as f32);
+    let kx_hf = if fh.do_ycbcr {
+        0.0
+    } else {
+        lf.ytox + (x_from_y as f32 / lf.colour_factor.max(1) as f32)
+    };
+    let kb_hf = if fh.do_ycbcr {
+        0.0
+    } else {
+        lf.ytob + (b_from_y as f32 / lf.colour_factor.max(1) as f32)
+    };
     let mut ac_order = [(0u16, 0u16); 1024];
     let mut block_c = [[0.0_f32; 1024]; 3];
     let mut dm_buf = [1.0_f32; 1024];
@@ -4172,13 +4223,18 @@ pub(super) fn decode_iso_jxl_vardct_general(
         }
         jxl_apply_epf_grid(&mut xyb_f, pw, ph, bw, &epf_sigma, fh);
     }
-    iso_jxl_xyb_f32_to_rgba8_crop(&xyb_f, pw, wi, hi, dst_rgba)?;
+    if fh.do_ycbcr {
+        jxl_ycbcr_f32_to_rgba8_crop(&xyb_f, pw, wi, hi, fh.jpeg_upsampling, dst_rgba)?;
+    } else {
+        iso_jxl_xyb_f32_to_rgba8_crop(&xyb_f, pw, wi, hi, dst_rgba)?;
+    }
     Ok((width, height))
 }
 
 #[cfg(feature = "alloc")]
 #[allow(clippy::too_many_arguments, clippy::large_unopt_stack_frames)]
-pub(super) fn decode_iso_jxl_vardct_multigroup(
+#[cfg(feature = "alloc")]
+pub(super) fn decode_iso_jxl_vardct_multigroup<R: super::JxlParallelRunner + ?Sized>(
     toc: &IsoJxlToc,
     fh_slice: &[u8],
     width: u32,
@@ -4187,6 +4243,7 @@ pub(super) fn decode_iso_jxl_vardct_multigroup(
     fh: &IsoJxlFrameHeader,
     group_dim: u32,
     dst_rgba: &mut [u8],
+    runner: &R,
 ) -> Result<(u32, u32), DiamError> {
     let wi = width as usize;
     let hi = height as usize;
@@ -4221,6 +4278,9 @@ pub(super) fn decode_iso_jxl_vardct_multigroup(
     };
     let global_scale = lf_br.read_u32_var([11, 11, 12, 16], [1, 2049, 4097, 8193])? as u16;
     let quant_dc = lf_br.read_u32_var([0, 5, 8, 16], [16, 1, 1, 1])? as u16;
+    if global_scale == 0 || quant_dc == 0 {
+        return Err(DiamError::InvalidHeader);
+    }
     let bcm = IsoJxlBlockContextMap::parse(&mut lf_br)?;
     let all_default_corr = lf_br.read_bits(1)? == 1;
     let (colour_factor, ytox, ytob, x_factor_lf, b_factor_lf) = if !all_default_corr {
@@ -4649,19 +4709,28 @@ pub(super) fn decode_iso_jxl_vardct_multigroup(
         1.0_f32,
         jxl_powi_0_8(i32::from(fh.b_qm_scale) - 2),
     ];
+    type DecodedVarDctGroup = (usize, usize, usize, usize, [alloc::vec::Vec<f32>; 3]);
     let num_groups_x = wi.div_ceil(gdim);
     let g_bw = gdim / 8;
-    let mut ac_order = [(0u16, 0u16); 1024];
-    let mut block_c = [[0.0_f32; 1024]; 3];
-    let mut dm_buf = [1.0_f32; 1024];
 
-    for group in 0..toc.num_groups {
+    let decode_one_group = |group: usize| -> Result<DecodedVarDctGroup, DiamError> {
         let gx = group % num_groups_x;
         let gy = group / num_groups_x;
         let gbx0 = gx * g_bw;
         let gby0 = gy * g_bw;
         let gbx1 = (gbx0 + g_bw).min(bw);
         let gby1 = (gby0 + g_bw).min(bh);
+        let gpw = (gbx1 - gbx0) * 8;
+        let gph = (gby1 - gby0) * 8;
+        let mut g_xyb = [
+            alloc::vec![0.0_f32; gpw * gph],
+            alloc::vec![0.0_f32; gpw * gph],
+            alloc::vec![0.0_f32; gpw * gph],
+        ];
+        let mut hf_passes_local = hf_passes.clone();
+        let mut ac_order = [(0u16, 0u16); 1024];
+        let mut block_c = [[0.0_f32; 1024]; 3];
+        let mut dm_buf = [1.0_f32; 1024];
         let group_vbs: alloc::vec::Vec<IsoVarblockEntry> = varblocks
             .iter()
             .copied()
@@ -4671,7 +4740,8 @@ pub(super) fn decode_iso_jxl_vardct_multigroup(
         let mut group_coeffs = alloc::vec![[0.0_f32; 1024]; group_vbs.len() * 3];
         let lg_bw = gbx1 - gbx0;
         for pass in 0..toc.num_passes {
-            let (coeff_orders, hf_dec) = hf_passes.get_mut(pass).ok_or(DiamError::InvalidHeader)?;
+            let (coeff_orders, hf_dec) =
+                hf_passes_local.get_mut(pass).ok_or(DiamError::InvalidHeader)?;
             let mut pg_br = LsbBitReader::new(toc.pass_group(fh_slice, pass, group)?);
             let preset_idx = if num_hf_presets > 1 {
                 let bits = (num_hf_presets - 1).next_power_of_two().trailing_zeros() as usize;
@@ -4881,8 +4951,16 @@ pub(super) fn decode_iso_jxl_vardct_multigroup(
             let cfl_idx = (vb.by / 8) * cfl_w + (vb.bx / 8);
             let xfy = x_from_y_grid.get(cfl_idx).copied().unwrap_or(0);
             let bfy = b_from_y_grid.get(cfl_idx).copied().unwrap_or(0);
-            let kx_hf = ytox + (xfy as f32 / colour_factor.max(1) as f32);
-            let kb_hf = ytob + (bfy as f32 / colour_factor.max(1) as f32);
+            let kx_hf = if fh.do_ycbcr {
+                0.0
+            } else {
+                ytox + (xfy as f32 / colour_factor.max(1) as f32)
+            };
+            let kb_hf = if fh.do_ycbcr {
+                0.0
+            } else {
+                ytob + (bfy as f32 / colour_factor.max(1) as f32)
+            };
             for c in 0..3usize {
                 if let (Some(dst), Some(src)) = (
                     block_c.get_mut(c).and_then(|s| s.get_mut(..total)),
@@ -4955,15 +5033,42 @@ pub(super) fn decode_iso_jxl_vardct_multigroup(
                             .and_then(|c| c.get(py * vw + px))
                             .copied()
                             .unwrap_or(0.0);
-                        let gx_p = vb.bx * 8 + px;
-                        let gy_p = vb.by * 8 + py;
-                        if let Some(dst) = xyb_f
+                        let lx_p = (vb.bx - gbx0) * 8 + px;
+                        let ly_p = (vb.by - gby0) * 8 + py;
+                        if let Some(dst) = g_xyb
                             .get_mut(plane)
-                            .and_then(|g| g.get_mut(gy_p * pw + gx_p))
+                            .and_then(|g| g.get_mut(ly_p * gpw + lx_p))
                         {
                             *dst = val;
                         }
                     }
+                }
+            }
+        }
+        Ok((gbx0 * 8, gby0 * 8, gpw, gph, g_xyb))
+    };
+
+    let group_results: alloc::vec::Vec<Result<DecodedVarDctGroup, DiamError>> =
+        if toc.num_groups > 1 {
+        runner.run_map(toc.num_groups, &decode_one_group)
+    } else {
+        alloc::vec![decode_one_group(0)]
+    };
+
+    for res in group_results {
+        let (x0, y0, gpw, gph, g_xyb) = res?;
+        for plane in 0..3usize {
+            let (Some(src_p), Some(dst_p)) = (g_xyb.get(plane), xyb_f.get_mut(plane)) else {
+                continue;
+            };
+            for ly in 0..gph {
+                let s_off = ly * gpw;
+                let d_off = (y0 + ly) * pw + x0;
+                if let (Some(src_row), Some(dst_row)) = (
+                    src_p.get(s_off..s_off + gpw),
+                    dst_p.get_mut(d_off..d_off + gpw),
+                ) {
+                    dst_row.copy_from_slice(src_row);
                 }
             }
         }
@@ -5005,30 +5110,129 @@ pub(super) fn decode_iso_jxl_vardct_multigroup(
         jxl_apply_noise_xyb(&mut planes, pw, wi, hi, &noise, 0, ytox, ytob, 0.5, 0.5);
     }
 
-    // 6. XYB -> sRGB RGBA8
-    for y in 0..hi {
-        for x in 0..wi {
-            let si = y * pw + x;
-            let xv = xyb_f
-                .first()
-                .and_then(|g| g.get(si))
-                .copied()
-                .unwrap_or(0.0);
-            let yv = xyb_f.get(1).and_then(|g| g.get(si)).copied().unwrap_or(0.0);
-            let bv = xyb_f.get(2).and_then(|g| g.get(si)).copied().unwrap_or(0.0);
-            let [r, g, b, _] = jxl_xyb_to_srgb_rgba(xv, yv, bv);
-            let off = (y * wi + x) * 4;
-            if let Some(out) = dst_rgba.get_mut(off..off + 4)
-                && let [o0, o1, o2, o3] = out
-            {
-                *o0 = r;
-                *o1 = g;
-                *o2 = b;
-                *o3 = 255;
+    // 6. YCbCr or XYB -> sRGB RGBA8
+    if fh.do_ycbcr {
+        jxl_ycbcr_f32_to_rgba8_crop(&xyb_f, pw, wi, hi, fh.jpeg_upsampling, dst_rgba)?;
+    } else {
+        for y in 0..hi {
+            let row_start = y * pw;
+            let row_end = row_start + wi;
+            let dst_start = y * wi * 4;
+            let dst_end = dst_start + wi * 4;
+            if let (Some(rx), Some(ry), Some(rb), Some(dst_row)) = (
+                xyb_f.first().and_then(|g| g.get(row_start..row_end)),
+                xyb_f.get(1).and_then(|g| g.get(row_start..row_end)),
+                xyb_f.get(2).and_then(|g| g.get(row_start..row_end)),
+                dst_rgba.get_mut(dst_start..dst_end),
+            ) {
+                crate::jxl::simd::xyb_to_srgb_rgba8_row(rx, ry, rb, dst_row);
             }
         }
     }
     Ok((width, height))
+}
+
+/// Converts a single ISO/IEC 18181-1 VarDCT `YCbCr` sample `(Cb, Y, Cr)` to sRGB `RGBA8`.
+///
+/// Channel order in VarDCT `YCbCr` is `[Cb, Y, Cr]`, level-shifted by `+128.0` after inverse DCT.
+/// Non-finite inputs are sanitized to `0.0`.
+#[must_use]
+pub(super) fn jxl_ycbcr_to_srgb_rgba(cb: f32, y: f32, cr: f32) -> [u8; 4] {
+    let cb = if cb.is_finite() { cb } else { 0.0 };
+    let y = if y.is_finite() { y + 128.0 } else { 128.0 };
+    let cr = if cr.is_finite() { cr } else { 0.0 };
+    let r = (y + 1.402_f32 * cr).clamp(0.0, 255.0);
+    let g = (y - 0.344_136_f32 * cb - 0.714_136_f32 * cr).clamp(0.0, 255.0);
+    let b = (y + 1.772_f32 * cb).clamp(0.0, 255.0);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    [(r + 0.5) as u8, (g + 0.5) as u8, (b + 0.5) as u8, 255]
+}
+
+/// Upsamples a subsampled `YCbCr` plane into `out` (`width * height`) according to
+/// ISO/IEC 18181-1 `jpeg_upsampling` mode (`0`=none, `1`=4:2:0, `2`=4:2:2, `3`=4:4:0).
+#[cfg(test)]
+pub(super) fn jxl_upsample_ycbcr_plane(
+    plane: &[f32],
+    stride: usize,
+    width: usize,
+    height: usize,
+    mode: u8,
+    out: &mut [f32],
+) {
+    let sub_w = if mode == 1 || mode == 2 {
+        width.div_ceil(2)
+    } else {
+        width
+    };
+    let sub_h = if mode == 1 || mode == 3 {
+        height.div_ceil(2)
+    } else {
+        height
+    };
+    let max_x = sub_w.saturating_sub(1);
+    let max_y = sub_h.saturating_sub(1);
+    for y in 0..height {
+        let sy = if mode == 1 || mode == 3 { y / 2 } else { y }.min(max_y);
+        for x in 0..width {
+            let sx = if mode == 1 || mode == 2 { x / 2 } else { x }.min(max_x);
+            let v = plane
+                .get(sy.saturating_mul(stride).saturating_add(sx))
+                .copied()
+                .unwrap_or(0.0);
+            if let Some(d) = out.get_mut(y.saturating_mul(width).saturating_add(x)) {
+                *d = if v.is_finite() { v } else { 0.0 };
+            }
+        }
+    }
+}
+
+/// Converts planar `YCbCr` (`[Cb, Y, Cr]`) float planes into cropped `RGBA8` output,
+/// applying `jpeg_upsampling` coordinate mapping without extra heap allocation.
+fn jxl_ycbcr_f32_to_rgba8_crop<P: AsRef<[f32]>>(
+    planes: &[P; 3],
+    stride: usize,
+    width: usize,
+    height: usize,
+    jpeg_upsampling: [u8; 3],
+    dst_rgba: &mut [u8],
+) -> Result<(), DiamError> {
+    let sample = |ch: usize, x: usize, y: usize| -> f32 {
+        let mode = jpeg_upsampling.get(ch).copied().unwrap_or(0);
+        let sub_w = if mode == 1 || mode == 2 {
+            width.div_ceil(2)
+        } else {
+            width
+        };
+        let sub_h = if mode == 1 || mode == 3 {
+            height.div_ceil(2)
+        } else {
+            height
+        };
+        let sx = if mode == 1 || mode == 2 { x / 2 } else { x }.min(sub_w.saturating_sub(1));
+        let sy = if mode == 1 || mode == 3 { y / 2 } else { y }.min(sub_h.saturating_sub(1));
+        planes
+            .get(ch)
+            .and_then(|p| p.as_ref().get(sy.saturating_mul(stride).saturating_add(sx)))
+            .copied()
+            .unwrap_or(0.0)
+    };
+    let required = width
+        .checked_mul(height)
+        .and_then(|v| v.checked_mul(4))
+        .ok_or(DiamError::InvalidHeader)?;
+    if dst_rgba.len() < required {
+        return Err(DiamError::OutputBufferTooSmall);
+    }
+    for y in 0..height {
+        for x in 0..width {
+            let rgba = jxl_ycbcr_to_srgb_rgba(sample(0, x, y), sample(1, x, y), sample(2, x, y));
+            let off = (y * width + x) * 4;
+            if let Some(out) = dst_rgba.get_mut(off..off + 4) {
+                out.copy_from_slice(&rgba);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Parsed ISO/IEC 18181-1 Clause 10.4 / Annex I procedural noise parameters.
@@ -5041,7 +5245,7 @@ pub struct IsoJxlNoiseParams {
 }
 
 /// Parses 8 × `u(10)` noise LUT entries from `LfGlobal` (Clause 10.4).
-#[allow(dead_code)]
+#[cfg(any(feature = "alloc", test))]
 pub(super) fn parse_iso_jxl_noise_params(
     br: &mut LsbBitReader<'_>,
 ) -> Result<IsoJxlNoiseParams, DiamError> {

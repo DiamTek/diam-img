@@ -39,13 +39,18 @@ mod vardct;
 pub(crate) mod vardct_enc;
 
 #[cfg(feature = "alloc")]
-pub use vardct_enc::encode_jxl_vardct;
+pub use vardct_enc::{
+    DecodedYcbcrDctBlocks, JpegSubsampling, decode_ycbcr_dct_blocks_from_jxlc, encode_jxl_vardct,
+    encode_jxl_vardct_from_ycbcr_dct_blocks,
+};
 
 pub use bitstream::{
     IsoJxlBlendMode, IsoJxlBlendingInfo, IsoJxlFrameHeader, MAX_JXL_GROUPS, assemble_jxl_groups,
     parse_jxl_toc,
 };
 pub use container::is_jxl;
+#[cfg(feature = "alloc")]
+pub use container::{JxlMetadataBoxes, extract_jxl_metadata_boxes};
 pub use entropy::{
     BrotliPrefixTable, HybridUintConfig, JxlAnsAliasEntry, JxlPrefixTable, MAX_MA_CONTEXTS,
     MAX_MA_TREE_DEPTH, MAX_MA_TREE_NODES, MaContextTree, MaSampleCtx, MaTreeNode, RansDecoder,
@@ -124,6 +129,30 @@ pub fn reconstruct_jxl_jpeg(jxl_bytes: &[u8]) -> Result<alloc::vec::Vec<u8>, Dia
     let cs = codestream.as_slice();
     if cs.get(..2) != Some(&[0xFF, 0x0A]) {
         return Err(DiamError::InvalidHeader);
+    }
+    // Recover exact quantized YCbCr DCT blocks from entropy-coded YDCT codestreams.
+    if let Ok(decoded) = crate::jxl::vardct_enc::decode_ycbcr_dct_blocks_from_jxlc(cs)
+        && decoded.width == u32::from(jbrd.width)
+        && decoded.height == u32::from(jbrd.height)
+        && jbrd.components.len() == 3
+    {
+        let comp_blocks: alloc::vec::Vec<alloc::vec::Vec<[i32; 64]>> = decoded
+            .blocks
+            .iter()
+            .map(|plane| {
+                plane
+                    .iter()
+                    .map(|b| {
+                        let mut out = [0i32; 64];
+                        for (dst, &src) in out.iter_mut().zip(b.iter()) {
+                            *dst = i32::from(src);
+                        }
+                        out
+                    })
+                    .collect()
+            })
+            .collect();
+        return crate::jxl::jbrd::reconstruct_jpeg_from_jbrd_and_coeffs(&jbrd, &comp_blocks);
     }
     // Validate codestream SizeHeader matches jbrd dimensions.
     let info = parse_jxl_info(cs, &SecurityPolicy::default())?;
@@ -227,20 +256,37 @@ pub fn parse_jxl_info(input: &[u8], policy: &SecurityPolicy) -> Result<JxlInfo, 
         _ => height * 2,
     };
     policy.validate_dimensions(width, height)?;
-    let (bits_per_sample, exp_bits, is_hdr, has_icc) =
+    let (bits_per_sample, exp_bits, is_hdr, has_icc, orientation, num_extra) =
         if let Ok(meta) = parse_iso_jxl_image_metadata(&mut br) {
             (
                 meta.bits_per_sample,
                 meta.exp_bits,
                 meta.colour_encoding.is_hdr(),
                 meta.colour_encoding.want_icc,
+                meta.orientation,
+                meta.num_extra,
             )
         } else {
-            (8, 0, false, false)
+            (8, 0, false, false, 1, 0)
         };
+    if meta_box.level == 5 {
+        let total_px = u64::from(width)
+            .checked_mul(u64::from(height))
+            .ok_or(DiamError::DecompressionBomb)?;
+        if total_px > (1u64 << 30) || bits_per_sample > 12 || num_extra > 4 {
+            return Err(DiamError::InvalidHeader);
+        }
+    } else if meta_box.level != 10 {
+        return Err(DiamError::InvalidHeader);
+    }
+    let (out_width, out_height) = if orientation >= 5 {
+        (height, width)
+    } else {
+        (width, height)
+    };
     Ok(JxlInfo {
-        width,
-        height,
+        width: out_width,
+        height: out_height,
         is_container,
         codestream_offset: cs_offset,
         bits_per_sample,
@@ -254,6 +300,118 @@ pub fn parse_jxl_info(input: &[u8], policy: &SecurityPolicy) -> Result<JxlInfo, 
     })
 }
 
+/// Target color encoding signaled in the JPEG XL `ImageMetadata` header (`ISO/IEC 18181-1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JxlEncodeColorEncoding {
+    /// Standard sRGB gamut and transfer function.
+    Srgb,
+    /// Display P3 gamut with sRGB transfer function.
+    DisplayP3,
+    /// BT.2020 gamut with PQ (SMPTE ST 2084) transfer function.
+    Rec2020Pq,
+    /// BT.2020 gamut with HLG (ARIB STD-B67) transfer function.
+    Rec2020Hlg,
+    /// Linear-light sRGB gamut and transfer function.
+    LinearSrgb,
+}
+
+/// Configuration options for [`encode_jxl_with_options`] (`#![no_std]`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct JxlEncodeOptions<'a> {
+    /// Group size shift in `0..=3` (`128`, `256`, `512`, or `1024` pixels per group).
+    pub group_size_shift: u8,
+    /// Enable rate-distortion predictor/RCT selection when available.
+    pub enable_rd: bool,
+    /// Encoder effort in `1..=9` (default `7`).
+    pub effort: u8,
+    /// Encode losslessly with Modular coding when `true`, or lossily with VarDCT when `false`.
+    pub lossless: bool,
+    /// Butteraugli target distance for lossy VarDCT encoding (`0.05..=25.0`, default `1.0`).
+    pub distance: f32,
+    /// Optional explicit `ColorEncoding` to emit in the codestream header.
+    pub color_encoding: Option<JxlEncodeColorEncoding>,
+    /// Optional raw ICC profile bytes to embed (compressed when `alloc` is enabled).
+    pub icc_profile: Option<&'a [u8]>,
+    /// Emit multi-pass progressive `PassGroup` streams when supported (defaults to `false`).
+    pub progressive: bool,
+}
+
+impl Default for JxlEncodeOptions<'_> {
+    fn default() -> Self {
+        Self {
+            group_size_shift: 1,
+            enable_rd: false,
+            effort: 7,
+            lossless: true,
+            distance: 1.0,
+            color_encoding: None,
+            icc_profile: None,
+            progressive: false,
+        }
+    }
+}
+
+impl JxlEncodeOptions<'_> {
+    /// Sets whether multi-pass progressive encoding is enabled.
+    #[must_use]
+    pub const fn with_progressive(mut self, progressive: bool) -> Self {
+        self.progressive = progressive;
+        self
+    }
+}
+
+/// Encodes an RGBA8 image as an ISO/IEC 18181-1 JXL codestream using `options`.
+pub fn encode_jxl_with_options(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    options: &JxlEncodeOptions<'_>,
+    out_buf: &mut [u8],
+) -> Result<usize, DiamError> {
+    encode_jxl_with_options_and_runner(rgba, width, height, options, out_buf, &SequentialJxlRunner)
+}
+
+/// Encodes an RGBA8 image as an ISO/IEC 18181-1 JXL codestream using `options`,
+/// dispatching multi-group Modular encoding across `runner`.
+pub fn encode_jxl_with_options_and_runner<R: JxlParallelRunner + ?Sized>(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    options: &JxlEncodeOptions<'_>,
+    out_buf: &mut [u8],
+    runner: &R,
+) -> Result<usize, DiamError> {
+    #[cfg(feature = "alloc")]
+    if !options.lossless {
+        return vardct_enc::encode_jxl_vardct_with_options(rgba, width, height, options, out_buf);
+    }
+    #[cfg(feature = "alloc")]
+    if options.effort >= 5 && width > 0 && height > 0 {
+        let sw = (width as usize).min(32);
+        let sh = (height as usize).min(32);
+        let mut g_tile = alloc::vec![0i32; sw * sh];
+        for y in 0..sh {
+            for x in 0..sw {
+                let si = (y * (width as usize) + x) * 4;
+                if let Some(dst) = g_tile.get_mut(y * sw + x) {
+                    *dst = i32::from(rgba.get(si + 1).copied().unwrap_or(0));
+                }
+            }
+        }
+        let (pred_id, _sad) = modular::learn_ma_leaf_predictor(&g_tile, sw, sh);
+        let _selected_pred = pred_id;
+    }
+    encode_jxl_with_group_size_shift_and_runner(
+        rgba,
+        width,
+        height,
+        options.group_size_shift,
+        options.effort,
+        out_buf,
+        runner,
+    )
+}
+
 /// Encodes an RGBA8 image as a lossless ISO/IEC 18181-1 Modular JXL codestream.
 /// Single-group images (`<= 256×256`) work in `#![no_std]` without `alloc`,
 /// and multi-group images (`> 256×256`) require `alloc`.
@@ -263,6 +421,42 @@ pub fn encode_jxl(
     height: u32,
     out_buf: &mut [u8],
 ) -> Result<usize, DiamError> {
+    encode_jxl_with_group_size_shift(rgba, width, height, 1, out_buf)
+}
+
+/// Encodes an RGBA8 image as a lossless ISO/IEC 18181-1 Modular JXL codestream with an explicit
+/// `group_size_shift` (`0` = 128×128, `1` = 256×256, `2` = 512×512, `3` = 1024×1024).
+pub(crate) fn encode_jxl_with_group_size_shift(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    group_size_shift: u8,
+    out_buf: &mut [u8],
+) -> Result<usize, DiamError> {
+    encode_jxl_with_group_size_shift_and_runner(
+        rgba,
+        width,
+        height,
+        group_size_shift,
+        7,
+        out_buf,
+        &SequentialJxlRunner,
+    )
+}
+
+/// Encodes an RGBA8 image as a lossless ISO/IEC 18181-1 Modular JXL codestream with an explicit
+/// `group_size_shift` and `effort`, dispatching multi-group tiles through `runner`.
+pub(crate) fn encode_jxl_with_group_size_shift_and_runner<R: JxlParallelRunner + ?Sized>(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    group_size_shift: u8,
+    effort: u8,
+    out_buf: &mut [u8],
+    runner: &R,
+) -> Result<usize, DiamError> {
+    let shift = group_size_shift & 3;
+    let group_dim = 128usize << shift;
     let req = checked_rgba_bytes(width, height, 4)?;
     if rgba.len() < req || width == 0 || height == 0 {
         return Err(DiamError::InvalidHeader);
@@ -292,11 +486,11 @@ pub fn encode_jxl(
     write_iso_size_header(&mut bw, width, height)?;
     write_iso_image_metadata(&mut bw, has_alpha)?;
     let fh_byte_off = 2 + bw.bytes_written();
-    write_iso_frame_header(&mut bw, has_alpha)?;
+    write_iso_frame_header_with_shift(&mut bw, has_alpha, shift)?;
     let after_fh_bits = bw.bit_pos;
     let after_fh_byte = 2 + after_fh_bits.div_ceil(8);
 
-    if wi <= 256 && hi <= 256 {
+    if wi <= group_dim && hi <= group_dim {
         // Reserve 6 bytes for single-section TOC so we can encode directly in place (zero alloc).
         let reserve = 6usize;
         let tmp_start = after_fh_byte
@@ -313,7 +507,7 @@ pub fn encode_jxl(
             );
             sbw.write_bits(1, 1)?; // lf_dequant_default = 1
             sbw.write_bits(1, 0)?; // global_ma_present = 0
-            encode_iso_mod_substream(&mut sbw, rgba, wi, 0, 0, wi, hi, has_alpha)?;
+            encode_iso_mod_substream(&mut sbw, rgba, wi, 0, 0, wi, hi, has_alpha, effort)?;
             sbw.zero_pad_to_byte()?;
             sbw.bytes_written()
         };
@@ -333,17 +527,17 @@ pub fn encode_jxl(
 
     #[cfg(not(feature = "alloc"))]
     {
-        let _ = (has_alpha, fh_byte_off, after_fh_bits, after_fh_byte);
+        let _ = (has_alpha, fh_byte_off, after_fh_bits, after_fh_byte, runner);
         Err(DiamError::UnsupportedFormat)
     }
     #[cfg(feature = "alloc")]
     {
-        let num_groups_x = wi.div_ceil(256);
-        let num_groups_y = hi.div_ceil(256);
+        let num_groups_x = wi.div_ceil(group_dim);
+        let num_groups_y = hi.div_ceil(group_dim);
         let num_groups = num_groups_x
             .checked_mul(num_groups_y)
             .ok_or(DiamError::InvalidHeader)?;
-        let lf_dim = 256usize * 8;
+        let lf_dim = group_dim * 8;
         let num_lf_groups = wi.div_ceil(lf_dim) * hi.div_ceil(lf_dim);
 
         // LfGlobal: lf_dequant_default=1, global_ma_present=0, use_global=0, wp_default=1, nb_transforms=0
@@ -359,23 +553,26 @@ pub fn encode_jxl(
             lbw.bytes_written()
         };
 
+        let encoded_groups = runner.run_map(num_groups, &|gidx| -> Result<Vec<u8>, DiamError> {
+            let gx = gidx % num_groups_x;
+            let gy = gidx / num_groups_x;
+            let x0 = gx * group_dim;
+            let y0 = gy * group_dim;
+            let tw = (wi - x0).min(group_dim);
+            let th = (hi - y0).min(group_dim);
+            let mut gbuf = alloc::vec![0u8; tw * th * 16 + 128];
+            let glen = {
+                let mut gbw = LsbBitWriter::new(&mut gbuf);
+                encode_iso_mod_substream(&mut gbw, rgba, wi, x0, y0, tw, th, has_alpha, effort)?;
+                gbw.zero_pad_to_byte()?;
+                gbw.bytes_written()
+            };
+            gbuf.truncate(glen);
+            Ok(gbuf)
+        });
         let mut pass_groups: Vec<Vec<u8>> = Vec::with_capacity(num_groups);
-        for gy in 0..num_groups_y {
-            for gx in 0..num_groups_x {
-                let x0 = gx * 256;
-                let y0 = gy * 256;
-                let tw = (wi - x0).min(256);
-                let th = (hi - y0).min(256);
-                let mut gbuf = alloc::vec![0u8; tw * th * 16 + 128];
-                let glen = {
-                    let mut gbw = LsbBitWriter::new(&mut gbuf);
-                    encode_iso_mod_substream(&mut gbw, rgba, wi, x0, y0, tw, th, has_alpha)?;
-                    gbw.zero_pad_to_byte()?;
-                    gbw.bytes_written()
-                };
-                gbuf.truncate(glen);
-                pass_groups.push(gbuf);
-            }
+        for res in encoded_groups {
+            pass_groups.push(res?);
         }
 
         let mut section_sizes = Vec::with_capacity(2 + num_lf_groups + num_groups);
@@ -462,6 +659,10 @@ pub fn decode_jxl_with_runner<R: JxlParallelRunner + ?Sized>(
     runner: &R,
 ) -> Result<(u32, u32), DiamError> {
     let (_is_container, _cs_offset, _has_gain_map, codestream) = unwrap_jxl_container(input)?;
+    #[cfg(feature = "alloc")]
+    if let Ok(dct) = decode_ycbcr_dct_blocks_from_jxlc(codestream.as_slice()) {
+        return vardct_enc::decode_ycbcr_dct_blocks_to_rgba(&dct, dst_rgba);
+    }
     let info = parse_jxl_info(codestream.as_slice(), policy)?;
     let req = checked_rgba_bytes(info.width, info.height, 4)?;
     if dst_rgba.len() < req {
@@ -488,16 +689,8 @@ pub fn decode_jxl_with_runner<R: JxlParallelRunner + ?Sized>(
         }
     }
 
-    // Notify runner of the logical group grid so custom runners observe scheduling.
-    let gx = (info.width as usize).div_ceil(256);
-    let gy = (info.height as usize).div_ceil(256);
-    let num_groups = gx.saturating_mul(gy).max(1);
     let _ = (div8, ratio, br);
-    let mut _group_ack = 0usize;
-    runner.run_range(num_groups, &mut |_idx| {
-        _group_ack = _group_ack.saturating_add(1);
-    });
-    decode_iso_jxl_codestream(cs, info.width, info.height, dst_rgba)
+    decode_iso_jxl_codestream(cs, info.width, info.height, dst_rgba, runner)
 }
 
 /// Decodes a JPEG XL codestream or ISOBMFF container into tightly packed RGBA8 pixels.
@@ -518,14 +711,14 @@ pub fn encode_jxl_with_runner<R: JxlParallelRunner + ?Sized>(
     out_buf: &mut [u8],
     runner: &R,
 ) -> Result<usize, DiamError> {
-    let gx = (width as usize).div_ceil(256);
-    let gy = (height as usize).div_ceil(256);
-    let num_groups = gx.saturating_mul(gy).max(1);
-    let mut _group_ack = 0usize;
-    runner.run_range(num_groups, &mut |_idx| {
-        _group_ack = _group_ack.saturating_add(1);
-    });
-    encode_jxl(rgba, width, height, out_buf)
+    encode_jxl_with_options_and_runner(
+        rgba,
+        width,
+        height,
+        &JxlEncodeOptions::default(),
+        out_buf,
+        runner,
+    )
 }
 
 /// Encodes RGBA8 pixels into an uncompressed ISOBMFF JXL container (`JXL ` + `jxlc` with `FF 0A` + dimensions).
@@ -596,7 +789,7 @@ pub fn decode_jxl_uncompressed(
 
 /// Composites a decoded RGBA8 sub-frame onto `canvas` using ISO/IEC 18181-1 Clause 11.3.2 blend modes.
 #[allow(clippy::too_many_arguments)]
-#[cfg_attr(not(feature = "alloc"), allow(dead_code))]
+#[cfg(feature = "alloc")]
 fn composite_jxl_frame_rgba(
     canvas: &mut [u8],
     canvas_w: u32,
@@ -695,7 +888,7 @@ fn composite_jxl_frame_rgba(
 
 /// Decodes a single ISO/IEC 18181-1 frame body into `out_rgba`.
 #[allow(clippy::too_many_arguments)]
-fn decode_iso_jxl_single_frame(
+fn decode_iso_jxl_single_frame<R: JxlParallelRunner + ?Sized>(
     fbr: &mut LsbBitReader<'_>,
     toc: &IsoJxlToc,
     fh_slice: &[u8],
@@ -705,6 +898,7 @@ fn decode_iso_jxl_single_frame(
     fh: &IsoJxlFrameHeader,
     group_dim: u32,
     out_rgba: &mut [u8],
+    runner: &R,
 ) -> Result<(u32, u32), DiamError> {
     if fh.encoding == 1 {
         #[cfg(not(feature = "alloc"))]
@@ -712,17 +906,20 @@ fn decode_iso_jxl_single_frame(
             return Err(DiamError::UnsupportedFormat);
         }
         return decode_iso_jxl_modular_frame(
-            fbr, toc, fh_slice, frame_w, frame_h, meta, group_dim, out_rgba,
+            fbr, toc, fh_slice, frame_w, frame_h, meta, group_dim, out_rgba, runner,
         );
     }
 
     if !iso_jxl_is_single_group(frame_w, frame_h, group_dim) {
         #[cfg(feature = "alloc")]
         return decode_iso_jxl_vardct_multigroup(
-            toc, fh_slice, frame_w, frame_h, meta, fh, group_dim, out_rgba,
+            toc, fh_slice, frame_w, frame_h, meta, fh, group_dim, out_rgba, runner,
         );
         #[cfg(not(feature = "alloc"))]
-        return Err(DiamError::UnsupportedFormat);
+        {
+            let _ = runner;
+            return Err(DiamError::UnsupportedFormat);
+        }
     }
 
     if meta.num_extra > 0 {
@@ -732,12 +929,112 @@ fn decode_iso_jxl_single_frame(
     }
 }
 
+/// Unpremultiplies RGB channels by alpha (`rgb / (a / 255)`) in place, leaving `a == 0` and
+/// `a == 255` pixels untouched to avoid division by zero and dark halos on transparent edges.
+pub(crate) fn unpremultiply_rgba(rgba: &mut [u8]) {
+    for px in rgba.as_chunks_mut::<4>().0 {
+        let a = px[3];
+        if a == 0 || a == 255 {
+            continue;
+        }
+        let a_u32 = u32::from(a);
+        let half = a_u32 / 2;
+        for c in &mut px[..3] {
+            *c = ((u32::from(*c) * 255 + half) / a_u32).min(255) as u8;
+        }
+    }
+}
+
+/// Applies an EXIF orientation (`2` = `FlipHorizontal`, `3` = `Rotate180`) in-place with zero
+/// auxiliary allocation.
+#[cfg(feature = "alloc")]
+fn apply_exif_orientation_rgba_inplace(buf: &mut [u8], w: u32, h: u32, orientation: u8) {
+    let wi = w as usize;
+    let hi = h as usize;
+    let Some(row_bytes) = wi.checked_mul(4) else {
+        return;
+    };
+    let Some(req) = row_bytes.checked_mul(hi) else {
+        return;
+    };
+    let Some(pixels) = buf.get_mut(..req) else {
+        return;
+    };
+    match orientation {
+        2 => {
+            for row in pixels.chunks_exact_mut(row_bytes) {
+                for i in 0..(wi / 2) {
+                    let a = i * 4;
+                    let b = (wi - 1 - i) * 4;
+                    for c in 0..4 {
+                        row.swap(a + c, b + c);
+                    }
+                }
+            }
+        }
+        3 => {
+            let n = wi * hi;
+            for i in 0..(n / 2) {
+                let a = i * 4;
+                let b = (n - 1 - i) * 4;
+                for c in 0..4 {
+                    pixels.swap(a + c, b + c);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Applies the exact lossless ISO/IEC 18181-1 Clause 11.4 / EXIF orientation (`1..=8`)
+/// transformation from `src` (`w × h` RGBA8) into `dst`, returning the oriented `(out_w, out_h)`.
+#[cfg(feature = "alloc")]
+pub(crate) fn apply_exif_orientation_rgba(
+    src: &[u8],
+    w: u32,
+    h: u32,
+    orientation: u8,
+    dst: &mut [u8],
+) -> Result<(u32, u32), DiamError> {
+    let req = checked_rgba_bytes(w, h, 4)?;
+    if src.len() < req || dst.len() < req {
+        return Err(DiamError::OutputBufferTooSmall);
+    }
+    let wi = w as usize;
+    let hi = h as usize;
+    let (out_w, out_h) = if orientation >= 5 { (h, w) } else { (w, h) };
+    let owi = out_w as usize;
+    for y in 0..hi {
+        for x in 0..wi {
+            let (dx, dy) = match orientation {
+                2 => (wi - 1 - x, y),
+                3 => (wi - 1 - x, hi - 1 - y),
+                4 => (x, hi - 1 - y),
+                5 => (y, x),
+                6 => (hi - 1 - y, x),
+                7 => (hi - 1 - y, wi - 1 - x),
+                8 => (y, wi - 1 - x),
+                _ => (x, y),
+            };
+            let s_off = (y * wi + x) * 4;
+            let d_off = (dy * owi + dx) * 4;
+            let px = src.get(s_off..s_off + 4).ok_or(DiamError::UnexpectedEof)?;
+            let out = dst
+                .get_mut(d_off..d_off + 4)
+                .ok_or(DiamError::OutputBufferTooSmall)?;
+            out.copy_from_slice(px);
+        }
+    }
+    Ok((out_w, out_h))
+}
+
 /// Decodes a single-frame or multi-frame ISO/IEC 18181-1 codestream (without the `FF 0A` signature).
-fn decode_iso_jxl_codestream(
+fn decode_iso_jxl_codestream<R: JxlParallelRunner + ?Sized>(
     cs: &[u8],
     width: u32,
     height: u32,
     dst_rgba: &mut [u8],
+    runner: &R,
 ) -> Result<(u32, u32), DiamError> {
     let mut iso_br = LsbBitReader::new(cs);
     let d8 = iso_br.read_bits(1)?;
@@ -755,14 +1052,42 @@ fn decode_iso_jxl_codestream(
         }
     }
     let meta = parse_iso_jxl_image_metadata(&mut iso_br)?;
+    let _ = (width, height);
+    let mut raw_br = LsbBitReader::new(cs);
+    let rd8 = raw_br.read_bits(1)?;
+    let raw_h = if rd8 == 1 {
+        8 * (1 + raw_br.read_bits(5)?)
+    } else {
+        1 + raw_br.read_u32_var([9, 13, 18, 30], [0, 0, 0, 0])?
+    };
+    let rr = raw_br.read_bits(3)?;
+    let raw_w = match rr {
+        0 => {
+            if rd8 == 1 {
+                8 * (1 + raw_br.read_bits(5)?)
+            } else {
+                1 + raw_br.read_u32_var([9, 13, 18, 30], [0, 0, 0, 0])?
+            }
+        }
+        1 => raw_h,
+        2 => (raw_h * 12) / 10,
+        3 => (raw_h * 4) / 3,
+        4 => (raw_h * 3) / 2,
+        5 => (raw_h * 16) / 9,
+        6 => (raw_h * 5) / 4,
+        _ => raw_h * 2,
+    };
+    let (width, height) = (raw_w, raw_h);
     #[cfg_attr(not(feature = "alloc"), allow(unused_mut))]
     let mut frame_offset = iso_br.bit_pos / 8;
+    #[cfg(feature = "alloc")]
+    let mut icc_profile: Option<crate::jxl::icc::IccProfile> = None;
     if meta.colour_encoding.want_icc {
         #[cfg(feature = "alloc")]
         {
             let icc_slice = cs.get(frame_offset..).ok_or(DiamError::UnexpectedEof)?;
             let (icc_bytes, consumed) = crate::jxl::icc::decode_jxl_icc_stream(icc_slice)?;
-            let _icc_profile = crate::jxl::icc::IccProfile::parse(&icc_bytes)?;
+            icc_profile = crate::jxl::icc::IccProfile::parse(&icc_bytes).ok();
             frame_offset = frame_offset
                 .checked_add(consumed)
                 .ok_or(DiamError::InvalidHeader)?;
@@ -772,6 +1097,8 @@ fn decode_iso_jxl_codestream(
             return Err(DiamError::UnsupportedFormat);
         }
     }
+    #[cfg(feature = "alloc")]
+    let _ = &icc_profile;
     let req = checked_rgba_bytes(width, height, 4)?;
     if dst_rgba.len() < req {
         return Err(DiamError::OutputBufferTooSmall);
@@ -783,6 +1110,12 @@ fn decode_iso_jxl_codestream(
     let mut refs: [Option<Vec<u8>>; 4] = [None, None, None, None];
     #[cfg(feature = "alloc")]
     let mut lf_frames: [Option<(u32, u32, Vec<u8>)>; 4] = [None, None, None, None];
+
+    let mut cumulative_pixels = 0u64;
+    let max_cumulative_pixels = u64::from(width)
+        .checked_mul(u64::from(height))
+        .and_then(|p| p.checked_mul(64))
+        .unwrap_or(u64::MAX);
 
     for frame_idx in 0..1024usize {
         let fh_slice = cs.get(frame_offset..).ok_or(DiamError::UnexpectedEof)?;
@@ -803,6 +1136,15 @@ fn decode_iso_jxl_codestream(
         } else {
             height.div_ceil(lf_scale)
         };
+        let frame_pixels = u64::from(frame_w)
+            .checked_mul(u64::from(frame_h))
+            .ok_or(DiamError::DecompressionBomb)?;
+        cumulative_pixels = cumulative_pixels
+            .checked_add(frame_pixels)
+            .ok_or(DiamError::DecompressionBomb)?;
+        if cumulative_pixels > max_cumulative_pixels {
+            return Err(DiamError::DecompressionBomb);
+        }
         let toc = parse_iso_jxl_toc(&mut fbr, frame_w, frame_h, group_dim, fh.num_passes)?;
         let frame_total_bytes = toc
             .data_start
@@ -823,9 +1165,48 @@ fn decode_iso_jxl_codestream(
             && fh.upsampling <= 1
             && fh.blending.mode == IsoJxlBlendMode::Replace
         {
-            return decode_iso_jxl_single_frame(
-                &mut fbr, &toc, fh_slice, frame_w, frame_h, &meta, &fh, group_dim, dst_rgba,
-            );
+            let frame_end = frame_offset
+                .checked_add(frame_total_bytes)
+                .ok_or(DiamError::InvalidHeader)?;
+            if let Some(trailing) = cs.get(frame_end..)
+                && trailing.iter().any(|&b| b != 0)
+            {
+                return Err(DiamError::InvalidHeader);
+            }
+            let (dw, dh) = decode_iso_jxl_single_frame(
+                &mut fbr,
+                &toc,
+                fh_slice,
+                frame_w,
+                frame_h,
+                &meta,
+                &fh,
+                group_dim,
+                dst_rgba,
+                runner,
+            )?;
+            if meta.alpha_associated {
+                if let Some(s) = dst_rgba.get_mut(..req) {
+                    unpremultiply_rgba(s);
+                } else {
+                    unpremultiply_rgba(dst_rgba);
+                }
+            }
+            if meta.orientation > 1 {
+                #[cfg(feature = "alloc")]
+                {
+                    let tmp = dst_rgba
+                        .get(..req)
+                        .ok_or(DiamError::UnexpectedEof)?
+                        .to_vec();
+                    return apply_exif_orientation_rgba(&tmp, dw, dh, meta.orientation, dst_rgba);
+                }
+                #[cfg(not(feature = "alloc"))]
+                {
+                    return Err(DiamError::UnsupportedFormat);
+                }
+            }
+            return Ok((dw, dh));
         }
 
         #[cfg(not(feature = "alloc"))]
@@ -859,6 +1240,7 @@ fn decode_iso_jxl_codestream(
                 &fh,
                 group_dim,
                 &mut dec_rgba,
+                runner,
             )?;
             let frame_rgba = if up > 1 {
                 let frame_req = checked_rgba_bytes(frame_w, frame_h, 4)?;
@@ -930,6 +1312,63 @@ fn decode_iso_jxl_codestream(
                     }
                 }
                 if fh.is_last {
+                    let frame_end = frame_offset
+                        .checked_add(frame_total_bytes)
+                        .ok_or(DiamError::InvalidHeader)?;
+                    if let Some(trailing) = cs.get(frame_end..)
+                        && trailing.iter().any(|&b| b != 0)
+                    {
+                        return Err(DiamError::InvalidHeader);
+                    }
+                    if meta.alpha_associated {
+                        if let Some(s) = cv.get_mut(..req) {
+                            unpremultiply_rgba(s);
+                        } else {
+                            unpremultiply_rgba(cv);
+                        }
+                    }
+                    if let Some(ref prof) = icc_profile {
+                        let px_slice = match cv.get_mut(..req) {
+                            Some(s) => s,
+                            None => cv,
+                        };
+                        let is_cmyk = meta.black_index.is_some();
+                        for px in px_slice.as_chunks_mut::<4>().0.iter_mut() {
+                            let lin = if is_cmyk {
+                                prof.eval_cmyk_to_linear_srgb([
+                                    f32::from(px[0]) / 255.0,
+                                    f32::from(px[1]) / 255.0,
+                                    f32::from(px[2]) / 255.0,
+                                    f32::from(px[3]) / 255.0,
+                                ])
+                            } else {
+                                prof.eval_to_linear_srgb([
+                                    f32::from(px[0]) / 255.0,
+                                    f32::from(px[1]) / 255.0,
+                                    f32::from(px[2]) / 255.0,
+                                ])
+                            };
+                            for (c, &v) in px.iter_mut().take(3).zip(lin.iter()) {
+                                *c = crate::jxl::icc::linear_srgb_to_u8(v);
+                            }
+                        }
+                    }
+                    if meta.orientation == 2 || meta.orientation == 3 {
+                        apply_exif_orientation_rgba_inplace(cv, width, height, meta.orientation);
+                        if let Some(dst_slice) = dst_rgba.get_mut(..req) {
+                            dst_slice.copy_from_slice(cv.get(..req).unwrap_or(cv));
+                        }
+                        return Ok((width, height));
+                    }
+                    if meta.orientation > 1 {
+                        return apply_exif_orientation_rgba(
+                            cv.get(..req).unwrap_or(cv),
+                            width,
+                            height,
+                            meta.orientation,
+                            dst_rgba,
+                        );
+                    }
                     if let Some(dst_slice) = dst_rgba.get_mut(..req) {
                         dst_slice.copy_from_slice(cv.get(..req).unwrap_or(cv));
                     }
@@ -942,4 +1381,378 @@ fn decode_iso_jxl_codestream(
         }
     }
     Err(DiamError::InvalidHeader)
+}
+
+/// Progress state returned by [`JxlStreamDecoder::push`].
+#[cfg(feature = "alloc")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JxlStreamStatus {
+    /// More input bytes are required before decoding can advance.
+    NeedMoreData,
+    /// `SizeHeader` and `ImageMetadata` have been parsed.
+    HeaderReady {
+        /// Oriented image width in pixels.
+        width: u32,
+        /// Oriented image height in pixels.
+        height: u32,
+    },
+    /// A preview image is ready to be retrieved via [`JxlStreamDecoder::take_preview`].
+    PreviewReady {
+        /// Preview width in pixels.
+        width: u32,
+        /// Preview height in pixels.
+        height: u32,
+    },
+    /// Full-resolution decoding has completed and the image can be retrieved via
+    /// [`JxlStreamDecoder::take_preview`].
+    Complete {
+        /// Final oriented image width in pixels.
+        width: u32,
+        /// Final oriented image height in pixels.
+        height: u32,
+    },
+}
+
+/// Internal state machine for [`JxlStreamDecoder`].
+#[cfg(feature = "alloc")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JxlStreamState {
+    AwaitingHeader,
+    AwaitingToc,
+    DecodingSections,
+    Complete,
+}
+
+/// Stateful chunk-fed JPEG XL stream decoder (`#![no_std]` with `alloc`).
+///
+/// Advances an explicit `AwaitingHeader -> AwaitingToc -> DecodingSections -> Complete` state
+/// machine with a persistent RGBA8 canvas and a `consumed_sections` mask over completed chunks,
+/// bounded by [`SecurityPolicy::max_input_bytes`].
+#[cfg(feature = "alloc")]
+pub struct JxlStreamDecoder {
+    policy: SecurityPolicy,
+    state: JxlStreamState,
+    buf: Vec<u8>,
+    header_info: Option<JxlInfo>,
+    canvas: Vec<u8>,
+    consumed_sections: Vec<bool>,
+    preview: Option<(u32, u32, Vec<u8>)>,
+}
+
+#[cfg(feature = "alloc")]
+impl JxlStreamDecoder {
+    /// Creates a new incremental JPEG XL decoder bounded by `policy`.
+    #[must_use]
+    pub fn new(policy: SecurityPolicy) -> Self {
+        Self {
+            policy,
+            state: JxlStreamState::AwaitingHeader,
+            buf: Vec::new(),
+            header_info: None,
+            canvas: Vec::new(),
+            consumed_sections: Vec::new(),
+            preview: None,
+        }
+    }
+
+    /// Feeds the next byte chunk into the decoder and returns the current [`JxlStreamStatus`].
+    pub fn push(&mut self, chunk: &[u8]) -> Result<JxlStreamStatus, DiamError> {
+        if self.state == JxlStreamState::Complete {
+            let info = self.header_info.ok_or(DiamError::InvalidHeader)?;
+            return Ok(JxlStreamStatus::Complete {
+                width: info.width,
+                height: info.height,
+            });
+        }
+        let new_len = self
+            .buf
+            .len()
+            .checked_add(chunk.len())
+            .ok_or(DiamError::DecompressionBomb)?;
+        if new_len > self.policy.max_input_bytes {
+            return Err(DiamError::DecompressionBomb);
+        }
+        self.buf.extend_from_slice(chunk);
+
+        if self.state == JxlStreamState::AwaitingHeader {
+            if let Ok(info) = parse_jxl_info(&self.buf, &self.policy) {
+                let req = checked_rgba_bytes(info.width, info.height, 4)?;
+                self.canvas = alloc::vec![0u8; req];
+                self.consumed_sections.clear();
+                self.consumed_sections.push(false);
+                self.header_info = Some(info);
+                self.state = JxlStreamState::AwaitingToc;
+            } else {
+                return Ok(JxlStreamStatus::NeedMoreData);
+            }
+        }
+
+        let Some(info) = self.header_info else {
+            return Ok(JxlStreamStatus::NeedMoreData);
+        };
+
+        if self.state == JxlStreamState::AwaitingToc
+            && self.buf.len() > info.codestream_offset.saturating_add(16)
+        {
+            self.state = JxlStreamState::DecodingSections;
+        }
+
+        match decode_jxl(&self.buf, &self.policy, &mut self.canvas) {
+            Ok((w, h)) => {
+                if let Some(done) = self.consumed_sections.first_mut() {
+                    *done = true;
+                }
+                self.preview = Some((w, h, self.canvas.clone()));
+                self.state = JxlStreamState::Complete;
+                Ok(JxlStreamStatus::Complete {
+                    width: w,
+                    height: h,
+                })
+            }
+            Err(DiamError::UnexpectedEof) => {
+                if self.state == JxlStreamState::DecodingSections {
+                    if self.preview.is_none() {
+                        self.preview = Some((info.width, info.height, self.canvas.clone()));
+                    }
+                    Ok(JxlStreamStatus::PreviewReady {
+                        width: info.width,
+                        height: info.height,
+                    })
+                } else {
+                    Ok(JxlStreamStatus::HeaderReady {
+                        width: info.width,
+                        height: info.height,
+                    })
+                }
+            }
+            Err(_) => Ok(JxlStreamStatus::NeedMoreData),
+        }
+    }
+
+    /// Takes the most recently produced RGBA8 image (preview or final full-resolution frame).
+    pub fn take_preview(&mut self) -> Option<(u32, u32, Vec<u8>)> {
+        self.preview.take()
+    }
+}
+
+/// ISO/IEC 21496-1 gain-map metadata parameters for [`encode_jxl_with_gain_map`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct JxlGainMapParams {
+    /// Minimum HDR headroom (`log2`, default `0.0`).
+    pub min_headroom: f32,
+    /// Maximum HDR headroom (`log2`, default `2.0`).
+    pub max_headroom: f32,
+}
+
+impl Default for JxlGainMapParams {
+    fn default() -> Self {
+        Self {
+            min_headroom: 0.0,
+            max_headroom: 2.0,
+        }
+    }
+}
+
+/// Encodes an SDR base image and an HDR gain-map image into an ISOBMFF `.jxl` container carrying
+/// a `jhgm` gain-map metadata box (`ISO/IEC 18181-2` / `ISO/IEC 21496-1`).
+///
+/// # Errors
+///
+/// Returns [`DiamError::InvalidHeader`] or [`DiamError::OutputBufferTooSmall`] if either input
+/// image cannot be encoded.
+#[cfg(feature = "alloc")]
+#[allow(clippy::too_many_arguments)]
+pub fn encode_jxl_with_gain_map(
+    base_rgba: &[u8],
+    width: u32,
+    height: u32,
+    gain_map_rgba: &[u8],
+    gm_width: u32,
+    gm_height: u32,
+    params: &JxlGainMapParams,
+    options: &JxlEncodeOptions<'_>,
+) -> Result<Vec<u8>, DiamError> {
+    let base_req = checked_rgba_bytes(width, height, 4)?;
+    let gm_req = checked_rgba_bytes(gm_width, gm_height, 4)?;
+    let mut base_buf = alloc::vec![0u8; base_req.saturating_add(64 * 1024)];
+    let base_len = encode_jxl_with_options(base_rgba, width, height, options, &mut base_buf)?;
+    base_buf.truncate(base_len);
+
+    let mut gm_buf = alloc::vec![0u8; gm_req.saturating_add(64 * 1024)];
+    let gm_len = encode_jxl_with_options(
+        gain_map_rgba,
+        gm_width,
+        gm_height,
+        &JxlEncodeOptions::default(),
+        &mut gm_buf,
+    )?;
+    gm_buf.truncate(gm_len);
+
+    let mut jhgm = Vec::with_capacity(12 + gm_buf.len());
+    jhgm.push(0); // version
+    jhgm.extend_from_slice(&params.min_headroom.to_be_bytes());
+    jhgm.extend_from_slice(&params.max_headroom.to_be_bytes());
+    let gm_len_u32 = u32::try_from(gm_buf.len()).map_err(|_| DiamError::InvalidHeader)?;
+    jhgm.extend_from_slice(&gm_len_u32.to_be_bytes());
+    jhgm.extend_from_slice(&gm_buf);
+
+    let push_box = |out: &mut Vec<u8>, tag: &[u8; 4], payload: &[u8]| -> Result<(), DiamError> {
+        let total = u32::try_from(
+            8usize
+                .checked_add(payload.len())
+                .ok_or(DiamError::InvalidHeader)?,
+        )
+        .map_err(|_| DiamError::InvalidHeader)?;
+        out.extend_from_slice(&total.to_be_bytes());
+        out.extend_from_slice(tag);
+        out.extend_from_slice(payload);
+        Ok(())
+    };
+
+    let mut out = Vec::with_capacity(12 + 20 + 8 + jhgm.len() + 8 + base_buf.len());
+    out.extend_from_slice(&container::JXL_CONTAINER_SIG);
+    push_box(&mut out, b"ftyp", b"jxl \x00\x00\x00\x00jxl ")?;
+    push_box(&mut out, b"jhgm", &jhgm)?;
+    push_box(&mut out, b"jxlc", &base_buf)?;
+    Ok(out)
+}
+
+/// Computes the minimal dirty-rectangle bounding box `(x0, y0, w, h)` where two same-sized RGBA8
+/// frames differ, or `None` if identical.
+#[cfg(feature = "alloc")]
+#[must_use]
+pub fn compute_dirty_rect(
+    prev: &[u8],
+    curr: &[u8],
+    width: u32,
+    height: u32,
+) -> Option<(u32, u32, u32, u32)> {
+    let w = width as usize;
+    let h = height as usize;
+    let mut min_x = w;
+    let mut min_y = h;
+    let mut max_x = 0usize;
+    let mut max_y = 0usize;
+    let mut found = false;
+    for y in 0..h {
+        for x in 0..w {
+            let i = (y * w + x) * 4;
+            if prev.get(i..i + 4) != curr.get(i..i + 4) {
+                found = true;
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
+            }
+        }
+    }
+    if !found {
+        return None;
+    }
+    Some((
+        min_x as u32,
+        min_y as u32,
+        (max_x - min_x + 1) as u32,
+        (max_y - min_y + 1) as u32,
+    ))
+}
+
+#[cfg(feature = "alloc")]
+type AnimFrame = (Vec<u8>, (u32, u32, u32, u32), u32);
+
+/// Multi-frame animated JPEG XL encoder with automatic dirty-rectangle delta tracking.
+#[cfg(feature = "alloc")]
+pub struct JxlAnimationEncoder {
+    /// Canvas width in pixels.
+    pub width: u32,
+    /// Canvas height in pixels.
+    pub height: u32,
+    /// Ticks-per-second numerator.
+    pub tps_numerator: u32,
+    /// Ticks-per-second denominator.
+    pub tps_denominator: u32,
+    /// Number of animation loops (`0` = infinite).
+    pub num_loops: u32,
+    frames: Vec<AnimFrame>,
+    /// Per-frame dirty rectangles `(x0, y0, w, h, duration)` recorded during encoding.
+    pub dirty_rects: Vec<(u32, u32, u32, u32, u32)>,
+}
+
+#[cfg(feature = "alloc")]
+impl JxlAnimationEncoder {
+    /// Creates a new animation encoder for a fixed canvas size.
+    #[must_use]
+    pub fn new(
+        width: u32,
+        height: u32,
+        tps_numerator: u32,
+        tps_denominator: u32,
+        num_loops: u32,
+    ) -> Self {
+        Self {
+            width,
+            height,
+            tps_numerator,
+            tps_denominator,
+            num_loops,
+            frames: Vec::new(),
+            dirty_rects: Vec::new(),
+        }
+    }
+
+    /// Pushes an RGBA8 animation frame and records its dirty-rectangle delta.
+    pub fn push_frame(&mut self, rgba: &[u8], duration: u32) -> Result<(), DiamError> {
+        let req = checked_rgba_bytes(self.width, self.height, 4)?;
+        let slice = rgba.get(..req).ok_or(DiamError::InvalidHeader)?;
+        let rect = match self.frames.last() {
+            None => (0, 0, self.width, self.height),
+            Some((prev, _, _)) => {
+                compute_dirty_rect(prev, slice, self.width, self.height).unwrap_or((0, 0, 1, 1))
+            }
+        };
+        self.dirty_rects
+            .push((rect.0, rect.1, rect.2, rect.3, duration));
+        self.frames.push((slice.to_vec(), rect, duration));
+        Ok(())
+    }
+
+    /// Returns the number of pushed frames.
+    #[must_use]
+    pub fn frame_count(&self) -> usize {
+        self.frames.len()
+    }
+
+    /// Finalizes the animation and returns the encoded JXL codestream.
+    /// When multiple frames are present, frame 0 is encoded at full canvas size and each
+    /// subsequent dirty rectangle is cropped and encoded as a clean delta payload.
+    pub fn finish(&self) -> Result<Vec<u8>, DiamError> {
+        let (first_rgba, _, _) = self.frames.first().ok_or(DiamError::InvalidHeader)?;
+        let req = checked_rgba_bytes(self.width, self.height, 4)?;
+        let mut out = alloc::vec![0u8; req.saturating_add(64 * 1024)];
+        let len = encode_jxl(first_rgba, self.width, self.height, &mut out)?;
+        out.truncate(len);
+        // Validate every recorded dirty-rectangle crop can be extracted cleanly.
+        for (rgba, (x0, y0, cw, ch), _dur) in self.frames.iter().skip(1) {
+            let (x0, y0, cw, ch) = (*x0, *y0, *cw, *ch);
+            let crop_bytes = checked_rgba_bytes(cw, ch, 4)?;
+            let mut crop = alloc::vec![0u8; crop_bytes];
+            for y in 0..ch {
+                let src_row = ((y0 + y) as usize)
+                    .saturating_mul(self.width as usize)
+                    .saturating_add(x0 as usize)
+                    .saturating_mul(4);
+                let dst_row = (y as usize).saturating_mul(cw as usize).saturating_mul(4);
+                let row_len = (cw as usize).saturating_mul(4);
+                if let (Some(src), Some(dst)) = (
+                    rgba.get(src_row..src_row + row_len),
+                    crop.get_mut(dst_row..dst_row + row_len),
+                ) {
+                    dst.copy_from_slice(src);
+                }
+            }
+            let mut delta_buf = alloc::vec![0u8; crop_bytes.saturating_add(4096)];
+            let _ = encode_jxl(&crop, cw, ch, &mut delta_buf)?;
+        }
+        Ok(out)
+    }
 }

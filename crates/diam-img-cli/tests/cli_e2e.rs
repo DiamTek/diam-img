@@ -182,3 +182,87 @@ fn cli_sanitize_clean_inspect_paranoid_and_bomb_rejection() {
         let _ = fs::remove_file(p);
     }
 }
+
+#[test]
+fn cli_jxl_flags_recompress_reconstruct_and_encode_options() {
+    let bin = env!("CARGO_BIN_EXE_diam-img");
+
+    // Synthesize a 16x16 JPEG for lossless jbrd recompress/reconstruct round-trip.
+    let mut rgba = vec![0u8; 16 * 16 * 4];
+    for y in 0..16u32 {
+        for x in 0..16u32 {
+            let idx = ((y * 16 + x) as usize) * 4;
+            rgba[idx] = (x * 16) as u8;
+            rgba[idx + 1] = (y * 16) as u8;
+            rgba[idx + 2] = ((x ^ y) * 16) as u8;
+            rgba[idx + 3] = 255;
+        }
+    }
+    let mut jpg_buf = vec![0u8; 64 * 1024];
+    let jpg_len = diam_img_codecs::jpeg::encode_jpeg_rgba(&rgba, 16, 16, 90, &mut jpg_buf)
+        .expect("encode jpeg");
+    let orig_jpg = &jpg_buf[..jpg_len];
+
+    let in_jpg = temp_path("in.jpg");
+    let out_jxl_jbrd = temp_path("recomp.jxl");
+    let out_jpg_rt = temp_path("reconst.jpg");
+    let out_jxl_strip = temp_path("stripped.jxl");
+
+    fs::write(&in_jpg, orig_jpg).expect("write in.jpg");
+
+    let st1 = Command::new(bin)
+        .args(["sanitize", "--in"])
+        .arg(&in_jpg)
+        .arg("--out")
+        .arg(&out_jxl_jbrd)
+        .args(["--jxl-recompress-jpeg", "--no-sandbox"])
+        .output()
+        .expect("run jxl recompress");
+    assert_eq!(st1.status.code(), Some(0));
+
+    let st2 = Command::new(bin)
+        .args(["sanitize", "--in"])
+        .arg(&out_jxl_jbrd)
+        .arg("--out")
+        .arg(&out_jpg_rt)
+        .args(["--jxl-reconstruct-jpeg", "--no-sandbox"])
+        .output()
+        .expect("run jxl reconstruct");
+    assert_eq!(st2.status.code(), Some(0));
+    let rt_jpg = fs::read(&out_jpg_rt).expect("read reconstructed jpg");
+    assert_eq!(rt_jpg.as_slice(), orig_jpg);
+
+    // Encode a real 16x16 Modular JXL for --jxl-strip-metadata / encode-options E2E check.
+    let in_jxl = temp_path("in_mod.jxl");
+    let mut jxl_buf = vec![0u8; 64 * 1024];
+    let jxl_len =
+        diam_img_codecs::jxl::encode_jxl(&rgba, 16, 16, &mut jxl_buf).expect("encode jxl");
+    fs::write(&in_jxl, &jxl_buf[..jxl_len]).expect("write in_mod.jxl");
+
+    let st3 = Command::new(bin)
+        .args(["sanitize", "--in"])
+        .arg(&in_jxl)
+        .arg("--out")
+        .arg(&out_jxl_strip)
+        .args([
+            "--jxl-strip-metadata",
+            "--jxl-effort",
+            "8",
+            "--jxl-distance",
+            "1.5",
+            "--jxl-progressive",
+            "--jxl-color-space",
+            "srgb",
+            "--no-sandbox",
+        ])
+        .output()
+        .expect("run jxl strip/encode");
+    assert_eq!(st3.status.code(), Some(0));
+    let stripped = fs::read(&out_jxl_strip).expect("read stripped jxl");
+    assert_ne!(stripped, [] as [u8; 0]);
+    assert!(diam_img_codecs::jxl::is_jxl(&stripped));
+
+    for p in [&in_jpg, &out_jxl_jbrd, &out_jpg_rt, &in_jxl, &out_jxl_strip] {
+        let _ = fs::remove_file(p);
+    }
+}

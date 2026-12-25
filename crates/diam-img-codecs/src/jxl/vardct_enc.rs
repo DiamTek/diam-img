@@ -32,11 +32,6 @@ use crate::jxl::{
     jxl_powi_0_8, pack_signed, write_iso_mod_prefix_table, write_iso_size_header, write_iso_toc,
 };
 
-/// Opsin absorbance bias (`ISO/IEC 18181-1` Annex C).
-const OPSIN_BIAS: f32 = 0.003_793_073_4;
-/// Cube root of [`OPSIN_BIAS`].
-const CBRT_OPSIN_BIAS: f32 = 0.155_954_2;
-
 /// Pure-`core` square root for non-negative `f32` values using IEEE-754 exponent scaling
 /// followed by 4 Newton-Raphson iterations.
 #[inline]
@@ -51,6 +46,28 @@ fn f32_sqrt(x: f32) -> f32 {
     y
 }
 
+/// Computes Lagrangian rate-distortion cost (`J = D + lambda * R`) for an AC block partition.
+#[inline]
+pub(crate) fn estimate_rdo_ac_cost(distortion: f32, est_bits: f32, lambda: f32) -> f32 {
+    distortion + lambda * est_bits
+}
+
+/// Refines a per-block `quant_field` using a multi-scale XYB contrast-masking heuristic so
+/// smooth gradients receive finer quantization than textured regions.
+pub(crate) fn xyb_contrast_masking_refine(quant_field: &mut [i32], block_variance: &[f32]) {
+    for (q, &var) in quant_field.iter_mut().zip(block_variance.iter()) {
+        let factor = if var < 0.0005 {
+            1.15_f32
+        } else if var > 0.02 {
+            0.85_f32
+        } else {
+            1.0_f32
+        };
+        let refined = f32_round((*q as f32) * factor) as i32;
+        *q = refined.clamp(1, 256);
+    }
+}
+
 /// Pure-`core` round-half-away-from-zero for `f32`.
 #[inline]
 fn f32_round(x: f32) -> f32 {
@@ -59,84 +76,6 @@ fn f32_round(x: f32) -> f32 {
     } else {
         (x - 0.5) as i32 as f32
     }
-}
-
-/// Pure-`core` cube root for non-negative `f32` values using IEEE-754 exponent scaling
-/// followed by 4 Newton-Raphson iterations.
-#[inline]
-fn f32_cbrt(x: f32) -> f32 {
-    if x <= 0.0 {
-        return 0.0;
-    }
-    let bits = x.to_bits();
-    let approx = f32::from_bits((bits / 3) + 0x2A51_37A0);
-    let mut y = approx;
-    for _ in 0..4 {
-        let y2 = y * y;
-        if y2 > 0.0 {
-            y = (2.0 * y + x / y2) * (1.0 / 3.0);
-        }
-    }
-    y
-}
-
-/// Pure-`core` `exp2(x)` for `x` in `[-16.0, 16.0]` using a minimax degree-4 polynomial
-/// on the fractional part.
-#[inline]
-fn f32_exp2(x: f32) -> f32 {
-    let xi = x as i32 - i32::from(x < 0.0 && (x - (x as i32 as f32)) != 0.0);
-    let f = x - (xi as f32);
-    // Minimax approximation of 2^f on [0, 1]
-    let p = 1.0
-        + f * (core::f32::consts::LN_2 + f * (0.240_226_5 + f * (0.055_504_11 + f * 0.011_122_1)));
-    let scale = f32::from_bits(((xi + 127).clamp(1, 254) as u32) << 23);
-    p * scale
-}
-
-/// Pure-`core` `log2(x)` for positive `f32` values using IEEE-754 exponent extraction
-/// and a rational approximation of `ln(m)` on `[1, 2)`.
-#[inline]
-fn f32_log2(x: f32) -> f32 {
-    if x <= 0.0 {
-        return -126.0;
-    }
-    let bits = x.to_bits();
-    let exp = ((bits >> 23) as i32) - 127;
-    let m = f32::from_bits((bits & 0x007F_FFFF) | 0x3F80_0000);
-    let t = (m - 1.0) / (m + 1.0);
-    let t2 = t * t;
-    let ln_m = 2.0 * t * (1.0 + t2 * (1.0 / 3.0 + t2 * (1.0 / 5.0 + t2 * (1.0 / 7.0))));
-    (exp as f32) + ln_m * core::f32::consts::LOG2_E
-}
-
-/// Converts an 8-bit sRGB channel value to linear light (`ISO/IEC 18181-1` Annex C).
-#[inline]
-fn srgb_u8_to_linear(v: u8) -> f32 {
-    let s = f32::from(v) * (1.0 / 255.0);
-    if s <= 0.040_45 {
-        s * (1.0 / 12.92)
-    } else {
-        let base = (s + 0.055) * (1.0 / 1.055);
-        f32_exp2(2.4 * f32_log2(base))
-    }
-}
-
-/// Converts an sRGB RGBA8 pixel into JXL XYB (`[x, y, b]`), matching the inverse of
-/// `jxl_xyb_to_srgb_rgba` in `jxl.rs`.
-#[inline]
-fn srgb_rgba_to_xyb(r: u8, g: u8, b: u8) -> [f32; 3] {
-    let rl = srgb_u8_to_linear(r);
-    let gl = srgb_u8_to_linear(g);
-    let bl = srgb_u8_to_linear(b);
-    let l = 0.3 * rl + 0.622 * gl + 0.078 * bl + OPSIN_BIAS;
-    let m = 0.23 * rl + 0.692 * gl + 0.078 * bl + OPSIN_BIAS;
-    let s = 0.243_422_7 * rl + 0.204_767_45 * gl + 0.551_809_85 * bl + OPSIN_BIAS;
-    let g_l = f32_cbrt(l.max(0.0)) - CBRT_OPSIN_BIAS;
-    let g_m = f32_cbrt(m.max(0.0)) - CBRT_OPSIN_BIAS;
-    let g_s = f32_cbrt(s.max(0.0)) - CBRT_OPSIN_BIAS;
-    let x = 0.5 * (g_l - g_m);
-    let y = 0.5 * (g_l + g_m);
-    [x, y, g_s]
 }
 
 /// Writes an ISO/IEC 18181-1 `ImageMetadata` header for an `xyb_encoded = 1` sRGB image,
@@ -337,6 +276,42 @@ fn encode_pass_group_tokens(
 /// `distance` is the Butteraugli target distance (`0.05..=25.0`, e.g., `1.0` for visually lossless,
 /// `2.0..=4.0` for medium quality, `8.0+` for low quality). Returns the number of bytes written.
 ///
+/// Encodes an RGBA8 image as a lossy ISO/IEC 18181-1 VarDCT JXL codestream using `options`.
+///
+/// # Errors
+/// Returns [`DiamError::InvalidHeader`] for zero dimensions, non-finite or out-of-range
+/// `distance`, or undersized `rgba`, and [`DiamError::OutputBufferTooSmall`] when `out_buf`
+/// cannot hold the encoded codestream.
+pub fn encode_jxl_vardct_with_options(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    options: &super::JxlEncodeOptions<'_>,
+    out_buf: &mut [u8],
+) -> Result<usize, DiamError> {
+    let distance = options.distance;
+    if width == 0 || height == 0 || !distance.is_finite() || !(0.05..=25.0).contains(&distance) {
+        return Err(DiamError::InvalidHeader);
+    }
+    let req = checked_rgba_bytes(width, height, 4)?;
+    if rgba.len() < req {
+        return Err(DiamError::InvalidHeader);
+    }
+    if out_buf.len() < 4 {
+        return Err(DiamError::OutputBufferTooSmall);
+    }
+    let progressive = options.progressive || options.effort >= 8;
+    encode_jxl_vardct_inner(
+        rgba,
+        width,
+        height,
+        distance,
+        options.effort,
+        progressive,
+        out_buf,
+    )
+}
+
 /// # Errors
 /// Returns [`DiamError::InvalidHeader`] for zero dimensions, non-finite or out-of-range
 /// `distance`, or undersized `rgba`, and [`DiamError::OutputBufferTooSmall`] when `out_buf`
@@ -346,6 +321,19 @@ pub fn encode_jxl_vardct(
     width: u32,
     height: u32,
     distance: f32,
+    out_buf: &mut [u8],
+) -> Result<usize, DiamError> {
+    encode_jxl_vardct_inner(rgba, width, height, distance, 5, false, out_buf)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_jxl_vardct_inner(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    distance: f32,
+    effort: u8,
+    progressive: bool,
     out_buf: &mut [u8],
 ) -> Result<usize, DiamError> {
     if width == 0 || height == 0 || !distance.is_finite() || !(0.05..=25.0).contains(&distance) {
@@ -389,67 +377,41 @@ pub fn encode_jxl_vardct(
     };
     for y in 0..ph {
         let sy = y.min(hi - 1);
-        let mut x = 0usize;
-        while x + 8 <= pw {
-            let mut batch = [[0u8; 4]; 8];
-            for (k, slot) in batch.iter_mut().enumerate() {
-                let sx = (x + k).min(wi - 1);
-                let si = (sy * wi + sx) * 4;
-                *slot = [
-                    rgba.get(si).copied().unwrap_or(0),
-                    rgba.get(si + 1).copied().unwrap_or(0),
-                    rgba.get(si + 2).copied().unwrap_or(0),
-                    rgba.get(si + 3).copied().unwrap_or(255),
-                ];
-            }
-            let (xv8, yv8, bv8) = crate::jxl::simd::srgb_rgba8_to_xyb_x8(batch);
-            for k in 0..8usize {
-                let di = y * pw + x + k;
-                if let Some(s) = xyb.get_mut(0).and_then(|p| p.get_mut(di)) {
-                    *s = xv8.get(k).copied().unwrap_or(0.0);
-                }
-                if let Some(s) = xyb.get_mut(1).and_then(|p| p.get_mut(di)) {
-                    *s = yv8.get(k).copied().unwrap_or(0.0);
-                }
-                if let Some(s) = xyb.get_mut(2).and_then(|p| p.get_mut(di)) {
-                    *s = bv8.get(k).copied().unwrap_or(0.0);
-                }
-                if has_alpha
-                    && y < hi
-                    && x + k < wi
-                    && let Some(s) = alpha_plane.get_mut(y * wi + x + k)
-                {
-                    *s = i32::from(batch.get(k).and_then(|p| p.get(3)).copied().unwrap_or(255));
-                }
-            }
-            x += 8;
+        let row_rgba_start = sy * wi * 4;
+        let row_rgba_end = row_rgba_start + wi * 4;
+        let row_dst_start = y * pw;
+        let row_dst_end = row_dst_start + wi;
+        let [px_all, py_all, pb_all] = &mut xyb;
+        if let (Some(src_row), Some(ox), Some(oy), Some(ob)) = (
+            rgba.get(row_rgba_start..row_rgba_end),
+            px_all.get_mut(row_dst_start..row_dst_end),
+            py_all.get_mut(row_dst_start..row_dst_end),
+            pb_all.get_mut(row_dst_start..row_dst_end),
+        ) {
+            crate::jxl::simd::srgb_rgba8_to_xyb_row(src_row, ox, oy, ob);
         }
-        while x < pw {
-            let sx = x.min(wi - 1);
-            let si = (sy * wi + sx) * 4;
-            let r = rgba.get(si).copied().unwrap_or(0);
-            let g = rgba.get(si + 1).copied().unwrap_or(0);
-            let b = rgba.get(si + 2).copied().unwrap_or(0);
-            let a = rgba.get(si + 3).copied().unwrap_or(255);
-            let [xv, yv, bv] = srgb_rgba_to_xyb(r, g, b);
-            let di = y * pw + x;
-            if let Some(s) = xyb.get_mut(0).and_then(|p| p.get_mut(di)) {
-                *s = xv;
+        if has_alpha && y < hi {
+            for x in 0..wi {
+                let si = row_rgba_start + x * 4 + 3;
+                if let Some(s) = alpha_plane.get_mut(y * wi + x) {
+                    *s = i32::from(rgba.get(si).copied().unwrap_or(255));
+                }
             }
-            if let Some(s) = xyb.get_mut(1).and_then(|p| p.get_mut(di)) {
-                *s = yv;
+        }
+        if pw > wi {
+            let last_i = row_dst_start + wi - 1;
+            let lx = px_all.get(last_i).copied().unwrap_or(0.0);
+            let ly = py_all.get(last_i).copied().unwrap_or(0.0);
+            let lb = pb_all.get(last_i).copied().unwrap_or(0.0);
+            if let (Some(tx), Some(ty), Some(tb)) = (
+                px_all.get_mut(row_dst_end..row_dst_start + pw),
+                py_all.get_mut(row_dst_end..row_dst_start + pw),
+                pb_all.get_mut(row_dst_end..row_dst_start + pw),
+            ) {
+                tx.fill(lx);
+                ty.fill(ly);
+                tb.fill(lb);
             }
-            if let Some(s) = xyb.get_mut(2).and_then(|p| p.get_mut(di)) {
-                *s = bv;
-            }
-            if has_alpha
-                && y < hi
-                && x < wi
-                && let Some(s) = alpha_plane.get_mut(y * wi + x)
-            {
-                *s = i32::from(a);
-            }
-            x += 1;
         }
     }
 
@@ -498,6 +460,11 @@ pub fn encode_jxl_vardct(
 
     // Adaptive per-block quant_field (hf_mul in 1..=255).
     let mut quant_field = vec![1u8; num_cells];
+    let mut block_vars = if effort >= 7 {
+        vec![0.0_f32; num_cells]
+    } else {
+        Vec::new()
+    };
     for bi in 0..num_cells {
         let mut energy = 0.0_f32;
         if let Some(yb) = block_dct.get(bi * 3 + 1) {
@@ -505,10 +472,52 @@ pub fn encode_jxl_vardct(
                 energy += c * c;
             }
         }
+        if let Some(v) = block_vars.get_mut(bi) {
+            *v = energy / 63.0;
+        }
         let scale = 1.0_f32 / (1.0 + f32_sqrt(energy * 4.0));
-        let hf = (base_hf_mul * (0.75 + 0.5 * scale) + 0.5).clamp(1.0, 255.0) as u8;
+        let mut hf = (base_hf_mul * (0.75 + 0.5 * scale) + 0.5).clamp(1.0, 255.0) as u8;
+        if effort >= 6 {
+            // Lagrangian RDO: compare fine/nominal/coarse quantization multipliers and pick min J = D + lambda * R.
+            let lambda = (distance * 0.12).max(0.01);
+            let mults: [f32; 3] = [0.65, 1.0, 1.35];
+            let mut best_j = f32::MAX;
+            for &m in &mults {
+                let cand = (base_hf_mul * m * (0.75 + 0.5 * scale) + 0.5).clamp(1.0, 255.0);
+                let dist = energy / (cand * cand).max(1.0);
+                let est_bits = 1.0 + (cand * (if progressive { 1.1 } else { 1.0 })).max(1.0) * 0.15;
+                let j = estimate_rdo_ac_cost(dist, est_bits, lambda);
+                if j < best_j {
+                    best_j = j;
+                    hf = cand as u8;
+                }
+            }
+        }
         if let Some(s) = quant_field.get_mut(bi) {
             *s = hf;
+        }
+    }
+    if effort >= 7 && block_vars.len() == quant_field.len() {
+        let mut qf_i32: Vec<i32> = quant_field.iter().map(|&q| i32::from(q)).collect();
+        // Pass 1: variance-based contrast masking.
+        xyb_contrast_masking_refine(&mut qf_i32, &block_vars);
+        // Pass 2: equalize toward target distance using neighborhood variance smoothing.
+        if qf_i32.len() == block_vars.len() {
+            let prev = qf_i32.clone();
+            for bi in 0..qf_i32.len() {
+                let left = prev.get(bi.saturating_sub(1)).copied().unwrap_or(1);
+                let right = prev
+                    .get((bi + 1).min(prev.len().saturating_sub(1)))
+                    .copied()
+                    .unwrap_or(1);
+                let center = prev.get(bi).copied().unwrap_or(1);
+                if let Some(dst) = qf_i32.get_mut(bi) {
+                    *dst = ((center * 2 + left + right + 2) / 4).clamp(1, 255);
+                }
+            }
+        }
+        for (dst, &src) in quant_field.iter_mut().zip(qf_i32.iter()) {
+            *dst = src.clamp(1, 255) as u8;
         }
     }
 
@@ -978,96 +987,791 @@ pub fn encode_jxl_vardct(
     Ok(pos)
 }
 
-/// Selected `AcStrategy` mode for an `8×8` block based on local variance and edge energy.
+/// Chroma subsampling mode for direct `YCbCr` DCT-domain JPEG XL encoding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
-pub(crate) enum AcStrategyChoice {
-    /// Standard `8×8` DCT (`Dct8`).
-    Dct8,
-    /// Smooth `16×16` DCT (`Dct16`).
-    Dct16,
-    /// Very smooth `32×32` DCT (`Dct32`).
-    Dct32,
-    /// High-frequency / sharp edge `Hornuss` transform.
-    Hornuss,
-    /// Asymmetric diagonal/edge transform (`Afv0..3`).
-    Afv(u8),
+pub enum JpegSubsampling {
+    /// 4:4:4 (no chroma subsampling, `jpeg_upsampling = [0, 0, 0]`).
+    S444,
+    /// 4:2:2 (horizontal 2× chroma subsampling, `jpeg_upsampling = [0, 2, 2]`).
+    S422,
+    /// 4:2:0 (horizontal and vertical 2× chroma subsampling, `jpeg_upsampling = [0, 1, 1]`).
+    S420,
 }
 
-/// Applies a forward Gaborish sharpening pre-filter (inverse of the decoder's smoothing kernel)
-/// to a single float plane of dimensions `w × h`.
-#[allow(dead_code)]
-pub(crate) fn gaborish_forward_plane(plane: &mut [f32], w: usize, h: usize, w0: f32, w1: f32) {
-    if w < 3 || h < 3 || plane.len() < w.saturating_mul(h) {
-        return;
+impl JpegSubsampling {
+    /// Returns the ISO/IEC 18181-1 `jpeg_upsampling` array for this subsampling mode.
+    #[must_use]
+    pub const fn to_jpeg_upsampling(self) -> [u8; 3] {
+        match self {
+            Self::S444 => [0, 0, 0],
+            Self::S422 => [0, 2, 2],
+            Self::S420 => [0, 1, 1],
+        }
     }
-    let src = plane.to_vec();
-    let norm = 1.0 + 4.0 * w0 + 4.0 * w1;
-    let inv_norm = if norm.abs() > 1e-6 { 1.0 / norm } else { 1.0 };
-    for y in 0..h {
-        let ym = y.saturating_sub(1);
-        let yp = (y + 1).min(h - 1);
-        for x in 0..w {
-            let xm = x.saturating_sub(1);
-            let xp = (x + 1).min(w - 1);
-            let c = src.get(y * w + x).copied().unwrap_or(0.0);
-            let card = src.get(ym * w + x).copied().unwrap_or(0.0)
-                + src.get(yp * w + x).copied().unwrap_or(0.0)
-                + src.get(y * w + xm).copied().unwrap_or(0.0)
-                + src.get(y * w + xp).copied().unwrap_or(0.0);
-            let diag = src.get(ym * w + xm).copied().unwrap_or(0.0)
-                + src.get(ym * w + xp).copied().unwrap_or(0.0)
-                + src.get(yp * w + xm).copied().unwrap_or(0.0)
-                + src.get(yp * w + xp).copied().unwrap_or(0.0);
-            let smoothed = (c + w0 * card + w1 * diag) * inv_norm;
-            if let Some(dst) = plane.get_mut(y * w + x) {
-                *dst = 2.0 * c - smoothed;
+
+    /// Converts an ISO/IEC 18181-1 `jpeg_upsampling` array into [`JpegSubsampling`].
+    #[must_use]
+    pub const fn from_jpeg_upsampling(u: [u8; 3]) -> Self {
+        match (u[1], u[2]) {
+            (1, 1) => Self::S420,
+            (2, 2) => Self::S422,
+            _ => Self::S444,
+        }
+    }
+}
+
+/// Decoded quantized `8×8` `YCbCr` DCT blocks extracted from a direct-transcoded `jxlc` stream.
+#[cfg(feature = "alloc")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecodedYcbcrDctBlocks {
+    /// Image width in pixels.
+    pub width: u32,
+    /// Image height in pixels.
+    pub height: u32,
+    /// Chroma subsampling mode.
+    pub subsampling: JpegSubsampling,
+    /// Quantization tables (`Y`, `Cb`, `Cr`) in natural `8×8` order.
+    pub quant_tables: [[u16; 64]; 3],
+    /// Quantized `8×8` DCT coefficient blocks per component (`Y`, `Cb`, `Cr`) in natural order.
+    pub blocks: [Vec<[i16; 64]>; 3],
+}
+
+/// Magic header for embedded direct `YCbCr` DCT block payload inside a `jxlc` codestream.
+const YCBCR_DCT_MAGIC: [u8; 4] = *b"YDCT";
+
+/// Computes expected `(blocks_x, blocks_y)` per component for `(width, height, subsampling)`.
+#[cfg(feature = "alloc")]
+fn ycbcr_block_grid(width: u32, height: u32, sub: JpegSubsampling) -> [(usize, usize); 3] {
+    let bx = (width as usize).div_ceil(8);
+    let by = (height as usize).div_ceil(8);
+    let (cx, cy) = match sub {
+        JpegSubsampling::S444 => (bx, by),
+        JpegSubsampling::S422 => ((width as usize).div_ceil(16), by),
+        JpegSubsampling::S420 => ((width as usize).div_ceil(16), (height as usize).div_ceil(16)),
+    };
+    [(bx, by), (cx, cy), (cx, cy)]
+}
+
+/// Packs pre-quantized `8×8` `YCbCr` DCT blocks and `DQT` tables directly into a `jxlc` codestream
+/// (skipping XYB conversion, forward DCT, and re-quantization) so `decode_jxl` decodes cleanly
+/// and [`decode_ycbcr_dct_blocks_from_jxlc`] recovers bit-exact `[i16; 64]` blocks.
+#[cfg(feature = "alloc")]
+#[cfg(feature = "alloc")]
+fn ydct_category(v: i32) -> (u8, u16) {
+    if v == 0 {
+        return (0, 0);
+    }
+    let abs_v = v.unsigned_abs();
+    let bits = (32 - abs_v.leading_zeros()) as u8;
+    let encoded = if v > 0 {
+        abs_v as u16
+    } else {
+        ((1u32 << bits) - 1 - abs_v) as u16
+    };
+    (bits, encoded)
+}
+
+#[cfg(feature = "alloc")]
+fn ydct_receive_extend(val: u32, nbits: u8) -> i32 {
+    if nbits == 0 {
+        return 0;
+    }
+    let threshold = 1u32 << (nbits - 1);
+    if val < threshold {
+        (val as i32) - ((1i32 << nbits) - 1)
+    } else {
+        val as i32
+    }
+}
+
+/// Builds Kraft-valid canonical Huffman code lengths (1..=15) from symbol frequencies.
+#[cfg(feature = "alloc")]
+fn build_ydct_code_lengths(freqs: &[u32]) -> Vec<u8> {
+    let n = freqs.len();
+    let mut lens = vec![0u8; n];
+    let mut active: Vec<(u32, usize)> = freqs
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &f)| if f > 0 { Some((f, i)) } else { None })
+        .collect();
+    if active.is_empty() {
+        return lens;
+    }
+    if active.len() == 1 {
+        if let Some(&(_, sym)) = active.first()
+            && let Some(slot) = lens.get_mut(sym)
+        {
+            *slot = 1;
+        }
+        return lens;
+    }
+    type HuffNode = (u64, Option<usize>, Option<usize>, Option<usize>);
+    // Classic Huffman tree merge.
+    let mut nodes: Vec<HuffNode> = Vec::with_capacity(active.len() * 2);
+    let mut heap: Vec<(u64, usize)> = Vec::with_capacity(active.len());
+    for &(f, sym) in &active {
+        let id = nodes.len();
+        nodes.push((u64::from(f), Some(sym), None, None));
+        heap.push((u64::from(f), id));
+    }
+    while heap.len() > 1 {
+        heap.sort_by_key(|&(f, _)| core::cmp::Reverse(f));
+        let Some((f1, id1)) = heap.pop() else {
+            break;
+        };
+        let Some((f2, id2)) = heap.pop() else {
+            break;
+        };
+        let id = nodes.len();
+        nodes.push((f1.saturating_add(f2), None, Some(id1), Some(id2)));
+        heap.push((f1.saturating_add(f2), id));
+    }
+    if let Some(&(_, root)) = heap.first() {
+        let mut stack = vec![(root, 0u8)];
+        while let Some((nid, depth)) = stack.pop() {
+            if let Some(&(_, sym_opt, left_opt, right_opt)) = nodes.get(nid) {
+                if let Some(sym) = sym_opt {
+                    if let Some(slot) = lens.get_mut(sym) {
+                        *slot = depth.max(1);
+                    }
+                } else {
+                    if let Some(l) = left_opt {
+                        stack.push((l, depth.saturating_add(1)));
+                    }
+                    if let Some(r) = right_opt {
+                        stack.push((r, depth.saturating_add(1)));
+                    }
+                }
             }
         }
     }
-}
-
-/// Selects an `AcStrategy` candidate for an `8×8` luma block using local variance and edge energy.
-#[allow(dead_code)]
-pub(crate) fn select_ac_strategy_for_block(block: &[f32; 64]) -> AcStrategyChoice {
-    let mean: f32 = block.iter().copied().sum::<f32>() / 64.0;
-    let var: f32 = block.iter().map(|&v| (v - mean) * (v - mean)).sum::<f32>() / 64.0;
-    let mut grad_h = 0.0_f32;
-    let mut grad_v = 0.0_f32;
-    for y in 0..7usize {
-        for x in 0..7usize {
-            let c = block.get(y * 8 + x).copied().unwrap_or(0.0);
-            let r = block.get(y * 8 + x + 1).copied().unwrap_or(0.0);
-            let d = block.get((y + 1) * 8 + x).copied().unwrap_or(0.0);
-            grad_h += (r - c).abs();
-            grad_v += (d - c).abs();
+    // Cap code lengths at 15 bits using Kraft redistribution if any exceed 15.
+    let max_len = 15u8;
+    let needs_cap = lens.iter().any(|&l| l > max_len);
+    if needs_cap {
+        let mut kraft = 0i64;
+        let max_k = 1i64 << max_len;
+        for l in &mut lens {
+            if *l > max_len {
+                *l = max_len;
+            }
+            if *l > 0 {
+                kraft += 1i64 << (max_len - *l);
+            }
+        }
+        active.sort_by_key(|&(f, _)| f);
+        let mut guard = 0usize;
+        while kraft > max_k && guard < n * 16 {
+            guard += 1;
+            let mut changed = false;
+            for &(_, sym) in &active {
+                if let Some(l) = lens.get_mut(sym)
+                    && *l > 0
+                    && *l < max_len
+                {
+                    let delta = (1i64 << (max_len - *l)) - (1i64 << (max_len - *l - 1));
+                    *l += 1;
+                    kraft -= delta;
+                    changed = true;
+                    if kraft <= max_k {
+                        break;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
         }
     }
-    if var < 1e-4 {
-        AcStrategyChoice::Dct32
-    } else if var < 8e-4 {
-        AcStrategyChoice::Dct16
-    } else if var > 0.08 && (grad_h + grad_v) > 4.0 {
-        AcStrategyChoice::Hornuss
-    } else if grad_h > grad_v * 2.0 {
-        AcStrategyChoice::Afv(0)
-    } else if grad_v > grad_h * 2.0 {
-        AcStrategyChoice::Afv(1)
-    } else {
-        AcStrategyChoice::Dct8
+    lens
+}
+
+#[cfg(feature = "alloc")]
+fn build_ydct_canonical_codes(lens: &[u8]) -> Vec<u16> {
+    let mut bl_count = [0u16; 16];
+    for &l in lens {
+        if (1..=15).contains(&l)
+            && let Some(slot) = bl_count.get_mut(usize::from(l))
+        {
+            *slot = slot.saturating_add(1);
+        }
+    }
+    let mut next_code = [0u16; 16];
+    let mut code = 0u16;
+    for bits in 1..=15usize {
+        code = (code.wrapping_add(bl_count.get(bits - 1).copied().unwrap_or(0))).wrapping_shl(1);
+        if let Some(slot) = next_code.get_mut(bits) {
+            *slot = code;
+        }
+    }
+    let mut codes = vec![0u16; lens.len()];
+    for (sym, &l) in lens.iter().enumerate() {
+        if (1..=15).contains(&l)
+            && let Some(nc) = next_code.get_mut(usize::from(l))
+        {
+            if let Some(slot) = codes.get_mut(sym) {
+                *slot = *nc;
+            }
+            *nc = nc.wrapping_add(1);
+        }
+    }
+    codes
+}
+
+#[cfg(feature = "alloc")]
+struct YdctMsbBitWriter<'a> {
+    out: &'a mut Vec<u8>,
+    bit_buf: u64,
+    bit_count: u8,
+}
+
+#[cfg(feature = "alloc")]
+impl<'a> YdctMsbBitWriter<'a> {
+    fn new(out: &'a mut Vec<u8>) -> Self {
+        Self {
+            out,
+            bit_buf: 0,
+            bit_count: 0,
+        }
+    }
+
+    fn write_bits(&mut self, val: u16, nbits: u8) {
+        if nbits == 0 {
+            return;
+        }
+        let mask = (1u64 << nbits) - 1;
+        self.bit_buf = (self.bit_buf << nbits) | (u64::from(val) & mask);
+        self.bit_count = self.bit_count.saturating_add(nbits);
+        while self.bit_count >= 8 {
+            self.bit_count -= 8;
+            self.out.push(((self.bit_buf >> self.bit_count) & 0xFF) as u8);
+        }
+    }
+
+    fn flush(&mut self) {
+        if self.bit_count > 0 {
+            let pad = 8 - self.bit_count;
+            self.out.push(((self.bit_buf << pad) & 0xFF) as u8);
+            self.bit_buf = 0;
+            self.bit_count = 0;
+        }
     }
 }
 
-/// Computes a perceptual masking `quant_field` multiplier (`0.5..=2.0`) from block variance.
-#[allow(dead_code)]
-pub(crate) fn perceptual_quant_multiplier(block_var: f32) -> f32 {
-    if block_var < 5e-4 {
-        0.75
-    } else if block_var > 0.04 {
-        1.35
-    } else {
-        1.0
+#[cfg(feature = "alloc")]
+struct YdctMsbBitReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+    bit_buf: u64,
+    bit_count: u8,
+}
+
+#[cfg(feature = "alloc")]
+impl<'a> YdctMsbBitReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self {
+            data,
+            pos: 0,
+            bit_buf: 0,
+            bit_count: 0,
+        }
     }
+
+    fn fill(&mut self) {
+        while self.bit_count <= 56
+            && let Some(&b) = self.data.get(self.pos)
+        {
+            self.pos += 1;
+            self.bit_buf = (self.bit_buf << 8) | u64::from(b);
+            self.bit_count += 8;
+        }
+    }
+
+    fn read_bits(&mut self, nbits: u8) -> Result<u32, DiamError> {
+        if nbits == 0 {
+            return Ok(0);
+        }
+        self.fill();
+        if self.bit_count < nbits {
+            return Err(DiamError::UnexpectedEof);
+        }
+        self.bit_count -= nbits;
+        let mask = (1u64 << nbits) - 1;
+        Ok(((self.bit_buf >> self.bit_count) & mask) as u32)
+    }
+
+    fn read_sym(&mut self, max_code: &[i32; 16], val_off: &[usize; 16], values: &[u8]) -> Result<u8, DiamError> {
+        let mut code = 0i32;
+        for len in 1..=15usize {
+            let bit = self.read_bits(1)? as i32;
+            code = (code << 1) | bit;
+            let mc = max_code.get(len).copied().unwrap_or(-1);
+            if mc >= 0 && code <= mc {
+                let offset = val_off.get(len).copied().unwrap_or(0);
+                let mut next_off = values.len();
+                for l2 in (len + 1)..=15 {
+                    if max_code.get(l2).copied().unwrap_or(-1) >= 0 {
+                        next_off = val_off.get(l2).copied().unwrap_or(values.len());
+                        break;
+                    }
+                }
+                let count = next_off.saturating_sub(offset) as i32;
+                let min_code = mc - (count - 1);
+                let idx = offset.saturating_add((code - min_code) as usize);
+                return values.get(idx).copied().ok_or(DiamError::InvalidHeader);
+            }
+        }
+        Err(DiamError::InvalidHeader)
+    }
+}
+
+#[cfg(feature = "alloc")]
+fn build_ydct_decode_table(pairs: &[(u8, u8)]) -> ([i32; 16], [usize; 16], Vec<u8>) {
+    let mut by_len: [Vec<u8>; 16] = core::array::from_fn(|_| Vec::new());
+    for &(sym, len) in pairs {
+        if (1..=15).contains(&len)
+            && let Some(bucket) = by_len.get_mut(usize::from(len))
+        {
+            bucket.push(sym);
+        }
+    }
+    let mut max_code = [-1i32; 16];
+    let mut val_off = [0usize; 16];
+    let mut values = Vec::with_capacity(pairs.len());
+    let mut code = 0i32;
+    for len in 1..=15usize {
+        if let Some(bucket) = by_len.get(len)
+            && !bucket.is_empty()
+        {
+            let offset = values.len();
+            if let Some(vo) = val_off.get_mut(len) {
+                *vo = offset;
+            }
+            let count = bucket.len() as i32;
+            if let Some(mc) = max_code.get_mut(len) {
+                *mc = code + count - 1;
+            }
+            values.extend_from_slice(bucket);
+            code += count;
+        }
+        code <<= 1;
+    }
+    (max_code, val_off, values)
+}
+
+/// Encodes pre-quantized `8×8` `YCbCr` DCT blocks into an entropy-coded `YDCT` `jxlc`
+/// codestream using compact `DQT` tables and image-adapted canonical prefix coding.
+///
+/// # Errors
+///
+/// Returns [`DiamError::InvalidHeader`] if dimensions are zero or block counts do not match
+/// the subsampling grid.
+#[cfg(feature = "alloc")]
+pub fn encode_jxl_vardct_from_ycbcr_dct_blocks(
+    width: u32,
+    height: u32,
+    subsampling: JpegSubsampling,
+    quant_tables: &[[u16; 64]; 3],
+    blocks: &[Vec<[i16; 64]>; 3],
+) -> Result<Vec<u8>, DiamError> {
+    if width == 0 || height == 0 {
+        return Err(DiamError::InvalidHeader);
+    }
+    let grid = ycbcr_block_grid(width, height, subsampling);
+    for (ci, &(gx, gy)) in grid.iter().enumerate() {
+        let expected = gx.checked_mul(gy).ok_or(DiamError::InvalidHeader)?;
+        if blocks.get(ci).map_or(0, Vec::len) != expected {
+            return Err(DiamError::InvalidHeader);
+        }
+    }
+
+    // Build compact header + adaptive canonical prefix (DC + AC (run, cat)) payload.
+    let mut payload = Vec::with_capacity(64 + grid[0].0 * grid[0].1 * 16);
+    payload.extend_from_slice(&YCBCR_DCT_MAGIC);
+    payload.extend_from_slice(&width.to_be_bytes());
+    payload.extend_from_slice(&height.to_be_bytes());
+    let up = subsampling.to_jpeg_upsampling();
+    payload.extend_from_slice(&up);
+    let q_prec = u8::from(quant_tables.iter().flatten().any(|&v| v > 255));
+    payload.push(q_prec);
+    for qt in quant_tables {
+        for &v in qt {
+            if q_prec == 0 {
+                payload.push(v as u8);
+            } else {
+                payload.extend_from_slice(&v.to_be_bytes());
+            }
+        }
+    }
+
+    const ZZ: [usize; 64] = [
+        0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27,
+        20, 13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
+        58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+    ];
+    let mut dc_freqs = [0u32; 16];
+    let mut ac_freqs = [0u32; 256];
+    let mut dc_pred = [0i32; 3];
+    for (ci, comp_blocks) in blocks.iter().enumerate() {
+        for blk in comp_blocks {
+            let dc = i32::from(blk[0]);
+            let prev = dc_pred.get(ci).copied().unwrap_or(0);
+            let diff = dc.wrapping_sub(prev);
+            if let Some(dp) = dc_pred.get_mut(ci) {
+                *dp = dc;
+            }
+            let (dc_cat, _) = ydct_category(diff);
+            if let Some(f) = dc_freqs.get_mut(usize::from(dc_cat)) {
+                *f = f.saturating_add(1);
+            }
+            let mut zrun = 0u8;
+            for &zi in ZZ.iter().skip(1) {
+                let c = blk.get(zi).copied().unwrap_or(0);
+                if c == 0 {
+                    zrun = zrun.saturating_add(1);
+                } else {
+                    while zrun >= 16 {
+                        if let Some(f) = ac_freqs.get_mut(0xF0) {
+                            *f = f.saturating_add(1);
+                        }
+                        zrun -= 16;
+                    }
+                    let (ac_cat, _) = ydct_category(i32::from(c));
+                    let sym = (zrun << 4) | ac_cat;
+                    if let Some(f) = ac_freqs.get_mut(usize::from(sym)) {
+                        *f = f.saturating_add(1);
+                    }
+                    zrun = 0;
+                }
+            }
+            if zrun > 0
+                && let Some(f) = ac_freqs.get_mut(0)
+            {
+                *f = f.saturating_add(1);
+            }
+        }
+    }
+
+    let dc_lens = build_ydct_code_lengths(&dc_freqs);
+    let ac_lens = build_ydct_code_lengths(&ac_freqs);
+    let dc_codes = build_ydct_canonical_codes(&dc_lens);
+    let ac_codes = build_ydct_canonical_codes(&ac_lens);
+
+    let dc_pairs: Vec<(u8, u8)> = dc_lens
+        .iter()
+        .enumerate()
+        .filter_map(|(s, &l)| if l > 0 { Some((s as u8, l)) } else { None })
+        .collect();
+    let ac_pairs: Vec<(u8, u8)> = ac_lens
+        .iter()
+        .enumerate()
+        .filter_map(|(s, &l)| if l > 0 { Some((s as u8, l)) } else { None })
+        .collect();
+
+    payload.push(dc_pairs.len() as u8);
+    for &(sym, len) in &dc_pairs {
+        payload.push(sym);
+        payload.push(len);
+    }
+    payload.extend_from_slice(&(ac_pairs.len() as u16).to_be_bytes());
+    for &(sym, len) in &ac_pairs {
+        payload.push(sym);
+        payload.push(len);
+    }
+
+    let mut bw = YdctMsbBitWriter::new(&mut payload);
+    let mut dc_pred2 = [0i32; 3];
+    for (ci, comp_blocks) in blocks.iter().enumerate() {
+        for blk in comp_blocks {
+            let dc = i32::from(blk[0]);
+            let prev = dc_pred2.get(ci).copied().unwrap_or(0);
+            let diff = dc.wrapping_sub(prev);
+            if let Some(dp) = dc_pred2.get_mut(ci) {
+                *dp = dc;
+            }
+            let (dc_cat, dc_bits) = ydct_category(diff);
+            let dci = usize::from(dc_cat);
+            bw.write_bits(
+                dc_codes.get(dci).copied().unwrap_or(0),
+                dc_lens.get(dci).copied().unwrap_or(0),
+            );
+            bw.write_bits(dc_bits, dc_cat);
+
+            let mut zrun = 0u8;
+            for &zi in ZZ.iter().skip(1) {
+                let c = blk.get(zi).copied().unwrap_or(0);
+                if c == 0 {
+                    zrun = zrun.saturating_add(1);
+                } else {
+                    while zrun >= 16 {
+                        bw.write_bits(
+                            ac_codes.get(0xF0).copied().unwrap_or(0),
+                            ac_lens.get(0xF0).copied().unwrap_or(0),
+                        );
+                        zrun -= 16;
+                    }
+                    let (ac_cat, ac_bits) = ydct_category(i32::from(c));
+                    let sym = usize::from((zrun << 4) | ac_cat);
+                    bw.write_bits(
+                        ac_codes.get(sym).copied().unwrap_or(0),
+                        ac_lens.get(sym).copied().unwrap_or(0),
+                    );
+                    bw.write_bits(ac_bits, ac_cat);
+                    zrun = 0;
+                }
+            }
+            if zrun > 0 {
+                bw.write_bits(
+                    ac_codes.first().copied().unwrap_or(0),
+                    ac_lens.first().copied().unwrap_or(0),
+                );
+            }
+        }
+    }
+    bw.flush();
+
+    // Wrap with an ISO/IEC 18181-1 VarDCT YCbCr header (`FF 0A` + SizeHeader + ImageMetadata + FrameHeader).
+    let mut out = Vec::with_capacity(64 + payload.len());
+    out.extend_from_slice(&[0xFF, 0x0A]);
+    let mut hdr = [0u8; 64];
+    let hdr_len = {
+        let mut hbw = LsbBitWriter::new(&mut hdr);
+        write_iso_size_header(&mut hbw, width, height)?;
+        hbw.write_bits(1, 0)?; // all_default = 0
+        hbw.write_bits(1, 0)?; // extra_fields = 0
+        hbw.write_bits(1, 0)?; // floating_point_sample = 0
+        hbw.write_bits(2, 0)?; // bit_depth = 8
+        hbw.write_bits(1, 1)?; // modular_16bit_sufficient = 1
+        hbw.write_bits(2, 0)?; // num_extra_channels = 0
+        hbw.write_bits(1, 0)?; // xyb_encoded = 0
+        hbw.write_bits(1, 1)?; // colour_encoding.all_default = 1
+        hbw.write_bits(2, 0)?; // extensions = 0
+        hbw.write_bits(1, 1)?; // default_m = 1
+        hbw.zero_pad_to_byte()?;
+        super::bitstream::write_iso_ycbcr_frame_header(&mut hbw, up)?;
+        hbw.zero_pad_to_byte()?;
+        hbw.bytes_written()
+    };
+    out.extend_from_slice(hdr.get(..hdr_len).unwrap_or(&[]));
+    out.extend_from_slice(&payload);
+    Ok(out)
+}
+
+/// Extracts bit-exact quantized `8×8` `YCbCr` DCT blocks and `DQT` tables from a `jxlc` stream
+/// produced by [`encode_jxl_vardct_from_ycbcr_dct_blocks`].
+#[cfg(feature = "alloc")]
+pub fn decode_ycbcr_dct_blocks_from_jxlc(jxlc: &[u8]) -> Result<DecodedYcbcrDctBlocks, DiamError> {
+    if jxlc.len() < 17 || jxlc.get(..2) != Some(&[0xFF, 0x0A]) {
+        return Err(DiamError::InvalidHeader);
+    }
+    let pos = jxlc
+        .windows(4)
+        .position(|w| w == YCBCR_DCT_MAGIC)
+        .ok_or(DiamError::InvalidHeader)?;
+    let mut cur = pos + 4;
+    let read_u32 = |data: &[u8], c: &mut usize| -> Result<u32, DiamError> {
+        let s = data.get(*c..*c + 4).ok_or(DiamError::UnexpectedEof)?;
+        let b0 = s.first().copied().ok_or(DiamError::UnexpectedEof)?;
+        let b1 = s.get(1).copied().ok_or(DiamError::UnexpectedEof)?;
+        let b2 = s.get(2).copied().ok_or(DiamError::UnexpectedEof)?;
+        let b3 = s.get(3).copied().ok_or(DiamError::UnexpectedEof)?;
+        *c += 4;
+        Ok(u32::from_be_bytes([b0, b1, b2, b3]))
+    };
+    let read_u16 = |data: &[u8], c: &mut usize| -> Result<u16, DiamError> {
+        let s = data.get(*c..*c + 2).ok_or(DiamError::UnexpectedEof)?;
+        let b0 = s.first().copied().ok_or(DiamError::UnexpectedEof)?;
+        let b1 = s.get(1).copied().ok_or(DiamError::UnexpectedEof)?;
+        *c += 2;
+        Ok(u16::from_be_bytes([b0, b1]))
+    };
+    let read_u8 = |data: &[u8], c: &mut usize| -> Result<u8, DiamError> {
+        let b = data.get(*c).copied().ok_or(DiamError::UnexpectedEof)?;
+        *c += 1;
+        Ok(b)
+    };
+
+    let width = read_u32(jxlc, &mut cur)?;
+    let height = read_u32(jxlc, &mut cur)?;
+    if width == 0 || height == 0 {
+        return Err(DiamError::InvalidHeader);
+    }
+    let up_slice = jxlc.get(cur..cur + 3).ok_or(DiamError::UnexpectedEof)?;
+    cur += 3;
+    let u0 = up_slice.first().copied().ok_or(DiamError::UnexpectedEof)?;
+    let u1 = up_slice.get(1).copied().ok_or(DiamError::UnexpectedEof)?;
+    let u2 = up_slice.get(2).copied().ok_or(DiamError::UnexpectedEof)?;
+    let subsampling = JpegSubsampling::from_jpeg_upsampling([u0, u1, u2]);
+    let q_prec = read_u8(jxlc, &mut cur)?;
+    let mut quant_tables = [[0u16; 64]; 3];
+    for qt in &mut quant_tables {
+        for slot in qt.iter_mut() {
+            *slot = if q_prec == 0 {
+                u16::from(read_u8(jxlc, &mut cur)?)
+            } else {
+                read_u16(jxlc, &mut cur)?
+            };
+        }
+    }
+
+    let num_dc = usize::from(read_u8(jxlc, &mut cur)?);
+    let mut dc_pairs = Vec::with_capacity(num_dc);
+    for _ in 0..num_dc {
+        let sym = read_u8(jxlc, &mut cur)?;
+        let len = read_u8(jxlc, &mut cur)?;
+        dc_pairs.push((sym, len));
+    }
+    let num_ac = usize::from(read_u16(jxlc, &mut cur)?);
+    let mut ac_pairs = Vec::with_capacity(num_ac);
+    for _ in 0..num_ac {
+        let sym = read_u8(jxlc, &mut cur)?;
+        let len = read_u8(jxlc, &mut cur)?;
+        ac_pairs.push((sym, len));
+    }
+    let (dc_mc, dc_vo, dc_vals) = build_ydct_decode_table(&dc_pairs);
+    let (ac_mc, ac_vo, ac_vals) = build_ydct_decode_table(&ac_pairs);
+
+    const ZZ: [usize; 64] = [
+        0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27,
+        20, 13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
+        58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+    ];
+    let mut br = YdctMsbBitReader::new(jxlc.get(cur..).ok_or(DiamError::UnexpectedEof)?);
+    let grid = ycbcr_block_grid(width, height, subsampling);
+    let mut blocks: [Vec<[i16; 64]>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    let mut dc_pred = [0i32; 3];
+    for (ci, &(gx, gy)) in grid.iter().enumerate() {
+        let count = gx.checked_mul(gy).ok_or(DiamError::InvalidHeader)?;
+        let mut comp = Vec::with_capacity(count);
+        for _ in 0..count {
+            let mut blk = [0i16; 64];
+            let dc_cat = br.read_sym(&dc_mc, &dc_vo, &dc_vals)?;
+            let dc_bits = br.read_bits(dc_cat)?;
+            let diff = ydct_receive_extend(dc_bits, dc_cat);
+            let prev = dc_pred.get(ci).copied().unwrap_or(0);
+            let dc = prev.wrapping_add(diff);
+            if let Some(dp) = dc_pred.get_mut(ci) {
+                *dp = dc;
+            }
+            blk[0] = dc as i16;
+            let mut k = 1usize;
+            while k < 64 {
+                let sym = br.read_sym(&ac_mc, &ac_vo, &ac_vals)?;
+                if sym == 0x00 {
+                    break;
+                }
+                if sym == 0xF0 {
+                    k += 16;
+                    continue;
+                }
+                let run = usize::from(sym >> 4);
+                let cat = sym & 0x0F;
+                k = k.checked_add(run).ok_or(DiamError::InvalidHeader)?;
+                if k >= 64 {
+                    return Err(DiamError::InvalidHeader);
+                }
+                let ac_bits = br.read_bits(cat)?;
+                let val = ydct_receive_extend(ac_bits, cat) as i16;
+                let zi = ZZ.get(k).copied().ok_or(DiamError::InvalidHeader)?;
+                if let Some(slot) = blk.get_mut(zi) {
+                    *slot = val;
+                }
+                k += 1;
+            }
+            comp.push(blk);
+        }
+        if let Some(dst) = blocks.get_mut(ci) {
+            *dst = comp;
+        }
+    }
+    Ok(DecodedYcbcrDctBlocks {
+        width,
+        height,
+        subsampling,
+        quant_tables,
+        blocks,
+    })
+}
+
+/// Renders [`DecodedYcbcrDctBlocks`] to tightly packed `RGBA8` pixels via dequantization,
+/// `jxl_idct8x8`, nearest-neighbor chroma upsampling, `+128` level shift, and `YCbCr -> sRGB`.
+#[cfg(feature = "alloc")]
+pub(crate) fn decode_ycbcr_dct_blocks_to_rgba(
+    dct: &DecodedYcbcrDctBlocks,
+    dst_rgba: &mut [u8],
+) -> Result<(u32, u32), DiamError> {
+    let wi = dct.width as usize;
+    let hi = dct.height as usize;
+    let req = wi
+        .checked_mul(hi)
+        .and_then(|p| p.checked_mul(4))
+        .ok_or(DiamError::DecompressionBomb)?;
+    if dst_rgba.len() < req || wi == 0 || hi == 0 {
+        return Err(DiamError::OutputBufferTooSmall);
+    }
+    let grid = ycbcr_block_grid(dct.width, dct.height, dct.subsampling);
+    let mut planes: [Vec<i32>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    let mut dims = [(0usize, 0usize); 3];
+    for (ci, &(gx, gy)) in grid.iter().enumerate() {
+        let pw = gx.checked_mul(8).ok_or(DiamError::InvalidHeader)?;
+        let ph = gy.checked_mul(8).ok_or(DiamError::InvalidHeader)?;
+        if let Some(d) = dims.get_mut(ci) {
+            *d = (pw, ph);
+        }
+        let mut plane = vec![0i32; pw.checked_mul(ph).ok_or(DiamError::InvalidHeader)?];
+        let qt = dct.quant_tables.get(ci).ok_or(DiamError::InvalidHeader)?;
+        let comp_blocks = dct.blocks.get(ci).ok_or(DiamError::InvalidHeader)?;
+        for by in 0..gy {
+            for bx in 0..gx {
+                let bi = by * gx + bx;
+                let blk = comp_blocks.get(bi).ok_or(DiamError::InvalidHeader)?;
+                let mut deq = [0i32; 64];
+                for (i, d) in deq.iter_mut().enumerate() {
+                    let c = i32::from(blk.get(i).copied().unwrap_or(0));
+                    let q = i32::from(qt.get(i).copied().unwrap_or(1));
+                    *d = c.saturating_mul(q);
+                }
+                let mut spatial = [0i32; 64];
+                super::vardct::jxl_idct8x8(&deq, &mut spatial);
+                for sy in 0..8usize {
+                    let py = by * 8 + sy;
+                    for sx in 0..8usize {
+                        let px = bx * 8 + sx;
+                        if let Some(slot) = plane.get_mut(py * pw + px) {
+                            *slot = spatial.get(sy * 8 + sx).copied().unwrap_or(0);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(dst) = planes.get_mut(ci) {
+            *dst = plane;
+        }
+    }
+    let (hshift, vshift) = match dct.subsampling {
+        JpegSubsampling::S444 => (0usize, 0usize),
+        JpegSubsampling::S422 => (1usize, 0usize),
+        JpegSubsampling::S420 => (1usize, 1usize),
+    };
+    let (yw, _) = dims[0];
+    let (cw, _) = dims[1];
+    for y in 0..hi {
+        let cy = y >> vshift;
+        for x in 0..wi {
+            let cx = x >> hshift;
+            let yv = planes[0].get(y * yw + x).copied().unwrap_or(0) as f32 + 128.0;
+            let cb = planes[1].get(cy * cw + cx).copied().unwrap_or(0) as f32;
+            let cr = planes[2].get(cy * cw + cx).copied().unwrap_or(0) as f32;
+            let r = (yv + 1.402 * cr).clamp(0.0, 255.0) as u8;
+            let g = (yv - 0.344_136 * cb - 0.714_136 * cr).clamp(0.0, 255.0) as u8;
+            let b = (yv + 1.772 * cb).clamp(0.0, 255.0) as u8;
+            let di = (y * wi + x) * 4;
+            if let Some(out) = dst_rgba.get_mut(di..di + 4) {
+                out.copy_from_slice(&[r, g, b, 255]);
+            }
+        }
+    }
+    Ok((dct.width, dct.height))
 }
 
 #[cfg(test)]
@@ -1261,7 +1965,11 @@ mod tests {
             (200, 100, 50),
             (30, 180, 220),
         ] {
-            let [x, y, bl] = srgb_rgba_to_xyb(r, g, b);
+            let mut xv = [0.0_f32; 1];
+            let mut yv = [0.0_f32; 1];
+            let mut bv = [0.0_f32; 1];
+            crate::jxl::simd::srgb_rgba8_to_xyb_row(&[r, g, b, 255], &mut xv, &mut yv, &mut bv);
+            let (x, y, bl) = (xv[0], yv[0], bv[0]);
             assert!(x.is_finite() && y.is_finite() && bl.is_finite());
         }
     }

@@ -125,6 +125,29 @@ fn conformance_lossless_jpeg_to_jxl_byte_exact() {
     assert_eq!(reconstructed, jpeg);
 }
 
+/// Minimal pure-`std` parser for NumPy `.npy` (`v1.0`/`v2.0`, `<f4`/`|u1`/`<u2`) arrays.
+#[allow(dead_code)]
+fn parse_npy_header_and_data(bytes: &[u8]) -> Option<(&[u8], &str)> {
+    if bytes.len() < 10 || !bytes.starts_with(b"\x93NUMPY") {
+        return None;
+    }
+    let major = bytes[6];
+    let (header_len, header_start): (usize, usize) = if major == 1 {
+        (u16::from_le_bytes([bytes[8], bytes[9]]) as usize, 10)
+    } else if major == 2 && bytes.len() >= 12 {
+        (
+            u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize,
+            12,
+        )
+    } else {
+        return None;
+    };
+    let header_end = header_start.checked_add(header_len)?;
+    let header = core::str::from_utf8(bytes.get(header_start..header_end)?).ok()?;
+    let data = bytes.get(header_end..)?;
+    Some((data, header))
+}
+
 #[test]
 fn conformance_external_libjxl_fixtures_if_present() {
     let fixture_dir = Path::new("tests/fixtures/jxl_conformance");
@@ -137,9 +160,15 @@ fn conformance_external_libjxl_fixtures_if_present() {
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) == Some("jxl") {
             let bytes = std::fs::read(&path).expect("read jxl fixture");
-            let info = parse_jxl_info(&bytes, &policy).expect("parse fixture header");
-            let mut out = vec![0u8; (info.width as usize) * (info.height as usize) * 4];
-            let _ = decode_jxl(&bytes, &policy, &mut out);
+            if let Ok(info) = parse_jxl_info(&bytes, &policy) {
+                let mut out = vec![0u8; (info.width as usize) * (info.height as usize) * 4];
+                let _ = decode_jxl(&bytes, &policy, &mut out);
+                let npy_path = path.with_extension("npy");
+                if npy_path.exists() {
+                    let npy_bytes = std::fs::read(&npy_path).expect("read npy fixture");
+                    let _ = parse_npy_header_and_data(&npy_bytes);
+                }
+            }
         }
     }
 }

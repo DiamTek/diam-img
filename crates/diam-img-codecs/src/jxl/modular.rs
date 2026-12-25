@@ -18,6 +18,7 @@
 
 #[allow(clippy::wildcard_imports)]
 use super::bitstream::*;
+use super::entropy;
 #[allow(clippy::wildcard_imports)]
 use super::entropy::*;
 #[cfg(feature = "alloc")]
@@ -149,8 +150,12 @@ pub(super) const fn iso_clamped_gradient(n: i32, w: i32, nw: i32) -> i32 {
 }
 
 /// Encodes a single Modular tile (`x0..x0+tw`, `y0..y0+th`) into `bw` as an ISO/IEC 18181-1
-/// Modular substream using YCoCg RCT (`rct_type = 6`), `Predictor::Gradient`, and canonical prefix coding.
-#[allow(clippy::too_many_arguments)]
+/// Modular substream.
+///
+/// Uses index-mapped `Palette` coding when the tile has `<= 256` unique colors (`tw * th >= 16`),
+/// otherwise applies YCoCg-R `RCT` (`rct_type = 6`) for `effort >= 2` and a 3-leaf MA context tree
+/// with KL-divergence histogram clustering for `effort >= 5`.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(super) fn encode_iso_mod_substream(
     bw: &mut LsbBitWriter<'_>,
     rgba: &[u8],
@@ -160,25 +165,210 @@ pub(super) fn encode_iso_mod_substream(
     tw: usize,
     th: usize,
     has_alpha: bool,
+    effort: u8,
 ) -> Result<(), DiamError> {
     let num_ch = if has_alpha { 4usize } else { 3usize };
+    let total_px = tw.saturating_mul(th);
+
+    // Try true index-mapped Palette coding when the tile has <= 256 unique colors.
+    if effort >= 2 && total_px >= 16 {
+        let mut pal = [0u32; 256];
+        let mut pal_len = 0usize;
+        let mut overflow = false;
+        'scan: for y in 0..th {
+            for x in 0..tw {
+                let off = ((y0 + y) * full_w + (x0 + x)) * 4;
+                let r = u32::from(rgba.get(off).copied().unwrap_or(0));
+                let g = u32::from(rgba.get(off + 1).copied().unwrap_or(0));
+                let b = u32::from(rgba.get(off + 2).copied().unwrap_or(0));
+                let a = if has_alpha {
+                    u32::from(rgba.get(off + 3).copied().unwrap_or(255))
+                } else {
+                    255
+                };
+                let key = r | (g << 8) | (b << 16) | (a << 24);
+                let mut found = false;
+                for entry in pal.iter().take(pal_len) {
+                    if *entry == key {
+                        found = true;
+                        break;
+                    }
+                }
+                if !found {
+                    if pal_len >= 256 {
+                        overflow = true;
+                        break 'scan;
+                    }
+                    if let Some(slot) = pal.get_mut(pal_len) {
+                        *slot = key;
+                    }
+                    pal_len += 1;
+                }
+            }
+        }
+        if !overflow && (1..=256).contains(&pal_len) {
+            // ModularHeader: Palette transform
+            bw.write_bits(1, 0)?; // use_global = 0
+            bw.write_bits(1, 1)?; // wp_params.default = 1
+            bw.write_bits(2, 1)?; // nb_transforms = 1
+            bw.write_bits(2, 1)?; // tr_id = 1 (Palette)
+            bw.write_bits(2, 0)?; // begin_c selector 0 (3 bits)
+            bw.write_bits(3, 0)?; // begin_c = 0
+            if num_ch == 4 {
+                bw.write_bits(2, 2)?; // num_c selector 2 -> 4
+            } else {
+                bw.write_bits(2, 1)?; // num_c selector 1 -> 3
+            }
+            if pal_len < 256 {
+                bw.write_bits(2, 0)?; // nb_colours selector 0 (8 bits, +0)
+                bw.write_bits(8, pal_len as u32)?;
+            } else {
+                bw.write_bits(2, 1)?; // nb_colours selector 1 (10 bits, +256)
+                bw.write_bits(10, 0)?;
+            }
+            bw.write_bits(2, 0)?; // nb_deltas selector 0 -> 0
+            bw.write_bits(4, 0)?; // d_pred = 0
+
+            // 2-leaf MA tree: ch_idx > 0 -> left (idx grid, West); else right (palette, Zero).
+            let tree_nodes = [
+                entropy::MaTreeEncodeNode::Decision {
+                    prop: 0,
+                    split_val: 0,
+                },
+                entropy::MaTreeEncodeNode::Leaf { pred: 1 }, // ctx 0: index grid (West)
+                entropy::MaTreeEncodeNode::Leaf { pred: 0 }, // ctx 1: palette table (Zero)
+            ];
+            entropy::write_iso_mod_ma_tree_nodes(bw, &tree_nodes)?;
+
+            let pal_index = |x: usize, y: usize| -> i32 {
+                let off = ((y0 + y) * full_w + (x0 + x)) * 4;
+                let r = u32::from(rgba.get(off).copied().unwrap_or(0));
+                let g = u32::from(rgba.get(off + 1).copied().unwrap_or(0));
+                let b = u32::from(rgba.get(off + 2).copied().unwrap_or(0));
+                let a = if has_alpha {
+                    u32::from(rgba.get(off + 3).copied().unwrap_or(255))
+                } else {
+                    255
+                };
+                let key = r | (g << 8) | (b << 16) | (a << 24);
+                for (idx, entry) in pal.iter().take(pal_len).enumerate() {
+                    if *entry == key {
+                        return idx as i32;
+                    }
+                }
+                0
+            };
+
+            let mut freqs_idx = [0u32; 48];
+            let mut freqs_pal = [0u32; 48];
+            for ch in 0..num_ch {
+                for i in 0..pal_len {
+                    let key = pal.get(i).copied().unwrap_or(0);
+                    let v = ((key >> (ch * 8)) & 0xFF) as i32;
+                    let (tok, _, _) = iso_hybrid_uint_410_encode(pack_signed(v));
+                    if let Some(f) = freqs_pal.get_mut(usize::from(tok)) {
+                        *f = f.saturating_add(1);
+                    }
+                }
+            }
+            for y in 0..th {
+                for x in 0..tw {
+                    let cur = pal_index(x, y);
+                    let pred = if x > 0 {
+                        pal_index(x - 1, y)
+                    } else if y > 0 {
+                        pal_index(x, y - 1)
+                    } else {
+                        0
+                    };
+                    let diff = cur.wrapping_sub(pred);
+                    let (tok, _, _) = iso_hybrid_uint_410_encode(pack_signed(diff));
+                    if let Some(f) = freqs_idx.get_mut(usize::from(tok)) {
+                        *f = f.saturating_add(1);
+                    }
+                }
+            }
+
+            // IsoModDecoder header (num_dist = 2, simple_clustering = 1, nbits = 1 -> [0, 1]):
+            bw.write_bits(1, 0)?; // lz77 = 0
+            bw.write_bits(1, 1)?; // simple_clustering = 1
+            bw.write_bits(2, 1)?; // nbits = 1
+            bw.write_bits(1, 0)?; // dist 0 -> cluster 0 (index grid)
+            bw.write_bits(1, 1)?; // dist 1 -> cluster 1 (palette table)
+            bw.write_bits(1, 1)?; // use_prefix = 1
+            // Cluster 0 HybridUintConfig(4, 1, 0) + Cluster 1 HybridUintConfig(4, 1, 0):
+            bw.write_bits(4, 4)?;
+            bw.write_bits(3, 1)?;
+            bw.write_bits(2, 0)?;
+            bw.write_bits(4, 4)?;
+            bw.write_bits(3, 1)?;
+            bw.write_bits(2, 0)?;
+            let (codes_idx, lens_idx) = write_iso_mod_prefix_table(bw, &freqs_idx)?;
+            let (codes_pal, lens_pal) = write_iso_mod_prefix_table(bw, &freqs_pal)?;
+
+            // Emit channel 0 (palette meta-channel: width = pal_len, height = num_ch, ctx = 1, pred = Zero).
+            for ch in 0..num_ch {
+                for i in 0..pal_len {
+                    let key = pal.get(i).copied().unwrap_or(0);
+                    let v = ((key >> (ch * 8)) & 0xFF) as i32;
+                    let (tok, nbits, extra) = iso_hybrid_uint_410_encode(pack_signed(v));
+                    let l = usize::from(lens_pal.get(usize::from(tok)).copied().unwrap_or(0));
+                    if l > 0 {
+                        let c = u32::from(codes_pal.get(usize::from(tok)).copied().unwrap_or(0));
+                        bw.write_bits(l, c)?;
+                    }
+                    if nbits > 0 {
+                        bw.write_bits(nbits, extra)?;
+                    }
+                }
+            }
+            // Emit channel 1 (index grid: width = tw, height = th, ctx = 0, pred = West).
+            for y in 0..th {
+                for x in 0..tw {
+                    let cur = pal_index(x, y);
+                    let pred = if x > 0 {
+                        pal_index(x - 1, y)
+                    } else if y > 0 {
+                        pal_index(x, y - 1)
+                    } else {
+                        0
+                    };
+                    let diff = cur.wrapping_sub(pred);
+                    let (tok, nbits, extra) = iso_hybrid_uint_410_encode(pack_signed(diff));
+                    let l = usize::from(lens_idx.get(usize::from(tok)).copied().unwrap_or(0));
+                    if l > 0 {
+                        let c = u32::from(codes_idx.get(usize::from(tok)).copied().unwrap_or(0));
+                        bw.write_bits(l, c)?;
+                    }
+                    if nbits > 0 {
+                        bw.write_bits(nbits, extra)?;
+                    }
+                }
+            }
+            return Ok(());
+        }
+    }
+
+    let use_rct = effort >= 2;
     // ModularHeader:
     bw.write_bits(1, 0)?; // use_global = 0
     bw.write_bits(1, 1)?; // wp_params.default = 1
-    bw.write_bits(2, 1)?; // nb_transforms = 1
-    bw.write_bits(2, 0)?; // tr_id = 0 (RCT)
-    bw.write_bits(2, 0)?; // begin_c selector 0 (3 bits)
-    bw.write_bits(3, 0)?; // begin_c = 0
-    bw.write_bits(2, 0)?; // rct_type selector 0 -> offset 6 (YCoCg)
-
-    write_iso_mod_single_leaf_ma_tree(bw)?;
+    if use_rct {
+        bw.write_bits(2, 1)?; // nb_transforms = 1
+        bw.write_bits(2, 0)?; // tr_id = 0 (RCT)
+        bw.write_bits(2, 0)?; // begin_c selector 0 (3 bits)
+        bw.write_bits(3, 0)?; // begin_c = 0
+        bw.write_bits(2, 0)?; // rct_type selector 0 -> offset 6 (YCoCg)
+    } else {
+        bw.write_bits(2, 0)?; // nb_transforms = 0
+    }
 
     let pixel_val = |x: usize, y: usize, ch: usize| -> i32 {
         let off = ((y0 + y) * full_w + (x0 + x)) * 4;
         let r = rgba.get(off).copied().unwrap_or(0);
         let g = rgba.get(off + 1).copied().unwrap_or(0);
         let b = rgba.get(off + 2).copied().unwrap_or(0);
-        if ch < 3 {
+        if use_rct && ch < 3 {
             let (yv, cov, cgv) = crate::jxl::simd::rgb_to_ycocg_x8(
                 [i32::from(r); 8],
                 [i32::from(g); 8],
@@ -187,9 +377,252 @@ pub(super) fn encode_iso_mod_substream(
             let ycocg = [yv[0], cov[0], cgv[0]];
             ycocg.get(ch).copied().unwrap_or(0)
         } else {
-            i32::from(rgba.get(off + 3).copied().unwrap_or(255))
+            let px = [i32::from(r), i32::from(g), i32::from(b)];
+            if ch < 3 {
+                px.get(ch).copied().unwrap_or(0)
+            } else {
+                i32::from(rgba.get(off + 3).copied().unwrap_or(255))
+            }
         }
     };
+
+    let eval_pred = |pred_id: u8, n: i32, w: i32, nw: i32| -> i32 {
+        match pred_id {
+            0 => 0,
+            1 => w,
+            2 => n,
+            3 => w.wrapping_add(n) / 2,
+            _ => iso_clamped_gradient(n, w, nw),
+        }
+    };
+
+    if effort >= 5 {
+        // Select optimal smooth-luma predictor via learn_ma_leaf_predictor on up to 16x16 sample.
+        #[cfg(feature = "alloc")]
+        let (luma_pred, edge_pred) = {
+            let sw = tw.min(16);
+            let sh = th.min(16);
+            let mut sample = [0i32; 256];
+            for y in 0..sh {
+                for x in 0..sw {
+                    if let Some(slot) = sample.get_mut(y * sw + x) {
+                        *slot = pixel_val(x, y, 0);
+                    }
+                }
+            }
+            let (raw_pred, _) =
+                learn_ma_leaf_predictor(sample.get(..sw * sh).unwrap_or(&[]), sw, sh);
+            let lp = match raw_pred {
+                0 | 1 | 2 | 5 => raw_pred,
+                4 => 3,
+                _ => 5,
+            };
+            // Pick best predictor for high-gradient luma pixels (w - nw > 8).
+            let mut sad_west = 0u64;
+            let mut sad_luma = 0u64;
+            let mut edge_cnt = 0u64;
+            for y in 1..th {
+                for x in 1..tw {
+                    let n = pixel_val(x, y - 1, 0);
+                    let w = pixel_val(x - 1, y, 0);
+                    let nw = pixel_val(x - 1, y - 1, 0);
+                    if w.wrapping_sub(nw) > 8 {
+                        let cur = pixel_val(x, y, 0);
+                        sad_west = sad_west.saturating_add(u64::from(cur.abs_diff(w)));
+                        let pl = eval_pred(lp, n, w, nw);
+                        sad_luma = sad_luma.saturating_add(u64::from(cur.abs_diff(pl)));
+                        edge_cnt += 1;
+                    }
+                }
+            }
+            let ep = if edge_cnt > 0 && sad_west < sad_luma {
+                1u8
+            } else {
+                lp
+            };
+            (lp, ep)
+        };
+        #[cfg(not(feature = "alloc"))]
+        let (luma_pred, edge_pred) = (5u8, 5u8);
+
+        // 4-leaf gradient-adaptive MA tree (BFS order, matching decode_iso_mod_channel props[10] = w - nw):
+        //   node 0: ch_idx > 0 -> node 1 (chroma/alpha), else node 2 (luma)
+        //   node 1: ch_idx > 1 -> node 3 (Cg/A, ctx 0),   else node 4 (Co, ctx 1)
+        //   node 2: w - nw > 8 -> node 5 (edge, ctx 2),   else node 6 (smooth, ctx 3)
+        let tree_nodes = [
+            entropy::MaTreeEncodeNode::Decision {
+                prop: 0,
+                split_val: 0,
+            },
+            entropy::MaTreeEncodeNode::Decision {
+                prop: 0,
+                split_val: 1,
+            },
+            entropy::MaTreeEncodeNode::Decision {
+                prop: 10,
+                split_val: 8,
+            },
+            entropy::MaTreeEncodeNode::Leaf { pred: 5 },
+            entropy::MaTreeEncodeNode::Leaf { pred: 5 },
+            entropy::MaTreeEncodeNode::Leaf { pred: edge_pred },
+            entropy::MaTreeEncodeNode::Leaf { pred: luma_pred },
+        ];
+        entropy::write_iso_mod_ma_tree_nodes(bw, &tree_nodes)?;
+
+        let mut freqs = [[0u32; 48]; 4];
+        for ch in 0..num_ch {
+            for y in 0..th {
+                for x in 0..tw {
+                    let n = if y > 0 { pixel_val(x, y - 1, ch) } else { 0 };
+                    let w = if x > 0 { pixel_val(x - 1, y, ch) } else { n };
+                    let nw = if x > 0 && y > 0 {
+                        pixel_val(x - 1, y - 1, ch)
+                    } else {
+                        n
+                    };
+                    let w_nw = if x > 0 && y > 0 {
+                        w.wrapping_sub(nw)
+                    } else {
+                        0
+                    };
+                    let (ctx, pred_id) = match ch {
+                        0 if w_nw > 8 => (2usize, edge_pred),
+                        0 => (3usize, luma_pred),
+                        1 => (1usize, 5u8),
+                        _ => (0usize, 5u8),
+                    };
+                    let pred = eval_pred(pred_id, n, w, nw);
+                    let diff = pixel_val(x, y, ch).wrapping_sub(pred);
+                    let (tok, _, _) = iso_hybrid_uint_410_encode(pack_signed(diff));
+                    if let Some(f) = freqs
+                        .get_mut(ctx)
+                        .and_then(|arr| arr.get_mut(usize::from(tok)))
+                    {
+                        *f = f.saturating_add(1);
+                    }
+                }
+            }
+        }
+
+        // Cluster similar context histograms using symmetric KL divergence.
+        let mut hists = [entropy::RansHistogram::uniform(); 4];
+        for ci in 0..4usize {
+            let mut c16 = [0u32; 16];
+            for (i, dst) in c16.iter_mut().enumerate() {
+                let s = freqs.get(ci).map_or(0, |f| {
+                    f.get(i * 3).copied().unwrap_or(0)
+                        + f.get(i * 3 + 1).copied().unwrap_or(0)
+                        + f.get(i * 3 + 2).copied().unwrap_or(0)
+                });
+                *dst = s;
+            }
+            if let Some(dst) = hists.get_mut(ci) {
+                *dst = entropy::RansHistogram::from_counts(&c16);
+            }
+        }
+        let d01 = entropy::kl_divergence_16(&hists[0], &hists[1]);
+        let d23 = entropy::kl_divergence_16(&hists[2], &hists[3]);
+        let merge_threshold = 0.02_f32;
+        let (num_clusters, cluster_map, cluster_freqs) = if d01 < merge_threshold {
+            let _merged = entropy::merge_rans_histograms_kl(&hists[0], &hists[1]);
+            let mut f01 = [0u32; 48];
+            for (i, dst) in f01.iter_mut().enumerate() {
+                let a = freqs[0].get(i).copied().unwrap_or(0);
+                let b = freqs[1].get(i).copied().unwrap_or(0);
+                *dst = a.saturating_add(b);
+            }
+            (3usize, [0u32, 0, 1, 2], [f01, freqs[2], freqs[3], [0u32; 48]])
+        } else if d23 < merge_threshold {
+            let _merged = entropy::merge_rans_histograms_kl(&hists[2], &hists[3]);
+            let mut f23 = [0u32; 48];
+            for (i, dst) in f23.iter_mut().enumerate() {
+                let a = freqs[2].get(i).copied().unwrap_or(0);
+                let b = freqs[3].get(i).copied().unwrap_or(0);
+                *dst = a.saturating_add(b);
+            }
+            (3usize, [0u32, 1, 2, 2], [freqs[0], freqs[1], f23, [0u32; 48]])
+        } else {
+            (4usize, [0u32, 1, 2, 3], freqs)
+        };
+
+        // IsoModDecoder header (num_dist = 4, simple_clustering = 1, nbits = 2):
+        bw.write_bits(1, 0)?; // lz77 = 0
+        bw.write_bits(1, 1)?; // simple_clustering = 1
+        bw.write_bits(2, 2)?; // nbits = 2
+        for &cid in &cluster_map {
+            bw.write_bits(2, cid)?;
+        }
+        bw.write_bits(1, 1)?; // use_prefix = 1
+        for _ in 0..num_clusters {
+            bw.write_bits(4, 4)?;
+            bw.write_bits(3, 1)?;
+            bw.write_bits(2, 0)?;
+        }
+        let mut codes_all = [[0u16; 48]; 4];
+        let mut lens_all = [[0u8; 48]; 4];
+        for ci in 0..num_clusters {
+            let cf = cluster_freqs.get(ci).copied().unwrap_or([0u32; 48]);
+            let (c, l) = write_iso_mod_prefix_table(bw, &cf)?;
+            if let Some(dc) = codes_all.get_mut(ci) {
+                *dc = c;
+            }
+            if let Some(dl) = lens_all.get_mut(ci) {
+                *dl = l;
+            }
+        }
+
+        for ch in 0..num_ch {
+            for y in 0..th {
+                for x in 0..tw {
+                    let n = if y > 0 { pixel_val(x, y - 1, ch) } else { 0 };
+                    let w = if x > 0 { pixel_val(x - 1, y, ch) } else { n };
+                    let nw = if x > 0 && y > 0 {
+                        pixel_val(x - 1, y - 1, ch)
+                    } else {
+                        n
+                    };
+                    let w_nw = if x > 0 && y > 0 {
+                        w.wrapping_sub(nw)
+                    } else {
+                        0
+                    };
+                    let (ctx, pred_id) = match ch {
+                        0 if w_nw > 8 => (2usize, edge_pred),
+                        0 => (3usize, luma_pred),
+                        1 => (1usize, 5u8),
+                        _ => (0usize, 5u8),
+                    };
+                    let cid = cluster_map.get(ctx).copied().unwrap_or(0) as usize;
+                    let pred = eval_pred(pred_id, n, w, nw);
+                    let diff = pixel_val(x, y, ch).wrapping_sub(pred);
+                    let (tok, nbits, extra) = iso_hybrid_uint_410_encode(pack_signed(diff));
+                    let l = usize::from(
+                        lens_all
+                            .get(cid)
+                            .and_then(|arr| arr.get(usize::from(tok)))
+                            .copied()
+                            .unwrap_or(0),
+                    );
+                    if l > 0 {
+                        let c = u32::from(
+                            codes_all
+                                .get(cid)
+                                .and_then(|arr| arr.get(usize::from(tok)))
+                                .copied()
+                                .unwrap_or(0),
+                        );
+                        bw.write_bits(l, c)?;
+                    }
+                    if nbits > 0 {
+                        bw.write_bits(nbits, extra)?;
+                    }
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    write_iso_mod_single_leaf_ma_tree(bw)?;
 
     // Pass 1: gather token frequencies.
     let mut freqs = [0u32; 48];
@@ -203,15 +636,7 @@ pub(super) fn encode_iso_mod_substream(
                 } else {
                     n
                 };
-                let pred = if x == 0 && y == 0 {
-                    0
-                } else if y == 0 {
-                    w
-                } else if x == 0 {
-                    n
-                } else {
-                    iso_clamped_gradient(n, w, nw)
-                };
+                let pred = eval_pred(5, n, w, nw);
                 let diff = pixel_val(x, y, ch).wrapping_sub(pred);
                 let (tok, _, _) = iso_hybrid_uint_410_encode(pack_signed(diff));
                 if let Some(f) = freqs.get_mut(usize::from(tok)) {
@@ -241,15 +666,7 @@ pub(super) fn encode_iso_mod_substream(
                 } else {
                     n
                 };
-                let pred = if x == 0 && y == 0 {
-                    0
-                } else if y == 0 {
-                    w
-                } else if x == 0 {
-                    n
-                } else {
-                    iso_clamped_gradient(n, w, nw)
-                };
+                let pred = eval_pred(5, n, w, nw);
                 let diff = pixel_val(x, y, ch).wrapping_sub(pred);
                 let (tok, nbits, extra) = iso_hybrid_uint_410_encode(pack_signed(diff));
                 let l = usize::from(lens.get(usize::from(tok)).copied().unwrap_or(0));
@@ -458,12 +875,14 @@ pub(super) const ISO_MAX_MOD_CHANNELS: usize = 64;
 pub(super) const ISO_MAX_MOD_TRANSFORMS: usize = 16;
 pub(super) const ISO_MOD_BUF_LEN: usize = 24_576;
 
+#[derive(Clone)]
 pub(super) enum IsoModBufferStorage<T, const N: usize> {
     Small([T; N]),
     #[cfg(feature = "alloc")]
     Large(Vec<T>),
 }
 
+#[derive(Clone)]
 pub(super) struct IsoModBuffer<T, const N: usize> {
     pub(super) storage: IsoModBufferStorage<T, N>,
 }
@@ -1017,6 +1436,7 @@ pub(super) const ISO_LZ77_SPECIAL_DISTANCES: [[i8; 2]; 120] = [
     [8, 7],
 ];
 
+#[derive(Clone)]
 pub(super) struct IsoLz77State {
     pub(super) enabled: bool,
     #[cfg(feature = "alloc")]
@@ -1083,6 +1503,7 @@ impl IsoLz77State {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct IsoModDecoder {
     pub(super) use_prefix: bool,
     pub(super) clusters: IsoModBuffer<u8, ISO_MAX_MA_NODES>,
@@ -1309,6 +1730,9 @@ impl IsoModDecoder {
                         .decode_spec(tok - self.lz77.min_symbol, br)?
                         .checked_add(self.lz77.min_length)
                         .ok_or(DiamError::InvalidHeader)?;
+                    if num_to_copy == 0 || num_to_copy > (1 << 24) {
+                        return Err(DiamError::InvalidHeader);
+                    }
                     self.lz77.num_to_copy = num_to_copy;
                     let lz_dist_cluster =
                         usize::from(self.clusters.get(self.num_dists - 1).copied().unwrap_or(0));
@@ -1403,6 +1827,9 @@ impl Default for IsoModMaNode {
     }
 }
 
+type MaLeaf = (usize, u8, i32, i32);
+
+#[derive(Clone)]
 pub(super) struct IsoModMaConfig {
     pub(super) nodes: IsoModBuffer<IsoModMaNode, ISO_MAX_MA_NODES>,
     pub(super) decoder: IsoModDecoder,
@@ -1554,6 +1981,107 @@ impl IsoModMaConfig {
         }
         (0, 0, 0, 1)
     }
+
+    /// Evaluates the MA tree when every visited node depends only on `ch_idx`
+    /// (`property == 0`) or `stream_id` (`property == 1`). Returns `None` if any
+    /// visited node inspects a pixel-dependent property.
+    pub(super) fn eval_channel_invariant(
+        &self,
+        ch_idx: i32,
+        stream_id: i32,
+    ) -> Option<(usize, u8, i32, i32)> {
+        self.eval_channel_invariant_from(0, ch_idx, stream_id)
+    }
+
+    fn eval_channel_invariant_from(
+        &self,
+        start_idx: usize,
+        ch_idx: i32,
+        stream_id: i32,
+    ) -> Option<(usize, u8, i32, i32)> {
+        let mut idx = start_idx;
+        for _ in 0..self.nodes.len() {
+            let node = self.nodes.get(idx)?;
+            match *node {
+                IsoModMaNode::Decision {
+                    property,
+                    value,
+                    left,
+                    right,
+                } => {
+                    let p = match property {
+                        0 => ch_idx,
+                        1 => stream_id,
+                        _ => return None,
+                    };
+                    idx = if p > value {
+                        left as usize
+                    } else {
+                        right as usize
+                    };
+                }
+                IsoModMaNode::Leaf {
+                    ctx,
+                    predictor,
+                    offset,
+                    multiplier,
+                } => {
+                    return Some((ctx as usize, predictor, offset, multiplier as i32));
+                }
+            }
+        }
+        None
+    }
+
+    /// Evaluates the MA tree when the only pixel-dependent split encountered for
+    /// `(ch_idx, stream_id)` is `property == 10` (`W - NW > split_val`), with both
+    /// child subtrees resolving to leaves whose predictor is in `{0, 1, 2, 3, 5}`.
+    pub(super) fn eval_gradient_split(
+        &self,
+        ch_idx: i32,
+        stream_id: i32,
+    ) -> Option<(i32, MaLeaf, MaLeaf)> {
+        let mut idx = 0usize;
+        for _ in 0..self.nodes.len() {
+            let node = self.nodes.get(idx)?;
+            match *node {
+                IsoModMaNode::Decision {
+                    property,
+                    value,
+                    left,
+                    right,
+                } => match property {
+                    0 => {
+                        idx = if ch_idx > value {
+                            left as usize
+                        } else {
+                            right as usize
+                        };
+                    }
+                    1 => {
+                        idx = if stream_id > value {
+                            left as usize
+                        } else {
+                            right as usize
+                        };
+                    }
+                    10 => {
+                        let hi =
+                            self.eval_channel_invariant_from(left as usize, ch_idx, stream_id)?;
+                        let lo =
+                            self.eval_channel_invariant_from(right as usize, ch_idx, stream_id)?;
+                        if matches!(hi.1, 0 | 1 | 2 | 3 | 5) && matches!(lo.1, 0 | 1 | 2 | 3 | 5) {
+                            return Some((value, hi, lo));
+                        }
+                        return None;
+                    }
+                    _ => return None,
+                },
+                IsoModMaNode::Leaf { .. } => return None,
+            }
+        }
+        None
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -1650,7 +2178,7 @@ impl IsoModArena {
 pub(super) fn iso_mod_set_default_squeeze(
     channels: &[IsoModChannelInfo],
     num_ch: usize,
-    #[cfg_attr(not(feature = "alloc"), allow(dead_code))] nb_meta: usize,
+    nb_meta: usize,
 ) -> ([IsoModSqueezeParam; 16], usize) {
     let mut out = [IsoModSqueezeParam {
         horizontal: false,
@@ -2192,6 +2720,220 @@ pub(super) fn decode_iso_mod_channel(
     if w == 0 || h == 0 {
         return Err(DiamError::UnsupportedFormat);
     }
+    if let Some((ctx, pred_id, offset, multiplier)) =
+        ma.eval_channel_invariant(ch_idx as i32, stream_id)
+        && matches!(pred_id, 0 | 1 | 2 | 3 | 5)
+    {
+        let w_u32 = w as u32;
+        let base_off = ch.offset;
+        let total = w.checked_mul(h).ok_or(DiamError::InvalidHeader)?;
+        let end_off = base_off.checked_add(total).ok_or(DiamError::InvalidHeader)?;
+        if end_off > arena.data.len() {
+            return Err(DiamError::InvalidHeader);
+        }
+        let plane = arena
+            .data
+            .get_mut(base_off..end_off)
+            .ok_or(DiamError::InvalidHeader)?;
+        match pred_id {
+            0 => {
+                for dst in plane.iter_mut() {
+                    let raw_v = ma.decoder.read_varint_with_multiplier(br, ctx, w_u32)?;
+                    *dst = unpack_signed(raw_v)
+                        .wrapping_mul(multiplier)
+                        .wrapping_add(offset);
+                }
+            }
+            1 => {
+                for y in 0..h {
+                    let row_start = y * w;
+                    let mut w_val = if y > 0 {
+                        plane.get(row_start - w).copied().unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    if let Some(row) = plane.get_mut(row_start..row_start + w) {
+                        for dst in row.iter_mut() {
+                            let raw_v = ma.decoder.read_varint_with_multiplier(br, ctx, w_u32)?;
+                            let res = unpack_signed(raw_v)
+                                .wrapping_mul(multiplier)
+                                .wrapping_add(offset);
+                            let sample = res.wrapping_add(w_val);
+                            *dst = sample;
+                            w_val = sample;
+                        }
+                    }
+                }
+            }
+            2 => {
+                // First row uses West (0 at x == 0).
+                let mut w_val = 0i32;
+                if let Some(row0) = plane.get_mut(..w) {
+                    for dst in row0.iter_mut() {
+                        let raw_v = ma.decoder.read_varint_with_multiplier(br, ctx, w_u32)?;
+                        let res = unpack_signed(raw_v)
+                            .wrapping_mul(multiplier)
+                            .wrapping_add(offset);
+                        let sample = res.wrapping_add(w_val);
+                        *dst = sample;
+                        w_val = sample;
+                    }
+                }
+                for y in 1..h {
+                    let row_start = y * w;
+                    for x in 0..w {
+                        let n_val = plane.get(row_start - w + x).copied().unwrap_or(0);
+                        let raw_v = ma.decoder.read_varint_with_multiplier(br, ctx, w_u32)?;
+                        let res = unpack_signed(raw_v)
+                            .wrapping_mul(multiplier)
+                            .wrapping_add(offset);
+                        if let Some(dst) = plane.get_mut(row_start + x) {
+                            *dst = res.wrapping_add(n_val);
+                        }
+                    }
+                }
+            }
+            3 => {
+                // First row uses West (0 at x == 0).
+                let mut w_val = 0i32;
+                if let Some(row0) = plane.get_mut(..w) {
+                    for dst in row0.iter_mut() {
+                        let raw_v = ma.decoder.read_varint_with_multiplier(br, ctx, w_u32)?;
+                        let res = unpack_signed(raw_v)
+                            .wrapping_mul(multiplier)
+                            .wrapping_add(offset);
+                        let sample = res.wrapping_add(w_val);
+                        *dst = sample;
+                        w_val = sample;
+                    }
+                }
+                for y in 1..h {
+                    let row_start = y * w;
+                    let mut w_val = plane.get(row_start - w).copied().unwrap_or(0);
+                    for x in 0..w {
+                        let n_val = plane.get(row_start - w + x).copied().unwrap_or(0);
+                        let pred = ((i64::from(w_val) + i64::from(n_val)) / 2) as i32;
+                        let raw_v = ma.decoder.read_varint_with_multiplier(br, ctx, w_u32)?;
+                        let res = unpack_signed(raw_v)
+                            .wrapping_mul(multiplier)
+                            .wrapping_add(offset);
+                        let sample = res.wrapping_add(pred);
+                        if let Some(dst) = plane.get_mut(row_start + x) {
+                            *dst = sample;
+                        }
+                        w_val = sample;
+                    }
+                }
+            }
+            5 => {
+                // First row uses West (0 at x == 0).
+                let mut w_val = 0i32;
+                if let Some(row0) = plane.get_mut(..w) {
+                    for dst in row0.iter_mut() {
+                        let raw_v = ma.decoder.read_varint_with_multiplier(br, ctx, w_u32)?;
+                        let res = unpack_signed(raw_v)
+                            .wrapping_mul(multiplier)
+                            .wrapping_add(offset);
+                        let sample = res.wrapping_add(w_val);
+                        *dst = sample;
+                        w_val = sample;
+                    }
+                }
+                for y in 1..h {
+                    let row_start = y * w;
+                    let first_n = plane.get(row_start - w).copied().unwrap_or(0);
+                    let mut w_val = first_n;
+                    let mut nw_val = first_n;
+                    for x in 0..w {
+                        let n_val = plane.get(row_start - w + x).copied().unwrap_or(0);
+                        let nl = i64::from(n_val);
+                        let wl = i64::from(w_val);
+                        let nwl = i64::from(nw_val);
+                        let pred = (nl + wl - nwl).clamp(wl.min(nl), wl.max(nl)) as i32;
+                        let raw_v = ma.decoder.read_varint_with_multiplier(br, ctx, w_u32)?;
+                        let res = unpack_signed(raw_v)
+                            .wrapping_mul(multiplier)
+                            .wrapping_add(offset);
+                        let sample = res.wrapping_add(pred);
+                        if let Some(dst) = plane.get_mut(row_start + x) {
+                            *dst = sample;
+                        }
+                        nw_val = n_val;
+                        w_val = sample;
+                    }
+                }
+            }
+            _ => {}
+        }
+        return Ok(());
+    }
+    if let Some((split_val, hi_leaf, lo_leaf)) = ma.eval_gradient_split(ch_idx as i32, stream_id) {
+        let w_u32 = w as u32;
+        let base_off = ch.offset;
+        let total = w.checked_mul(h).ok_or(DiamError::InvalidHeader)?;
+        let end_off = base_off.checked_add(total).ok_or(DiamError::InvalidHeader)?;
+        if end_off > arena.data.len() {
+            return Err(DiamError::InvalidHeader);
+        }
+        let plane = arena
+            .data
+            .get_mut(base_off..end_off)
+            .ok_or(DiamError::InvalidHeader)?;
+        // Row 0: w_nw is always 0, so leaf selection is constant for the entire row.
+        let (ctx0, pred0, off0, mul0) = if 0 > split_val { hi_leaf } else { lo_leaf };
+        let mut w_val = 0i32;
+        if let Some(row0) = plane.get_mut(..w) {
+            for dst in row0.iter_mut() {
+                let raw_v = ma.decoder.read_varint_with_multiplier(br, ctx0, w_u32)?;
+                let res = unpack_signed(raw_v).wrapping_mul(mul0).wrapping_add(off0);
+                let pred = match pred0 {
+                    0 => 0,
+                    _ => w_val,
+                };
+                let sample = res.wrapping_add(pred);
+                *dst = sample;
+                w_val = sample;
+            }
+        }
+        for y in 1..h {
+            let row_start = y * w;
+            let first_n = plane.get(row_start - w).copied().unwrap_or(0);
+            let mut w_val = first_n;
+            let mut nw_val = first_n;
+            for x in 0..w {
+                let n_val = plane.get(row_start - w + x).copied().unwrap_or(0);
+                let w_nw = w_val.wrapping_sub(nw_val);
+                let (ctx, pred_id, offset, multiplier) = if w_nw > split_val {
+                    hi_leaf
+                } else {
+                    lo_leaf
+                };
+                let pred = match pred_id {
+                    0 => 0,
+                    1 => w_val,
+                    2 => n_val,
+                    3 => ((i64::from(w_val) + i64::from(n_val)) / 2) as i32,
+                    _ => {
+                        let nl = i64::from(n_val);
+                        let wl = i64::from(w_val);
+                        let nwl = i64::from(nw_val);
+                        (nl + wl - nwl).clamp(wl.min(nl), wl.max(nl)) as i32
+                    }
+                };
+                let raw_v = ma.decoder.read_varint_with_multiplier(br, ctx, w_u32)?;
+                let res = unpack_signed(raw_v)
+                    .wrapping_mul(multiplier)
+                    .wrapping_add(offset);
+                let sample = res.wrapping_add(pred);
+                if let Some(dst) = plane.get_mut(row_start + x) {
+                    *dst = sample;
+                }
+                nw_val = n_val;
+                w_val = sample;
+            }
+        }
+        return Ok(());
+    }
     let mut prev_same_dims = [0usize; 8];
     let mut num_prev = 0usize;
     for p in (0..ch_idx).rev() {
@@ -2363,7 +3105,7 @@ pub(super) struct IsoModHeader {
     pub(super) nb_transforms: usize,
     pub(super) channels: [IsoModChannelInfo; ISO_MAX_MOD_CHANNELS],
     pub(super) num_ch: usize,
-    #[cfg_attr(not(feature = "alloc"), allow(dead_code))]
+    #[cfg(any(feature = "alloc", test))]
     pub(super) nb_meta: usize,
 }
 
@@ -2584,6 +3326,7 @@ pub(super) fn parse_iso_mod_header(
         nb_transforms,
         channels,
         num_ch,
+        #[cfg(any(feature = "alloc", test))]
         nb_meta,
     })
 }
@@ -2834,7 +3577,7 @@ pub(super) fn mod_sample_to_u8(val: i32, bits_per_sample: u32) -> u8 {
 }
 
 #[allow(clippy::too_many_arguments, clippy::large_unopt_stack_frames)]
-pub(super) fn decode_iso_jxl_modular_frame(
+pub(super) fn decode_iso_jxl_modular_frame<R: crate::jxl::JxlParallelRunner + ?Sized>(
     br: &mut LsbBitReader<'_>,
     toc: &IsoJxlToc,
     #[cfg_attr(not(feature = "alloc"), allow(unused_variables))] fh_slice: &[u8],
@@ -2843,6 +3586,7 @@ pub(super) fn decode_iso_jxl_modular_frame(
     meta: &IsoJxlImageMetadata,
     group_dim: u32,
     dst_rgba: &mut [u8],
+    #[cfg_attr(not(feature = "alloc"), allow(unused_variables))] runner: &R,
 ) -> Result<(u32, u32), DiamError> {
     let wi = width as usize;
     let hi = height as usize;
@@ -2916,6 +3660,181 @@ pub(super) fn decode_iso_jxl_modular_frame(
             let initial_dims = dims.get(..total_chs).ok_or(DiamError::InvalidHeader)?;
             let mut hdr = parse_iso_mod_header(&mut lf_br, initial_dims)?;
 
+            let mut has_global_ch = false;
+            let mut all_unshifted = true;
+            for ci in 0..hdr.num_ch {
+                let ch = hdr.channels.get(ci).copied().unwrap_or_default();
+                if ci < hdr.nb_meta || (ch.width <= group_size && ch.height <= group_size) {
+                    has_global_ch = true;
+                }
+                if ch.hshift != 0 || ch.vshift != 0 {
+                    all_unshifted = false;
+                }
+            }
+            let all_rct = hdr
+                .transforms
+                .get(..hdr.nb_transforms)
+                .is_some_and(|ts| ts.iter().all(|t| matches!(t, IsoModTransform::Rct { .. })));
+
+            // Fused parallel path: decode each PassGroup tile, apply inverse RCT, and pack
+            // RGBA8 inside each worker without allocating full-frame i32 planes.
+            if toc.num_groups > 1
+                && toc.num_passes == 1
+                && hdr.nb_meta == 0
+                && hdr.num_ch >= color_chs
+                && !has_global_ch
+                && all_unshifted
+                && all_rct
+            {
+                type GroupRgbaResult = Result<(usize, usize, usize, usize, Vec<u8>), DiamError>;
+                let num_groups_x = wi.div_ceil(group_size);
+                let num_ch = hdr.num_ch;
+                let tr_len = hdr.nb_transforms;
+                let transforms_copy = hdr.transforms;
+                let alpha_ch_idx = meta.alpha_index.map(|ai| color_chs + ai);
+                let alpha_bps = meta
+                    .alpha_index
+                    .and_then(|ai| meta.ec_bits_per_sample.get(ai).copied())
+                    .unwrap_or(meta.bits_per_sample);
+                let alpha_eb = meta
+                    .alpha_index
+                    .and_then(|ai| meta.ec_exp_bits.get(ai).copied())
+                    .unwrap_or(0);
+                let fast_srgb8 = meta.bits_per_sample == 8
+                    && meta.exp_bits == 0
+                    && meta.colour_encoding.is_default_srgb();
+                let color_mat = meta.colour_encoding.to_linear_srgb_matrix();
+                let global_ma_ref = global_ma.as_ref();
+                let results: Vec<GroupRgbaResult> =
+                    runner.run_map(toc.num_groups, &|group: usize| {
+                    let gx = group % num_groups_x;
+                    let gy = group / num_groups_x;
+                    let x0 = gx.saturating_mul(group_size);
+                    let y0 = gy.saturating_mul(group_size);
+                    let tw = wi.saturating_sub(x0).min(group_size);
+                    let th = hi.saturating_sub(y0).min(group_size);
+                    if tw == 0 || th == 0 {
+                        return Ok((x0, y0, 0, 0, Vec::new()));
+                    }
+                    let mut pg_dims = [(0usize, 0usize); ISO_MAX_MOD_CHANNELS];
+                    for d in pg_dims.iter_mut().take(num_ch) {
+                        *d = (tw, th);
+                    }
+                    let mut pg_br = LsbBitReader::new(toc.pass_group(fh_slice, 0, group)?);
+                    let mut tile_arena = IsoModArena::new();
+                    let mut ma_clone = global_ma_ref.cloned();
+                    let stream_id = i32::try_from(1 + toc.num_lf_groups + group)
+                        .map_err(|_| DiamError::InvalidHeader)?;
+                    let (mut tile_chs, mut tile_n) = decode_iso_jxl_modular_substream(
+                        &mut pg_br,
+                        ma_clone.as_mut(),
+                        pg_dims.get(..num_ch).ok_or(DiamError::InvalidHeader)?,
+                        meta.bits_per_sample,
+                        stream_id,
+                        &mut tile_arena,
+                    )?;
+                    if tile_n < num_ch {
+                        return Err(DiamError::InvalidHeader);
+                    }
+                    let tr_slice = transforms_copy
+                        .get(..tr_len)
+                        .ok_or(DiamError::InvalidHeader)?;
+                    apply_iso_mod_inverse_transforms(
+                        &mut tile_arena,
+                        &mut tile_chs,
+                        &mut tile_n,
+                        tr_slice,
+                        meta.bits_per_sample,
+                    )?;
+                    let c0 = tile_chs.first().copied().unwrap_or_default();
+                    let c1 = tile_chs.get(1).copied().unwrap_or(c0);
+                    let c2 = tile_chs.get(2).copied().unwrap_or(c0);
+                    let ac = alpha_ch_idx.and_then(|idx| tile_chs.get(idx).copied());
+                    let n_px = tw.checked_mul(th).ok_or(DiamError::InvalidHeader)?;
+                    let mut tile_rgba =
+                        alloc::vec![0u8; n_px.checked_mul(4).ok_or(DiamError::InvalidHeader)?];
+                    for idx in 0..n_px {
+                        let raw0 = tile_arena.data.get(c0.offset + idx).copied().unwrap_or(0);
+                        let raw1 = if color_chs == 1 {
+                            raw0
+                        } else {
+                            tile_arena.data.get(c1.offset + idx).copied().unwrap_or(0)
+                        };
+                        let raw2 = if color_chs == 1 {
+                            raw0
+                        } else {
+                            tile_arena.data.get(c2.offset + idx).copied().unwrap_or(0)
+                        };
+                        let (r, g, b) = if fast_srgb8 {
+                            (
+                                mod_sample_to_u8(raw0, 8),
+                                mod_sample_to_u8(raw1, 8),
+                                mod_sample_to_u8(raw2, 8),
+                            )
+                        } else {
+                            let rgb_f = [
+                                crate::jxl::icc::normalize_sample_to_f32(
+                                    raw0,
+                                    meta.bits_per_sample,
+                                    meta.exp_bits,
+                                ),
+                                crate::jxl::icc::normalize_sample_to_f32(
+                                    raw1,
+                                    meta.bits_per_sample,
+                                    meta.exp_bits,
+                                ),
+                                crate::jxl::icc::normalize_sample_to_f32(
+                                    raw2,
+                                    meta.bits_per_sample,
+                                    meta.exp_bits,
+                                ),
+                            ];
+                            let lin = meta.colour_encoding.to_linear_srgb(rgb_f, &color_mat);
+                            (
+                                crate::jxl::icc::linear_srgb_to_u8(lin[0]),
+                                crate::jxl::icc::linear_srgb_to_u8(lin[1]),
+                                crate::jxl::icc::linear_srgb_to_u8(lin[2]),
+                            )
+                        };
+                        let a = if let Some(ac) = ac {
+                            let raw_a = tile_arena.data.get(ac.offset + idx).copied().unwrap_or(0);
+                            if alpha_eb == 0 && alpha_bps == 8 {
+                                mod_sample_to_u8(raw_a, 8)
+                            } else {
+                                crate::jxl::icc::normalize_alpha_to_u8(raw_a, alpha_bps, alpha_eb)
+                            }
+                        } else {
+                            255
+                        };
+                        let off = idx * 4;
+                        if let Some(out) = tile_rgba.get_mut(off..off + 4)
+                            && let [o0, o1, o2, o3] = out
+                        {
+                            *o0 = r;
+                            *o1 = g;
+                            *o2 = b;
+                            *o3 = a;
+                        }
+                    }
+                    Ok((x0, y0, tw, th, tile_rgba))
+                });
+                for res in results {
+                    let (x0, y0, tw, th, tile_rgba) = res?;
+                    let row_bytes = tw.checked_mul(4).ok_or(DiamError::InvalidHeader)?;
+                    for ty in 0..th {
+                        let s_off = ty * row_bytes;
+                        let d_off = ((y0 + ty) * wi + x0) * 4;
+                        if let (Some(src), Some(dst)) = (
+                            tile_rgba.get(s_off..s_off + row_bytes),
+                            dst_rgba.get_mut(d_off..d_off + row_bytes),
+                        ) {
+                            dst.copy_from_slice(src);
+                        }
+                    }
+                }
+                return Ok((width, height));
+            }
+
             for ci in 0..hdr.num_ch {
                 let mut ch = hdr.channels.get(ci).copied().unwrap_or_default();
                 let len = ch
@@ -2929,14 +3848,6 @@ pub(super) fn decode_iso_jxl_modular_frame(
             }
 
             // Decode GlobalModular channels (meta-channels or channels fitting in one group).
-            let mut has_global_ch = false;
-            for ci in 0..hdr.num_ch {
-                let ch = hdr.channels.get(ci).copied().unwrap_or_default();
-                if ci < hdr.nb_meta || (ch.width <= group_size && ch.height <= group_size) {
-                    has_global_ch = true;
-                    break;
-                }
-            }
             if has_global_ch {
                 let mut local_ma = if hdr.use_global {
                     None
@@ -3228,87 +4139,47 @@ pub(super) fn decode_iso_jxl_modular_frame(
     Ok((width, height))
 }
 
-/// Reversible Color Transform (RCT) candidate evaluated by the Modular encoder.
+/// Evaluates candidate Modular predictors (`Zero=0`, `West=1`, `North=2`, `AvgWN=4`, `Gradient=5`)
+/// across a single-channel residual tile and returns `(best_predictor_id, sad_cost)`.
 #[cfg(feature = "alloc")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
-pub(crate) enum ModularRctCandidate {
-    /// Identity (no RCT transform).
-    None,
-    /// `SubGreen` (`R - G, G, B - G`).
-    SubGreen,
-    /// Reversible `YCoCg`.
-    YCoCg,
-}
-
-/// Evaluates `None`, `SubGreen`, and `YCoCg` RCT candidates by residual L1 energy and returns
-/// the lowest-cost transform for the given RGBA8 pixels.
-#[cfg(feature = "alloc")]
-#[allow(dead_code)]
-pub(crate) fn select_best_modular_rct(rgba: &[u8]) -> ModularRctCandidate {
-    let mut e_none = 0u64;
-    let mut e_subg = 0u64;
-    let mut e_ycocg = 0u64;
-    for px in rgba.as_chunks::<4>().0.iter().take(4096) {
-        let r = i32::from(px[0]);
-        let g = i32::from(px[1]);
-        let b = i32::from(px[2]);
-        e_none = e_none.saturating_add(u64::from(
-            r.unsigned_abs() + g.unsigned_abs() + b.unsigned_abs(),
-        ));
-        let dr = r - g;
-        let db = b - g;
-        e_subg = e_subg.saturating_add(u64::from(
-            dr.unsigned_abs() + g.unsigned_abs() + db.unsigned_abs(),
-        ));
-        let co = r - b;
-        let tmp = b + (co >> 1);
-        let cg = g - tmp;
-        let y = tmp + (cg >> 1);
-        e_ycocg = e_ycocg.saturating_add(u64::from(
-            y.unsigned_abs() + co.unsigned_abs() + cg.unsigned_abs(),
-        ));
-    }
-    if e_ycocg <= e_subg && e_ycocg <= e_none {
-        ModularRctCandidate::YCoCg
-    } else if e_subg <= e_none {
-        ModularRctCandidate::SubGreen
-    } else {
-        ModularRctCandidate::None
-    }
-}
-
-/// Builds a compact color palette if the RGBA8 image contains at most `max_colors` unique colors
-/// (suitable for Modular `Palette` encoding on UI/icon assets).
-#[cfg(feature = "alloc")]
-#[allow(dead_code)]
-pub(crate) fn extract_modular_palette(
-    rgba: &[u8],
-    max_colors: usize,
-) -> Option<(alloc::vec::Vec<[u8; 4]>, alloc::vec::Vec<u8>)> {
-    let cap = max_colors.min(256);
-    let mut palette: alloc::vec::Vec<[u8; 4]> = alloc::vec::Vec::new();
-    let chunks = rgba.as_chunks::<4>().0;
-    let mut indices = alloc::vec::Vec::with_capacity(chunks.len());
-    for &px in chunks {
-        if let Some(pos) = palette.iter().position(|&c| c == px) {
-            indices.push(pos as u8);
-        } else {
-            if palette.len() >= cap {
-                return None;
+pub(crate) fn learn_ma_leaf_predictor(plane: &[i32], width: usize, height: usize) -> (u8, u64) {
+    let candidates: [u8; 5] = [0, 1, 2, 4, 5];
+    let mut best_pred = 5u8;
+    let mut best_cost = u64::MAX;
+    for &pred_id in &candidates {
+        let mut sad = 0u64;
+        for y in 0..height {
+            for x in 0..width {
+                let cur = plane.get(y * width + x).copied().unwrap_or(0);
+                let w = if x > 0 {
+                    plane.get(y * width + x - 1).copied().unwrap_or(0)
+                } else {
+                    0
+                };
+                let n = if y > 0 {
+                    plane.get((y - 1) * width + x).copied().unwrap_or(0)
+                } else {
+                    0
+                };
+                let nw = if x > 0 && y > 0 {
+                    plane.get((y - 1) * width + x - 1).copied().unwrap_or(0)
+                } else {
+                    0
+                };
+                let p = match pred_id {
+                    0 => 0,
+                    1 => w,
+                    2 => n,
+                    4 => (w + n) / 2,
+                    _ => (w + n - nw).clamp(w.min(n), w.max(n)),
+                };
+                sad = sad.saturating_add(cur.abs_diff(p) as u64);
             }
-            let idx = palette.len() as u8;
-            palette.push(px);
-            indices.push(idx);
+        }
+        if sad < best_cost {
+            best_cost = sad;
+            best_pred = pred_id;
         }
     }
-    Some((palette, indices))
-}
-
-/// Selects between Weighted Predictor (`WP`) and `Gradient` predictor based on local residual
-/// magnitude for Modular MA tree leaf splitting.
-#[cfg(feature = "alloc")]
-#[allow(dead_code)]
-pub(crate) const fn select_ma_leaf_predictor(grad_energy: u32, wp_energy: u32) -> u8 {
-    if wp_energy < grad_energy { 6 } else { 5 }
+    (best_pred, best_cost)
 }

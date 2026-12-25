@@ -248,10 +248,21 @@ pub(super) fn write_iso_image_metadata(
 }
 
 /// Writes an ISO/IEC 18181-1 `FrameHeader` for a regular lossless Modular frame (`group_dim = 256`).
+#[cfg(test)]
 pub(super) fn write_iso_frame_header(
     bw: &mut LsbBitWriter<'_>,
     has_alpha: bool,
 ) -> Result<(), DiamError> {
+    write_iso_frame_header_with_shift(bw, has_alpha, 1)
+}
+
+/// Writes an ISO/IEC 18181-1 `FrameHeader` for a regular lossless Modular frame with the given `group_size_shift` (`0..=3`, `group_dim = 128 << shift`).
+pub(super) fn write_iso_frame_header_with_shift(
+    bw: &mut LsbBitWriter<'_>,
+    has_alpha: bool,
+    group_size_shift: u8,
+) -> Result<(), DiamError> {
+    let shift = u32::from(group_size_shift & 3);
     bw.write_bits(1, 0)?; // all_default = 0
     bw.write_bits(2, 0)?; // frame_type = RegularFrame (0)
     bw.write_bits(1, 1)?; // encoding = Modular (1)
@@ -261,7 +272,7 @@ pub(super) fn write_iso_frame_header(
     if has_alpha {
         bw.write_bits(2, 0)?; // ec_upsampling = 1
     }
-    bw.write_bits(2, 1)?; // group_size_shift = 1 (256x256)
+    bw.write_bits(2, shift)?; // group_size_shift (0=128, 1=256, 2=512, 3=1024)
     bw.write_bits(2, 0)?; // num_passes = 1
     bw.write_bits(1, 0)?; // have_crop = 0
     bw.write_bits(2, 0)?; // blending_info.mode = Replace (0)
@@ -395,6 +406,10 @@ pub struct IsoJxlFrameHeader {
     pub duration: u32,
     /// Primary colour blending parameters.
     pub blending: IsoJxlBlendingInfo,
+    /// Whether the frame uses `YCbCr` colour transform (`!xyb_encoded && do_ycbcr`).
+    pub do_ycbcr: bool,
+    /// Per-channel JPEG chroma subsampling flags (`0`=none, `1`=4:2:0, `2`=4:2:2, `3`=4:4:0).
+    pub jpeg_upsampling: [u8; 3],
     /// Whether this frame is the last frame in the codestream.
     pub is_last: bool,
     /// Reference frame slot (`0..=3`) to save this frame into when not last.
@@ -480,7 +495,7 @@ pub(super) fn parse_iso_jxl_passes(
 
 /// Parses an ISO/IEC 18181-1 `FrameHeader` (starting at byte-aligned offset after `ImageMetadata`)
 /// without trailing `ZeroPadToByte`, so `TOC` begins immediately with `permuted_toc`.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(super) fn parse_iso_jxl_frame_header(
     br: &mut LsbBitReader<'_>,
 ) -> Result<IsoJxlFrameHeader, DiamError> {
@@ -517,6 +532,8 @@ pub(super) fn parse_iso_jxl_frame_header(
             crop_height: 0,
             duration: 0,
             blending: IsoJxlBlendingInfo::default(),
+            do_ycbcr: false,
+            jpeg_upsampling: [0, 0, 0],
             is_last: true,
             save_as_reference: 0,
         });
@@ -638,6 +655,8 @@ pub(super) fn parse_iso_jxl_frame_header(
         crop_height: 0,
         duration: 0,
         blending: IsoJxlBlendingInfo::default(),
+        do_ycbcr: false,
+        jpeg_upsampling: [0, 0, 0],
         is_last: _is_last,
         save_as_reference: 0,
     })
@@ -646,10 +665,9 @@ pub(super) fn parse_iso_jxl_frame_header(
 pub(super) const ISO_TOC_INLINE_CAP: usize = 64;
 
 /// Logical section identifier inside an ISO/IEC 18181-1 frame `TOC`.
+#[cfg(any(feature = "alloc", test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
 pub(super) enum IsoJxlSectionKind {
-    Single,
     LfGlobal,
     LfGroup(usize),
     HfGlobal,
@@ -661,29 +679,26 @@ pub(super) enum IsoJxlSectionKind {
 /// Maps logical section indices (`LfGlobal`, `LfGroup`, `HfGlobal`, `PassGroup`)
 /// to `(byte_offset, byte_len)` pairs relative to the start of the frame payload
 /// slice passed to `parse_iso_jxl_toc`.
-#[allow(dead_code)]
 pub(super) struct IsoJxlToc {
     pub(super) is_single: bool,
+    #[cfg(any(feature = "alloc", test))]
     pub(super) num_lf_groups: usize,
+    #[cfg(any(feature = "alloc", test))]
     pub(super) num_groups: usize,
+    #[cfg(any(feature = "alloc", test))]
     pub(super) num_passes: usize,
+    #[cfg(test)]
     pub(super) num_sections: usize,
     pub(super) data_start: usize,
     pub(super) total_bytes: usize,
+    #[cfg(any(feature = "alloc", test))]
     pub(super) sections: IsoModBuffer<(usize, usize), ISO_TOC_INLINE_CAP>,
 }
 
-#[allow(dead_code)]
+#[cfg(any(feature = "alloc", test))]
 impl IsoJxlToc {
     pub(super) fn logical_index(&self, kind: IsoJxlSectionKind) -> Option<usize> {
         match kind {
-            IsoJxlSectionKind::Single => {
-                if self.is_single {
-                    Some(0)
-                } else {
-                    None
-                }
-            }
             IsoJxlSectionKind::LfGlobal => Some(0),
             IsoJxlSectionKind::LfGroup(idx) => {
                 if self.is_single {
@@ -756,6 +771,7 @@ impl IsoJxlToc {
         self.section_slice(data, IsoJxlSectionKind::PassGroup { pass, group })
     }
 
+    #[cfg(test)]
     pub(super) fn total_bytes(&self) -> usize {
         self.total_bytes
     }
@@ -894,15 +910,19 @@ pub(super) fn parse_iso_jxl_toc(
     let remaining_bytes = br.data.len().saturating_sub(data_start);
 
     let mut sections = IsoModBuffer::<(usize, usize), ISO_TOC_INLINE_CAP>::new(num_sections)?;
-    let mut running_offset = 0usize;
+    let mut running_offset_u64 = 0u64;
+    let remaining_bytes_u64 = remaining_bytes as u64;
     for i in 0..num_sections {
-        let len = (*phys_sizes.get(i).ok_or(DiamError::InvalidHeader)?) as usize;
-        let next_offset = running_offset
-            .checked_add(len)
+        let len_u32 = *phys_sizes.get(i).ok_or(DiamError::InvalidHeader)?;
+        let len = len_u32 as usize;
+        let next_offset_u64 = running_offset_u64
+            .checked_add(u64::from(len_u32))
             .ok_or(DiamError::InvalidHeader)?;
-        if next_offset > remaining_bytes {
+        if next_offset_u64 > remaining_bytes_u64 {
             return Err(DiamError::InvalidHeader);
         }
+        let running_offset =
+            usize::try_from(running_offset_u64).map_err(|_| DiamError::InvalidHeader)?;
         let logical = if let Some(ref p) = perm {
             *p.get(i).ok_or(DiamError::InvalidHeader)?
         } else {
@@ -913,17 +933,24 @@ pub(super) fn parse_iso_jxl_toc(
         } else {
             return Err(DiamError::InvalidHeader);
         }
-        running_offset = next_offset;
+        running_offset_u64 = next_offset_u64;
     }
+    let running_offset =
+        usize::try_from(running_offset_u64).map_err(|_| DiamError::InvalidHeader)?;
 
     Ok(IsoJxlToc {
         is_single,
+        #[cfg(any(feature = "alloc", test))]
         num_lf_groups,
+        #[cfg(any(feature = "alloc", test))]
         num_groups,
+        #[cfg(any(feature = "alloc", test))]
         num_passes: passes,
+        #[cfg(test)]
         num_sections,
         data_start,
         total_bytes: running_offset,
+        #[cfg(any(feature = "alloc", test))]
         sections,
     })
 }
@@ -954,10 +981,21 @@ pub(super) fn f16_bits_to_f32(bits: u16) -> f32 {
     if val.is_finite() { val } else { 0.0 }
 }
 
+/// Strictly decodes an IEEE 754 binary16 (`f16`) bit pattern, rejecting `NaN` and `±Inf`.
+#[cfg(test)]
+pub(super) fn read_iso_jxl_f16_strict(br: &mut LsbBitReader<'_>) -> Result<f32, DiamError> {
+    let bits = br.read_bits(16)? as u16;
+    if (bits & 0x7C00) == 0x7C00 {
+        return Err(DiamError::InvalidHeader);
+    }
+    Ok(f16_bits_to_f32(bits))
+}
+
 #[allow(clippy::struct_excessive_bools)]
 /// Parses ISO/IEC 18181-1 `ImageMetadata` and aligns `br` to the next byte boundary.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct IsoJxlImageMetadata {
+    pub(super) orientation: u8,
     pub(super) bits_per_sample: u32,
     pub(super) exp_bits: u32,
     pub(super) num_extra: usize,
@@ -968,6 +1006,9 @@ pub(super) struct IsoJxlImageMetadata {
     pub(super) xyb_encoded: bool,
     pub(super) is_grey: bool,
     pub(super) alpha_index: Option<usize>,
+    pub(super) alpha_associated: bool,
+    pub(super) black_index: Option<usize>,
+    pub(super) spot_index: Option<usize>,
     pub(super) have_animation: bool,
     pub(super) have_timecodes: bool,
     pub(super) colour_encoding: crate::jxl::icc::JxlColourEncoding,
@@ -979,6 +1020,7 @@ pub(super) struct IsoJxlImageMetadata {
 impl Default for IsoJxlImageMetadata {
     fn default() -> Self {
         Self {
+            orientation: 1,
             bits_per_sample: 8,
             exp_bits: 0,
             num_extra: 0,
@@ -989,6 +1031,9 @@ impl Default for IsoJxlImageMetadata {
             xyb_encoded: true,
             is_grey: false,
             alpha_index: None,
+            alpha_associated: false,
+            black_index: None,
+            spot_index: None,
             have_animation: false,
             have_timecodes: false,
             colour_encoding: crate::jxl::icc::JxlColourEncoding::default(),
@@ -1151,11 +1196,12 @@ pub(super) fn parse_iso_jxl_image_metadata(
         br.bit_pos = br.bit_pos.next_multiple_of(8);
         return Ok(IsoJxlImageMetadata::default());
     }
+    let mut orientation = 1u8;
     let mut have_animation = false;
     let mut have_timecodes = false;
     let extra_fields = br.read_bits(1)? == 1;
     if extra_fields {
-        let _orientation = br.read_bits(3)?;
+        orientation = (br.read_bits(3)? as u8) + 1;
         let have_intr = br.read_bits(1)? == 1;
         if have_intr {
             let d8 = br.read_bits(1)?;
@@ -1210,6 +1256,9 @@ pub(super) fn parse_iso_jxl_image_metadata(
     let mut ec_exp_bits = [0u32; 16];
     let mut ec_dim_shift = [0u32; 16];
     let mut alpha_index = None;
+    let mut alpha_associated = false;
+    let mut black_index = None;
+    let mut spot_index = None;
     for i in 0..num_extra {
         let default_alpha = br.read_bits(1)? == 1;
         if default_alpha {
@@ -1241,17 +1290,29 @@ pub(super) fn parse_iso_jxl_image_metadata(
         read_iso_jxl_name(br)?;
         match ty {
             0 => {
-                let _alpha_associated = br.read_bits(1)?;
+                let assoc = br.read_bits(1)? == 1;
                 if let Some(s) = ec_is_alpha.get_mut(i) {
                     *s = true;
                 }
                 if alpha_index.is_none() {
                     alpha_index = Some(i);
+                    alpha_associated = assoc;
                 }
             }
             2 => {
-                let _ = br.read_bits(32)?;
-                let _ = br.read_bits(32)?;
+                // SpotColor: 4 x 32-bit float (red, green, blue, solidity) per ISO/IEC 18181-1.
+                for _ in 0..4 {
+                    let _ = br.read_bits(32)?;
+                }
+                if spot_index.is_none() {
+                    spot_index = Some(i);
+                }
+            }
+            3 => {
+                // kBlack (CMYK key channel).
+                if black_index.is_none() {
+                    black_index = Some(i);
+                }
             }
             5 => {
                 let _ = br.read_u32_var([0, 2, 4, 8], [1, 0, 3, 19])?;
@@ -1314,6 +1375,7 @@ pub(super) fn parse_iso_jxl_image_metadata(
     }
     br.bit_pos = br.bit_pos.next_multiple_of(8);
     Ok(IsoJxlImageMetadata {
+        orientation,
         bits_per_sample,
         exp_bits,
         num_extra,
@@ -1324,6 +1386,9 @@ pub(super) fn parse_iso_jxl_image_metadata(
         xyb_encoded,
         is_grey,
         alpha_index,
+        alpha_associated,
+        black_index,
+        spot_index,
         have_animation,
         have_timecodes,
         colour_encoding,
@@ -1408,6 +1473,8 @@ pub(super) fn parse_iso_jxl_frame_header_with_meta(
                 crop_height: 0,
                 duration: 0,
                 blending: IsoJxlBlendingInfo::default(),
+                do_ycbcr: false,
+                jpeg_upsampling: [0, 0, 0],
                 is_last: true,
                 save_as_reference: 0,
             },
@@ -1421,9 +1488,15 @@ pub(super) fn parse_iso_jxl_frame_header_with_meta(
         return Err(DiamError::UnsupportedFormat);
     }
     let do_ycbcr = !meta.xyb_encoded && br.read_bits(1)? == 1;
-    if do_ycbcr {
-        return Err(DiamError::UnsupportedFormat);
-    }
+    let jpeg_upsampling = if do_ycbcr && (flags & 0x20) == 0 {
+        [
+            br.read_bits(2)? as u8,
+            br.read_bits(2)? as u8,
+            br.read_bits(2)? as u8,
+        ]
+    } else {
+        [0, 0, 0]
+    };
     let upsampling = match br.read_bits(2)? {
         0 => 1u8,
         1 => 2,
@@ -1443,6 +1516,9 @@ pub(super) fn parse_iso_jxl_frame_header_with_meta(
         }
     }
     let group_size_shift = if encoding == 1 { br.read_bits(2)? } else { 1 };
+    if group_size_shift > 3 {
+        return Err(DiamError::InvalidHeader);
+    }
     let group_dim = 128u32 << group_size_shift;
     let (x_qm_scale, b_qm_scale) = if meta.xyb_encoded && encoding == 0 {
         (br.read_bits(3)? as u8, br.read_bits(3)? as u8)
@@ -1586,9 +1662,39 @@ pub(super) fn parse_iso_jxl_frame_header_with_meta(
             crop_height,
             duration,
             blending,
+            do_ycbcr,
+            jpeg_upsampling,
             is_last,
             save_as_reference,
         },
         group_dim,
     ))
+}
+
+/// Writes an ISO/IEC 18181-1 VarDCT `FrameHeader` with `do_ycbcr = true` and `jpeg_upsampling`.
+///
+/// Assumes the preceding `ImageMetadata` was written with `xyb_encoded = false`.
+#[cfg(feature = "alloc")]
+pub(super) fn write_iso_ycbcr_frame_header(
+    bw: &mut LsbBitWriter<'_>,
+    jpeg_upsampling: [u8; 3],
+) -> Result<(), DiamError> {
+    bw.write_bits(1, 0)?; // all_default = 0
+    bw.write_bits(2, 0)?; // frame_type = RegularFrame
+    bw.write_bits(1, 0)?; // encoding = VarDCT
+    bw.write_bits(2, 0)?; // flags = 0 (U64 selector 0)
+    bw.write_bits(1, 1)?; // do_ycbcr = 1
+    for &u in &jpeg_upsampling {
+        bw.write_bits(2, u32::from(u & 3))?;
+    }
+    bw.write_bits(2, 0)?; // upsampling = 1x
+    bw.write_bits(2, 0)?; // passes: num_passes = 1
+    bw.write_bits(1, 0)?; // is_last = 1 (or single frame)
+    bw.write_bits(1, 0)?; // have_crop = 0
+    bw.write_bits(2, 0)?; // blending mode = kReplace
+    bw.write_bits(2, 0)?; // name_len = 0 (U32 selector 0)
+    bw.write_bits(1, 1)?; // restoration_filter all_default = 1
+    bw.write_bits(2, 0)?; // extensions = 0
+    bw.zero_pad_to_byte()?;
+    Ok(())
 }

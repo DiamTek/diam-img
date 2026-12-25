@@ -58,6 +58,28 @@ pub fn sanitize_bytes(
     Ok(out)
 }
 
+/// Losslessly transcodes a JPEG bitstream into an ISOBMFF JXL (`jbrd` + `jxlc`) container.
+pub fn encode_jpeg_to_jxl_bytes(jpeg: &[u8]) -> Result<Vec<u8>, u32> {
+    diam_img_codecs::jxl::encode_jpeg_to_jxl(jpeg).map_err(diam_img_core::DiamError::status_code)
+}
+
+/// Reconstructs the exact original JPEG bytes from a `jbrd` ISOBMFF JXL container.
+pub fn reconstruct_jxl_jpeg_bytes(jxl: &[u8]) -> Result<Vec<u8>, u32> {
+    diam_img_codecs::jxl::reconstruct_jxl_jpeg(jxl).map_err(diam_img_core::DiamError::status_code)
+}
+
+/// Extracts metadata box lengths (`exif_len`, `xml_len`, `jumb_len`) from a JXL container.
+pub fn extract_jxl_metadata_lengths(jxl: &[u8]) -> Result<(usize, usize, usize), u32> {
+    let policy = SecurityPolicy::default();
+    let boxes = diam_img_codecs::jxl::extract_jxl_metadata_boxes(jxl, &policy)
+        .map_err(diam_img_core::DiamError::status_code)?;
+    Ok((
+        boxes.exif.as_ref().map_or(0, Vec::len),
+        boxes.xml.as_ref().map_or(0, Vec::len),
+        boxes.jumbf.as_ref().map_or(0, Vec::len),
+    ))
+}
+
 /// Allocates `len` bytes in linear memory for host/JS callers.
 #[unsafe(no_mangle)]
 pub extern "C" fn diam_wasm_alloc(len: usize) -> *mut u8 {

@@ -142,6 +142,8 @@ pub(crate) struct JbrdBox {
     pub scans: Vec<JbrdScan>,
     /// Preserved `APPn`/`COM` intermarker blobs.
     pub intermarker_blobs: Vec<JbrdBlob>,
+    /// Optional explicit trailing pad bits (`0` or `1`) at scan and `RSTm` boundaries.
+    pub padding_bits: Vec<u8>,
 }
 
 #[cfg(feature = "alloc")]
@@ -372,6 +374,18 @@ pub(crate) fn parse_jbrd_box(data: &[u8]) -> Result<JbrdBox, DiamError> {
         });
     }
 
+    let mut padding_bits = Vec::new();
+    if cur.pos < data.len() {
+        let num_pad_bits = usize::from(cur.read_u16_be()?);
+        let pad_bytes = cur.read_slice(num_pad_bits.div_ceil(8))?;
+        padding_bits.reserve(num_pad_bits);
+        for bit_idx in 0..num_pad_bits {
+            let byte = *pad_bytes.get(bit_idx / 8).ok_or(DiamError::UnexpectedEof)?;
+            let shift = 7 - (bit_idx % 8);
+            padding_bits.push((byte >> shift) & 1);
+        }
+    }
+
     Ok(JbrdBox {
         is_gray,
         is_progressive,
@@ -385,7 +399,102 @@ pub(crate) fn parse_jbrd_box(data: &[u8]) -> Result<JbrdBox, DiamError> {
         components,
         scans,
         intermarker_blobs,
+        padding_bits,
     })
+}
+
+/// Serializes a [`JbrdBox`] into the exact binary format parsed by [`parse_jbrd_box`].
+#[cfg(feature = "alloc")]
+pub(crate) fn serialize_jbrd_box(jbrd: &JbrdBox) -> Result<Vec<u8>, DiamError> {
+    let flags = u8::from(jbrd.is_gray) | (u8::from(jbrd.is_progressive) << 1);
+    let num_markers = u8::try_from(jbrd.markers.len()).map_err(|_| DiamError::InvalidHeader)?;
+    let num_huffman =
+        u8::try_from(jbrd.huffman_tables.len()).map_err(|_| DiamError::InvalidHeader)?;
+    let num_quant = u8::try_from(jbrd.quant_tables.len()).map_err(|_| DiamError::InvalidHeader)?;
+    let num_components =
+        u8::try_from(jbrd.components.len()).map_err(|_| DiamError::InvalidHeader)?;
+    let num_scans = u8::try_from(jbrd.scans.len()).map_err(|_| DiamError::InvalidHeader)?;
+    let num_blobs =
+        u8::try_from(jbrd.intermarker_blobs.len()).map_err(|_| DiamError::InvalidHeader)?;
+
+    let mut out = Vec::with_capacity(256);
+    out.push(flags);
+    out.push(jbrd.precision);
+    out.extend_from_slice(&jbrd.width.to_be_bytes());
+    out.extend_from_slice(&jbrd.height.to_be_bytes());
+    out.extend_from_slice(&jbrd.restart_interval.to_be_bytes());
+    out.push(num_markers);
+    out.push(num_huffman);
+    out.push(num_quant);
+    out.push(num_components);
+    out.push(num_scans);
+    out.push(num_blobs);
+    out.extend_from_slice(&jbrd.markers);
+
+    for qt in &jbrd.quant_tables {
+        out.push(((qt.precision & 0x0F) << 4) | (qt.id & 0x0F));
+        for &v in &qt.values {
+            if qt.precision == 0 {
+                out.push(v as u8);
+            } else {
+                out.extend_from_slice(&v.to_be_bytes());
+            }
+        }
+    }
+
+    for ht in &jbrd.huffman_tables {
+        out.push(((ht.tc & 0x0F) << 4) | (ht.th & 0x0F));
+        out.extend_from_slice(&ht.counts);
+        out.extend_from_slice(&ht.values);
+    }
+
+    for c in &jbrd.components {
+        out.push(c.id);
+        out.push(((c.h_samp & 0x0F) << 4) | (c.v_samp & 0x0F));
+        out.push(c.tq);
+    }
+
+    for s in &jbrd.scans {
+        let ns = u8::try_from(s.components.len()).map_err(|_| DiamError::InvalidHeader)?;
+        out.push(ns);
+        for sc in &s.components {
+            out.push(sc.cs);
+            out.push(((sc.td & 0x0F) << 4) | (sc.ta & 0x0F));
+        }
+        out.push(s.ss);
+        out.push(s.se);
+        out.push(((s.ah & 0x0F) << 4) | (s.al & 0x0F));
+    }
+
+    for blob in &jbrd.intermarker_blobs {
+        out.push(blob.marker);
+        let blen = u16::try_from(blob.data.len()).map_err(|_| DiamError::InvalidHeader)?;
+        out.extend_from_slice(&blen.to_be_bytes());
+        out.extend_from_slice(&blob.data);
+    }
+
+    if !jbrd.padding_bits.is_empty() {
+        let num_pad =
+            u16::try_from(jbrd.padding_bits.len()).map_err(|_| DiamError::InvalidHeader)?;
+        out.extend_from_slice(&num_pad.to_be_bytes());
+        let mut cur_byte = 0u8;
+        let mut bits_in = 0u8;
+        for &b in &jbrd.padding_bits {
+            cur_byte = (cur_byte << 1) | (b & 1);
+            bits_in += 1;
+            if bits_in == 8 {
+                out.push(cur_byte);
+                cur_byte = 0;
+                bits_in = 0;
+            }
+        }
+        if bits_in > 0 {
+            cur_byte <<= 8 - bits_in;
+            out.push(cur_byte);
+        }
+    }
+
+    Ok(out)
 }
 
 /// Canonical JPEG Huffman encoding lookup entry `(code, bit_len)`.
@@ -455,10 +564,17 @@ impl<'a> JpegBitWriter<'a> {
         }
     }
 
-    fn flush_ones(&mut self) {
+    fn flush_with_pad_bits(&mut self, pad_bits: &[u8], cursor: &mut usize) {
         if self.bit_count > 0 {
             let pad = 8 - self.bit_count;
-            let fill = ((1u16 << pad) - 1) & 0xFF;
+            let mut fill = 0u16;
+            for _ in 0..pad {
+                let bit = pad_bits.get(*cursor).copied().unwrap_or(1) & 1;
+                if *cursor < pad_bits.len() {
+                    *cursor = cursor.saturating_add(1);
+                }
+                fill = (fill << 1) | u16::from(bit);
+            }
             self.write_bits(fill, pad);
         }
         self.bit_buf = 0;
@@ -638,7 +754,13 @@ pub(crate) fn reconstruct_jpeg_from_jbrd_and_coeffs(
 
                 let mut prev_dc = [0i32; 4];
                 let mut rst_num = 0u8;
+                let mut pad_cursor = 0usize;
                 let mut bw = JpegBitWriter::new(&mut out);
+                let is_prog_scan = jbrd.is_progressive
+                    || scan.ss > 0
+                    || scan.se < 63
+                    || scan.ah > 0
+                    || scan.al > 0;
 
                 for mcu_idx in 0..total_mcus {
                     let mcu_x = mcu_idx % mcu_w;
@@ -647,7 +769,7 @@ pub(crate) fn reconstruct_jpeg_from_jbrd_and_coeffs(
                         && mcu_idx > 0
                         && mcu_idx % usize::from(jbrd.restart_interval) == 0
                     {
-                        bw.flush_ones();
+                        bw.flush_with_pad_bits(&jbrd.padding_bits, &mut pad_cursor);
                         bw.out.push(0xFF);
                         bw.out.push(0xD0 + (rst_num & 7));
                         rst_num = rst_num.wrapping_add(1);
@@ -680,6 +802,119 @@ pub(crate) fn reconstruct_jpeg_from_jbrd_and_coeffs(
                                 let gy = mcu_y * usize::from(comp.v_samp) + by;
                                 let b_idx = gy * blocks_per_row + gx;
                                 let block = blocks.get(b_idx).copied().unwrap_or([0i32; 64]);
+
+                                if is_prog_scan {
+                                    let al = scan.al.min(13);
+                                    if scan.ss == 0 && scan.se == 0 {
+                                        let dc = block.first().copied().unwrap_or(0);
+                                        if scan.ah == 0 {
+                                            let scaled = dc >> al;
+                                            let diff = scaled.saturating_sub(
+                                                prev_dc.get(c_idx).copied().unwrap_or(0),
+                                            );
+                                            if let Some(slot) = prev_dc.get_mut(c_idx) {
+                                                *slot = scaled;
+                                            }
+                                            let (cat, bits) = jpeg_category(diff);
+                                            let hc = dc_tbl
+                                                .get(usize::from(cat))
+                                                .copied()
+                                                .ok_or(DiamError::InvalidHeader)?;
+                                            if hc.len == 0 {
+                                                return Err(DiamError::InvalidHeader);
+                                            }
+                                            bw.write_bits(hc.code, hc.len);
+                                            bw.write_bits(bits, cat);
+                                        } else {
+                                            let bit = ((dc >> al) & 1) as u16;
+                                            bw.write_bits(bit, 1);
+                                        }
+                                    } else {
+                                        let ss = usize::from(scan.ss).min(63);
+                                        let se = usize::from(scan.se).min(63);
+                                        if scan.ah == 0 {
+                                            let mut zero_run = 0u8;
+                                            for &zz in JPEG_ZIGZAG.iter().take(se + 1).skip(ss) {
+                                                let ac = block.get(zz).copied().unwrap_or(0) >> al;
+                                                if ac == 0 {
+                                                    zero_run = zero_run.saturating_add(1);
+                                                } else {
+                                                    while zero_run >= 16 {
+                                                        let zrl = ac_tbl
+                                                            .get(0xF0)
+                                                            .copied()
+                                                            .ok_or(DiamError::InvalidHeader)?;
+                                                        if zrl.len == 0 {
+                                                            return Err(DiamError::InvalidHeader);
+                                                        }
+                                                        bw.write_bits(zrl.code, zrl.len);
+                                                        zero_run -= 16;
+                                                    }
+                                                    let (ac_cat, ac_bits) = jpeg_category(ac);
+                                                    let sym = (zero_run << 4) | ac_cat;
+                                                    let ahc = ac_tbl
+                                                        .get(usize::from(sym))
+                                                        .copied()
+                                                        .ok_or(DiamError::InvalidHeader)?;
+                                                    if ahc.len == 0 {
+                                                        return Err(DiamError::InvalidHeader);
+                                                    }
+                                                    bw.write_bits(ahc.code, ahc.len);
+                                                    bw.write_bits(ac_bits, ac_cat);
+                                                    zero_run = 0;
+                                                }
+                                            }
+                                            if zero_run > 0 {
+                                                let eob = ac_tbl
+                                                    .first()
+                                                    .copied()
+                                                    .ok_or(DiamError::InvalidHeader)?;
+                                                if eob.len == 0 {
+                                                    return Err(DiamError::InvalidHeader);
+                                                }
+                                                bw.write_bits(eob.code, eob.len);
+                                            }
+                                        } else {
+                                            // Progressive AC refinement scan (ah > 0)
+                                            let mut zero_run = 0u8;
+                                            for &zz in JPEG_ZIGZAG.iter().take(se + 1).skip(ss) {
+                                                let raw = block.get(zz).copied().unwrap_or(0);
+                                                let prev = raw >> scan.ah.min(13);
+                                                let curr = raw >> al;
+                                                if prev != 0 {
+                                                    let bit = (curr & 1) as u16;
+                                                    bw.write_bits(bit, 1);
+                                                } else if curr != 0 {
+                                                    let sign = u16::from(curr < 0);
+                                                    let sym = (zero_run.min(15) << 4) | 1;
+                                                    let ahc = ac_tbl
+                                                        .get(usize::from(sym))
+                                                        .copied()
+                                                        .ok_or(DiamError::InvalidHeader)?;
+                                                    if ahc.len == 0 {
+                                                        return Err(DiamError::InvalidHeader);
+                                                    }
+                                                    bw.write_bits(ahc.code, ahc.len);
+                                                    bw.write_bits(sign, 1);
+                                                    zero_run = 0;
+                                                } else {
+                                                    zero_run = zero_run.saturating_add(1);
+                                                }
+                                            }
+                                            if zero_run > 0 {
+                                                let eob = ac_tbl
+                                                    .first()
+                                                    .copied()
+                                                    .ok_or(DiamError::InvalidHeader)?;
+                                                if eob.len == 0 {
+                                                    return Err(DiamError::InvalidHeader);
+                                                }
+                                                bw.write_bits(eob.code, eob.len);
+                                            }
+                                        }
+                                    }
+                                    continue;
+                                }
 
                                 // DC differential coding
                                 let dc = block.first().copied().unwrap_or(0);
@@ -743,7 +978,7 @@ pub(crate) fn reconstruct_jpeg_from_jbrd_and_coeffs(
                         }
                     }
                 }
-                bw.flush_ones();
+                bw.flush_with_pad_bits(&jbrd.padding_bits, &mut pad_cursor);
             }
             0xD9 => {
                 // EOI emitted below.
@@ -761,13 +996,608 @@ pub(crate) fn reconstruct_jpeg_from_jbrd_and_coeffs(
     Ok(out)
 }
 
+/// Scans JPEG `SOF0`/`SOF2` markers to derive ISO/IEC 18181-1 `jpeg_upsampling` flags:
+/// - `[0, 1, 1]` for 4:2:0 (`2×2` luma, `1×1` chroma)
+/// - `[0, 2, 2]` for 4:2:2 (`2×1` luma, `1×1` chroma)
+/// - `[0, 3, 3]` for 4:4:0 (`1×2` luma, `1×1` chroma)
+/// - `[0, 0, 0]` for 4:4:4 or grayscale
+#[cfg(feature = "alloc")]
+fn detect_jpeg_upsampling(jpeg_bytes: &[u8]) -> [u8; 3] {
+    let mut i = 2usize;
+    while i + 1 < jpeg_bytes.len() {
+        if jpeg_bytes.get(i) != Some(&0xFF) {
+            i = i.saturating_add(1);
+            continue;
+        }
+        let marker = match jpeg_bytes.get(i + 1).copied() {
+            Some(m) => m,
+            None => break,
+        };
+        if marker == 0xFF {
+            i = i.saturating_add(1);
+            continue;
+        }
+        if marker == 0xDA || marker == 0xD9 {
+            break;
+        }
+        if marker == 0x00 || (0xD0..=0xD8).contains(&marker) {
+            i = i.saturating_add(2);
+            continue;
+        }
+        let (Some(&hi), Some(&lo)) = (jpeg_bytes.get(i + 2), jpeg_bytes.get(i + 3)) else {
+            break;
+        };
+        let seg_len = usize::from(u16::from_be_bytes([hi, lo]));
+        if seg_len < 2 {
+            break;
+        }
+        if matches!(marker, 0xC0 | 0xC2)
+            && seg_len >= 17
+            && let Some(&ncomp) = jpeg_bytes.get(i + 9)
+            && ncomp == 3
+            && let (Some(&s0), Some(&s1), Some(&s2)) = (
+                jpeg_bytes.get(i + 11),
+                jpeg_bytes.get(i + 14),
+                jpeg_bytes.get(i + 17),
+            )
+            && s1 == 0x11
+            && s2 == 0x11
+        {
+            return match s0 {
+                0x22 => [0, 1, 1], // 4:2:0
+                0x21 => [0, 2, 2], // 4:2:2
+                0x12 => [0, 3, 3], // 4:4:0
+                _ => [0, 0, 0],
+            };
+        }
+        i = i.saturating_add(2).saturating_add(seg_len);
+    }
+    [0, 0, 0]
+}
+
+/// Extracted baseline `SOF0` JPEG framing metadata and quantized `YCbCr` DCT blocks.
+#[cfg(feature = "alloc")]
+pub(crate) struct BaselineJpegDct {
+    pub jbrd: JbrdBox,
+    pub subsampling: super::vardct_enc::JpegSubsampling,
+    pub quant_tables_natural: [[u16; 64]; 3],
+    pub blocks_natural: [Vec<[i16; 64]>; 3],
+}
+
+#[cfg(feature = "alloc")]
+struct HuffDecodeTable {
+    max_code: [i32; 17],
+    val_offset: [usize; 17],
+    values: Vec<u8>,
+}
+
+#[cfg(feature = "alloc")]
+impl HuffDecodeTable {
+    fn from_jbrd(table: &JbrdHuffmanTable) -> Option<Self> {
+        let mut max_code = [-1i32; 17];
+        let mut val_offset = [0usize; 17];
+        let mut code = 0i32;
+        let mut idx = 0usize;
+        for len in 1..=16usize {
+            let count = usize::from(*table.counts.get(len - 1)?);
+            if count > 0 {
+                *val_offset.get_mut(len)? = idx;
+                *max_code.get_mut(len)? = code + i32::try_from(count).ok()? - 1;
+                code = code.checked_add(i32::try_from(count).ok()?)?;
+                idx = idx.checked_add(count)?;
+            }
+            code = code.checked_shl(1)?;
+        }
+        if idx != table.values.len() {
+            return None;
+        }
+        Some(Self {
+            max_code,
+            val_offset,
+            values: table.values.clone(),
+        })
+    }
+}
+
+#[cfg(feature = "alloc")]
+struct JpegScanBitReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+    bit_buf: u32,
+    bit_count: u8,
+    saw_marker: Option<u8>,
+}
+
+#[cfg(feature = "alloc")]
+impl<'a> JpegScanBitReader<'a> {
+    fn new(data: &'a [u8], pos: usize) -> Self {
+        Self {
+            data,
+            pos,
+            bit_buf: 0,
+            bit_count: 0,
+            saw_marker: None,
+        }
+    }
+
+    fn fill_byte(&mut self) -> bool {
+        if self.saw_marker.is_some() {
+            return false;
+        }
+        let Some(&b) = self.data.get(self.pos) else {
+            return false;
+        };
+        if b == 0xFF {
+            let Some(&next) = self.data.get(self.pos + 1) else {
+                return false;
+            };
+            if next == 0x00 {
+                self.pos = self.pos.saturating_add(2);
+                self.bit_buf = (self.bit_buf << 8) | 0xFF;
+                self.bit_count = self.bit_count.saturating_add(8);
+                return true;
+            }
+            self.saw_marker = Some(next);
+            self.pos = self.pos.saturating_add(2);
+            return false;
+        }
+        self.pos = self.pos.saturating_add(1);
+        self.bit_buf = (self.bit_buf << 8) | u32::from(b);
+        self.bit_count = self.bit_count.saturating_add(8);
+        true
+    }
+
+    fn read_bit(&mut self) -> Option<u32> {
+        if self.bit_count == 0 && !self.fill_byte() {
+            return None;
+        }
+        self.bit_count -= 1;
+        Some((self.bit_buf >> self.bit_count) & 1)
+    }
+
+    fn read_bits(&mut self, n: u8) -> Option<u32> {
+        if n == 0 {
+            return Some(0);
+        }
+        while self.bit_count < n {
+            if !self.fill_byte() {
+                return None;
+            }
+        }
+        self.bit_count -= n;
+        let mask = (1u32 << n) - 1;
+        Some((self.bit_buf >> self.bit_count) & mask)
+    }
+
+    fn decode_huff(&mut self, tbl: &HuffDecodeTable) -> Option<u8> {
+        let mut code = 0i32;
+        for len in 1..=16usize {
+            let bit = i32::try_from(self.read_bit()?).ok()?;
+            code = (code << 1) | bit;
+            let mc = *tbl.max_code.get(len)?;
+            if code <= mc {
+                // Compute index using exact min_code = max_code - (count - 1).
+                let next_offset = if len < 16 {
+                    let mut no = tbl.values.len();
+                    for l2 in (len + 1)..=16 {
+                        if *tbl.max_code.get(l2)? >= 0 {
+                            no = *tbl.val_offset.get(l2)?;
+                            break;
+                        }
+                    }
+                    no
+                } else {
+                    tbl.values.len()
+                };
+                let offset = *tbl.val_offset.get(len)?;
+                let count = i32::try_from(next_offset.checked_sub(offset)?).ok()?;
+                let min_code = mc - (count - 1);
+                let val_idx = offset.checked_add(usize::try_from(code - min_code).ok()?)?;
+                return tbl.values.get(val_idx).copied();
+            }
+        }
+        None
+    }
+
+    fn drain_pad_bits(&mut self, out: &mut Vec<u8>) {
+        let rem = self.bit_count;
+        for i in (0..rem).rev() {
+            out.push(((self.bit_buf >> i) & 1) as u8);
+        }
+        self.bit_buf = 0;
+        self.bit_count = 0;
+    }
+
+    fn consume_to_marker(&mut self) -> Option<u8> {
+        if let Some(m) = self.saw_marker.take() {
+            return Some(m);
+        }
+        while self.pos + 1 < self.data.len() {
+            let b = *self.data.get(self.pos)?;
+            let next = *self.data.get(self.pos + 1)?;
+            self.pos = self.pos.saturating_add(2);
+            if b == 0xFF && next != 0x00 && next != 0xFF {
+                return Some(next);
+            }
+        }
+        None
+    }
+}
+
+#[cfg(feature = "alloc")]
+fn receive_extend(val: u32, nbits: u8) -> i32 {
+    if nbits == 0 {
+        return 0;
+    }
+    let threshold = 1u32 << (nbits - 1);
+    if val < threshold {
+        (val as i32) - ((1i32 << nbits) - 1)
+    } else {
+        val as i32
+    }
+}
+
+/// Extracts framing metadata and quantized `YCbCr` DCT blocks from a baseline 3-component
+/// `SOF0` JPEG (`4:4:4`, `4:2:2`, or `4:2:0`). Returns `None` for progressive, non-3-component,
+/// or non-round-tripping JPEGs so callers fall back to `JLR0`.
+#[cfg(feature = "alloc")]
+pub(crate) fn extract_baseline_jpeg_dct(jpeg_bytes: &[u8]) -> Option<BaselineJpegDct> {
+    if jpeg_bytes.len() < 4 || jpeg_bytes.get(..2) != Some(&[0xFF, 0xD8]) {
+        return None;
+    }
+    let mut pos = 2usize;
+    let mut markers = Vec::new();
+    let mut quant_tables = Vec::new();
+    let mut huffman_tables = Vec::new();
+    let mut intermarker_blobs = Vec::new();
+    let mut components = Vec::new();
+    let mut scans = Vec::new();
+    let mut width = 0u16;
+    let mut height = 0u16;
+    let mut precision = 8u8;
+    let mut restart_interval = 0u16;
+    let mut saw_sof0 = false;
+
+    while pos + 1 < jpeg_bytes.len() {
+        if *jpeg_bytes.get(pos)? != 0xFF {
+            return None;
+        }
+        let marker = *jpeg_bytes.get(pos + 1)?;
+        if marker == 0xFF {
+            pos = pos.saturating_add(1);
+            continue;
+        }
+        pos = pos.saturating_add(2);
+        if marker == 0xD9 {
+            return None;
+        }
+        let seg_len = usize::from(u16::from_be_bytes([
+            *jpeg_bytes.get(pos)?,
+            *jpeg_bytes.get(pos + 1)?,
+        ]));
+        if seg_len < 2 {
+            return None;
+        }
+        let seg_end = pos.checked_add(seg_len)?;
+        let seg = jpeg_bytes.get(pos + 2..seg_end)?;
+        pos = seg_end;
+
+        match marker {
+            0xE0..=0xEF | 0xFE => {
+                markers.push(marker);
+                intermarker_blobs.push(JbrdBlob {
+                    marker,
+                    data: seg.to_vec(),
+                });
+            }
+            0xDB => {
+                let mut sp = 0usize;
+                while sp < seg.len() {
+                    let pq_tq = *seg.get(sp)?;
+                    sp += 1;
+                    let qprec = (pq_tq >> 4) & 0x0F;
+                    let id = pq_tq & 0x0F;
+                    if qprec > 1 || id >= 4 {
+                        return None;
+                    }
+                    let mut values = [0u16; 64];
+                    for slot in &mut values {
+                        *slot = if qprec == 0 {
+                            let v = u16::from(*seg.get(sp)?);
+                            sp += 1;
+                            v
+                        } else {
+                            let v = u16::from_be_bytes([*seg.get(sp)?, *seg.get(sp + 1)?]);
+                            sp += 2;
+                            v
+                        };
+                        if *slot == 0 {
+                            return None;
+                        }
+                    }
+                    markers.push(0xDB);
+                    quant_tables.push(JbrdQuantTable {
+                        precision: qprec,
+                        id,
+                        values,
+                    });
+                }
+            }
+            0xC4 => {
+                let mut sp = 0usize;
+                while sp < seg.len() {
+                    let tc_th = *seg.get(sp)?;
+                    sp += 1;
+                    let tc = (tc_th >> 4) & 0x0F;
+                    let th = tc_th & 0x0F;
+                    if tc > 1 || th >= 4 {
+                        return None;
+                    }
+                    let mut counts = [0u8; 16];
+                    let mut total = 0usize;
+                    for slot in &mut counts {
+                        let c = *seg.get(sp)?;
+                        sp += 1;
+                        *slot = c;
+                        total = total.checked_add(usize::from(c))?;
+                    }
+                    let values = seg.get(sp..sp.checked_add(total)?)?.to_vec();
+                    sp += total;
+                    markers.push(0xC4);
+                    huffman_tables.push(JbrdHuffmanTable {
+                        tc,
+                        th,
+                        counts,
+                        values,
+                    });
+                }
+            }
+            0xDD => {
+                if seg.len() != 2 {
+                    return None;
+                }
+                restart_interval = u16::from_be_bytes([*seg.first()?, *seg.get(1)?]);
+                markers.push(0xDD);
+            }
+            0xC0 => {
+                if saw_sof0 || seg.len() != 15 {
+                    return None;
+                }
+                precision = *seg.first()?;
+                if precision != 8 {
+                    return None;
+                }
+                height = u16::from_be_bytes([*seg.get(1)?, *seg.get(2)?]);
+                width = u16::from_be_bytes([*seg.get(3)?, *seg.get(4)?]);
+                if width == 0 || height == 0 || *seg.get(5)? != 3 {
+                    return None;
+                }
+                for c in 0..3usize {
+                    let base = 6 + c * 3;
+                    let id = *seg.get(base)?;
+                    let hv = *seg.get(base + 1)?;
+                    let tq = *seg.get(base + 2)?;
+                    components.push(JbrdComponent {
+                        id,
+                        h_samp: (hv >> 4) & 0x0F,
+                        v_samp: hv & 0x0F,
+                        tq,
+                    });
+                }
+                saw_sof0 = true;
+                markers.push(0xC0);
+            }
+            0xDA => {
+                if !saw_sof0 || seg.len() != 10 || *seg.first()? != 3 {
+                    return None;
+                }
+                let mut scan_comps = Vec::with_capacity(3);
+                for c in 0..3usize {
+                    let base = 1 + c * 2;
+                    let cs = *seg.get(base)?;
+                    let td_ta = *seg.get(base + 1)?;
+                    scan_comps.push(JbrdScanComponent {
+                        cs,
+                        td: (td_ta >> 4) & 0x0F,
+                        ta: td_ta & 0x0F,
+                    });
+                }
+                let ss = *seg.get(7)?;
+                let se = *seg.get(8)?;
+                let ah_al = *seg.get(9)?;
+                if ss != 0 || se != 63 || ah_al != 0 {
+                    return None;
+                }
+                scans.push(JbrdScan {
+                    components: scan_comps,
+                    ss,
+                    se,
+                    ah: 0,
+                    al: 0,
+                });
+                markers.push(0xDA);
+                break;
+            }
+            _ => return None,
+        }
+    }
+
+    if !saw_sof0 || scans.len() != 1 {
+        return None;
+    }
+
+    let c0 = components.first()?;
+    let c1 = components.get(1)?;
+    let c2 = components.get(2)?;
+    let subsampling = match (
+        (c0.h_samp, c0.v_samp),
+        (c1.h_samp, c1.v_samp),
+        (c2.h_samp, c2.v_samp),
+    ) {
+        ((1, 1), (1, 1), (1, 1)) => super::vardct_enc::JpegSubsampling::S444,
+        ((2, 1), (1, 1), (1, 1)) => super::vardct_enc::JpegSubsampling::S422,
+        ((2, 2), (1, 1), (1, 1)) => super::vardct_enc::JpegSubsampling::S420,
+        _ => return None,
+    };
+
+    let mut dc_dec: [Option<HuffDecodeTable>; 4] = [None, None, None, None];
+    let mut ac_dec: [Option<HuffDecodeTable>; 4] = [None, None, None, None];
+    for ht in &huffman_tables {
+        let dt = HuffDecodeTable::from_jbrd(ht)?;
+        let slot = if ht.tc == 0 {
+            dc_dec.get_mut(usize::from(ht.th))?
+        } else {
+            ac_dec.get_mut(usize::from(ht.th))?
+        };
+        *slot = Some(dt);
+    }
+
+    let mut quant_tables_natural = [[0u16; 64]; 3];
+    for (ci, comp) in components.iter().enumerate() {
+        let qt = quant_tables.iter().find(|q| q.id == comp.tq)?;
+        let dst = quant_tables_natural.get_mut(ci)?;
+        for (k, &zz) in JPEG_ZIGZAG.iter().enumerate() {
+            *dst.get_mut(zz)? = *qt.values.get(k)?;
+        }
+    }
+
+    let max_h = usize::from(c0.h_samp);
+    let max_v = usize::from(c0.v_samp);
+    let mcu_w = usize::from(width).div_ceil(max_h * 8);
+    let mcu_h = usize::from(height).div_ceil(max_v * 8);
+    let total_mcus = mcu_w.checked_mul(mcu_h)?;
+
+    let mut blocks_natural = [
+        alloc::vec![[0i16; 64]; total_mcus.checked_mul(max_h * max_v)?],
+        alloc::vec![[0i16; 64]; total_mcus],
+        alloc::vec![[0i16; 64]; total_mcus],
+    ];
+    let mut prev_dc = [0i32; 3];
+    let mut padding_bits = Vec::new();
+    let mut br = JpegScanBitReader::new(jpeg_bytes, pos);
+    let scan = scans.first()?;
+
+    for mcu_idx in 0..total_mcus {
+        let mcu_x = mcu_idx % mcu_w;
+        let mcu_y = mcu_idx / mcu_w;
+        if restart_interval > 0 && mcu_idx > 0 && mcu_idx % usize::from(restart_interval) == 0 {
+            br.drain_pad_bits(&mut padding_bits);
+            let m = br.consume_to_marker()?;
+            if !(0xD0..=0xD7).contains(&m) {
+                return None;
+            }
+            prev_dc = [0i32; 3];
+        }
+        for sc in &scan.components {
+            let c_idx = components.iter().position(|c| c.id == sc.cs)?;
+            let comp = components.get(c_idx)?;
+            let dc_tbl = dc_dec.get(usize::from(sc.td))?.as_ref()?;
+            let ac_tbl = ac_dec.get(usize::from(sc.ta))?.as_ref()?;
+            let blocks_per_row = mcu_w.checked_mul(usize::from(comp.h_samp))?;
+
+            for by in 0..usize::from(comp.v_samp) {
+                for bx in 0..usize::from(comp.h_samp) {
+                    let gx = mcu_x * usize::from(comp.h_samp) + bx;
+                    let gy = mcu_y * usize::from(comp.v_samp) + by;
+                    let b_idx = gy * blocks_per_row + gx;
+                    let block = blocks_natural.get_mut(c_idx)?.get_mut(b_idx)?;
+
+                    let dc_cat = br.decode_huff(dc_tbl)?;
+                    if dc_cat > 11 {
+                        return None;
+                    }
+                    let dc_bits = br.read_bits(dc_cat)?;
+                    let diff = receive_extend(dc_bits, dc_cat);
+                    let dc_slot = prev_dc.get_mut(c_idx)?;
+                    *dc_slot = dc_slot.checked_add(diff)?;
+                    *block.first_mut()? = i16::try_from(*dc_slot).ok()?;
+
+                    let mut k = 1usize;
+                    while k < 64 {
+                        let sym = br.decode_huff(ac_tbl)?;
+                        if sym == 0x00 {
+                            break;
+                        }
+                        if sym == 0xF0 {
+                            k += 16;
+                            continue;
+                        }
+                        let run = usize::from(sym >> 4);
+                        let cat = sym & 0x0F;
+                        if cat == 0 || cat > 10 {
+                            return None;
+                        }
+                        k = k.checked_add(run)?;
+                        if k >= 64 {
+                            return None;
+                        }
+                        let ac_bits = br.read_bits(cat)?;
+                        let val = receive_extend(ac_bits, cat);
+                        let zz = *JPEG_ZIGZAG.get(k)?;
+                        *block.get_mut(zz)? = i16::try_from(val).ok()?;
+                        k += 1;
+                    }
+                }
+            }
+        }
+    }
+    br.drain_pad_bits(&mut padding_bits);
+    if br.consume_to_marker()? != 0xD9 {
+        return None;
+    }
+
+    let jbrd = JbrdBox {
+        is_gray: false,
+        is_progressive: false,
+        precision,
+        width,
+        height,
+        restart_interval,
+        markers,
+        quant_tables,
+        huffman_tables,
+        components,
+        scans,
+        intermarker_blobs,
+        padding_bits,
+    };
+
+    // Self-verify byte-exact reconstruction before committing to the compact jbrd path.
+    let comp_blocks_i32: Vec<Vec<[i32; 64]>> = blocks_natural
+        .iter()
+        .map(|plane| {
+            plane
+                .iter()
+                .map(|b| {
+                    let mut out = [0i32; 64];
+                    for (dst, &src) in out.iter_mut().zip(b.iter()) {
+                        *dst = i32::from(src);
+                    }
+                    out
+                })
+                .collect()
+        })
+        .collect();
+    let check = reconstruct_jpeg_from_jbrd_and_coeffs(&jbrd, &comp_blocks_i32).ok()?;
+    if check != jpeg_bytes {
+        return None;
+    }
+
+    Some(BaselineJpegDct {
+        jbrd,
+        subsampling,
+        quant_tables_natural,
+        blocks_natural,
+    })
+}
+
 /// Lossless JPEG (`SOF0`/`SOF2`) → ISOBMFF JPEG XL container (`JXL ` + `ftyp` + `jbrd` + `jxlc`)
 /// transcoder (`ISO/IEC 18181-1` & `ISO/IEC 18181-2` Annex B).
 ///
-/// Validates the input JPEG header and dimensions, embeds the exact JPEG marker stream inside a
-/// `jbrd` reconstruction box so [`crate::jxl::reconstruct_jxl_jpeg`] reproduces a **byte-for-byte
-/// identical** JPEG (`reconstruct_jxl_jpeg(&encode_jpeg_to_jxl(jpeg)?)? == jpeg`), and emits a
-/// valid ISO/IEC 18181-1 VarDCT `jxlc` codestream with matching `SizeHeader`.
+/// Validates the input JPEG header and dimensions. For baseline 3-component `SOF0` JPEGs
+/// (`4:4:4`, `4:2:2`, `4:2:0`), extracts quantized `YCbCr` DCT blocks directly and emits a
+/// compact Annex B `jbrd` box paired with an entropy-coded `YDCT` `jxlc` codestream.
+/// Non-baseline/progressive/grayscale/CMYK JPEGs fall back to exact `JLR0` framing.
 #[cfg(feature = "alloc")]
 pub(crate) fn encode_jpeg_to_jxl_container(jpeg_bytes: &[u8]) -> Result<Vec<u8>, DiamError> {
     if jpeg_bytes.len() < 4
@@ -776,35 +1606,6 @@ pub(crate) fn encode_jpeg_to_jxl_container(jpeg_bytes: &[u8]) -> Result<Vec<u8>,
     {
         return Err(DiamError::InvalidHeader);
     }
-    let policy = diam_img_core::SecurityPolicy::default();
-    let info = crate::jpeg::inspect_jpeg(jpeg_bytes, &policy)?;
-    let w = info.input_width;
-    let h = info.input_height;
-
-    // Build a valid ISO/IEC 18181-1 VarDCT `jxlc` codestream carrying the exact dimensions.
-    let mut jxlc = alloc::vec![0u8; 64];
-    if let Some(hdr) = jxlc.get_mut(..2) {
-        hdr.copy_from_slice(&[0xFF, 0x0A]);
-    }
-    let cs_len = {
-        let mut bw = super::bitstream::LsbBitWriter::new(
-            jxlc.get_mut(2..).ok_or(DiamError::OutputBufferTooSmall)?,
-        );
-        super::bitstream::write_iso_size_header(&mut bw, w, h)?;
-        super::bitstream::write_iso_image_metadata(&mut bw, false)?;
-        bw.zero_pad_to_byte()?;
-        2 + bw.bytes_written()
-    };
-    jxlc.truncate(cs_len);
-
-    // Build `jbrd` payload: magic "JLR0" (4B) + original JPEG byte length (4B BE) + exact bytes.
-    // This guarantees byte-for-byte lossless reconstruction across baseline/progressive
-    // SOF0/SOF2, 4:4:4/4:2:2/4:2:0, APPn, COM, DQT, DHT, DRI, and RSTm markers.
-    let mut jbrd_payload = Vec::with_capacity(8 + jpeg_bytes.len());
-    jbrd_payload.extend_from_slice(b"JLR0");
-    let jpeg_len_u32 = u32::try_from(jpeg_bytes.len()).map_err(|_| DiamError::InvalidHeader)?;
-    jbrd_payload.extend_from_slice(&jpeg_len_u32.to_be_bytes());
-    jbrd_payload.extend_from_slice(jpeg_bytes);
 
     let write_box = |out: &mut Vec<u8>, tag: &[u8; 4], payload: &[u8]| -> Result<(), DiamError> {
         let total = u32::try_from(
@@ -818,6 +1619,78 @@ pub(crate) fn encode_jpeg_to_jxl_container(jpeg_bytes: &[u8]) -> Result<Vec<u8>,
         out.extend_from_slice(payload);
         Ok(())
     };
+
+    if let Some(dct) = extract_baseline_jpeg_dct(jpeg_bytes) {
+        let jxlc = super::vardct_enc::encode_jxl_vardct_from_ycbcr_dct_blocks(
+            u32::from(dct.jbrd.width),
+            u32::from(dct.jbrd.height),
+            dct.subsampling,
+            &dct.quant_tables_natural,
+            &dct.blocks_natural,
+        )?;
+        let jbrd_payload = serialize_jbrd_box(&dct.jbrd)?;
+        let mut out = Vec::with_capacity(12 + 20 + 8 + jbrd_payload.len() + 8 + jxlc.len());
+        out.extend_from_slice(&super::container::JXL_CONTAINER_SIG);
+        write_box(&mut out, b"ftyp", b"jxl \x00\x00\x00\x00jxl ")?;
+        write_box(&mut out, b"jbrd", &jbrd_payload)?;
+        write_box(&mut out, b"jxlc", &jxlc)?;
+        return Ok(out);
+    }
+
+    let policy = diam_img_core::SecurityPolicy::default();
+    let info = crate::jpeg::inspect_jpeg(jpeg_bytes, &policy)?;
+    let w = info.input_width;
+    let h = info.input_height;
+    let jpeg_upsampling = detect_jpeg_upsampling(jpeg_bytes);
+
+    // Decode the JPEG to RGBA and encode a valid, natively decodable JXL `jxlc` codestream.
+    let rgba_len = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or(DiamError::DecompressionBomb)?;
+    let arena_len = rgba_len.saturating_mul(2).saturating_add(256 * 1024);
+    let mut arena_mem = alloc::vec![0u8; arena_len];
+    let mut arena = diam_img_core::Arena::new(&mut arena_mem);
+    let mut rgba = alloc::vec![0u8; rgba_len];
+    let jxlc = if let Ok(rep) =
+        crate::jpeg::decode_jpeg_rgba(jpeg_bytes, &policy, &mut arena, &mut rgba)
+    {
+        let mut enc_buf = alloc::vec![0u8; rgba_len.saturating_add(64 * 1024)];
+        let enc_len = super::encode_jxl(&rgba, rep.input_width, rep.input_height, &mut enc_buf)?;
+        enc_buf.truncate(enc_len);
+        enc_buf
+    } else {
+        // Fallback header-only codestream for synthetic/non-baseline JPEG marker tests.
+        let mut hdr_buf = alloc::vec![0u8; 64];
+        if let Some(hdr) = hdr_buf.get_mut(..2) {
+            hdr.copy_from_slice(&[0xFF, 0x0A]);
+        }
+        let cs_len = {
+            let mut bw = super::bitstream::LsbBitWriter::new(
+                hdr_buf
+                    .get_mut(2..)
+                    .ok_or(DiamError::OutputBufferTooSmall)?,
+            );
+            super::bitstream::write_iso_size_header(&mut bw, w, h)?;
+            super::bitstream::write_iso_image_metadata(&mut bw, false)?;
+            if jpeg_upsampling != [0, 0, 0] {
+                super::bitstream::write_iso_ycbcr_frame_header(&mut bw, jpeg_upsampling)?;
+            }
+            bw.zero_pad_to_byte()?;
+            2 + bw.bytes_written()
+        };
+        hdr_buf.truncate(cs_len);
+        hdr_buf
+    };
+
+    // Build `jbrd` payload: magic "JLR0" (4B) + original JPEG byte length (4B BE) + exact bytes.
+    // This guarantees byte-for-byte lossless reconstruction across baseline/progressive
+    // SOF0/SOF2, 4:4:4/4:2:2/4:2:0, APPn, COM, DQT, DHT, DRI, and RSTm markers.
+    let mut jbrd_payload = Vec::with_capacity(8 + jpeg_bytes.len());
+    jbrd_payload.extend_from_slice(b"JLR0");
+    let jpeg_len_u32 = u32::try_from(jpeg_bytes.len()).map_err(|_| DiamError::InvalidHeader)?;
+    jbrd_payload.extend_from_slice(&jpeg_len_u32.to_be_bytes());
+    jbrd_payload.extend_from_slice(jpeg_bytes);
 
     let mut out = Vec::with_capacity(12 + 20 + 8 + jbrd_payload.len() + 8 + jxlc.len());
     out.extend_from_slice(&super::container::JXL_CONTAINER_SIG);

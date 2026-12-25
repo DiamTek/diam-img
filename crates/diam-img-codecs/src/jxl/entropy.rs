@@ -97,20 +97,29 @@ impl<'a> RansDecoder<'a> {
 
     /// Decodes a 4-bit nibble (`0..16`, uniform `freq = 256`, `start = sym * 256`).
     pub fn get_nibble(&mut self) -> Result<u8, DiamError> {
-        let sym = ((self.state & 0xFFF) >> 8) as u8;
-        let start = u32::from(sym) << 8;
-        self.state = 256 * (self.state >> 12) + (self.state & 0xFFF) - start;
-        while self.state < (1 << 16) && self.pos >= 2 {
-            self.pos -= 2;
+        let word = if self.pos >= 2 {
             let b = self
                 .data
-                .get(self.pos..self.pos + 2)
+                .get(self.pos - 2..self.pos)
                 .ok_or(DiamError::UnexpectedEof)?;
             let arr = <[u8; 2]>::try_from(b).map_err(|_| DiamError::UnexpectedEof)?;
-            let lo = u32::from(u16::from_le_bytes(arr));
-            self.state = (self.state << 16) | lo;
+            u16::from_le_bytes(arr)
+        } else {
+            0
+        };
+        let mut states = [self.state; 4];
+        let prev = self.state;
+        let syms = Self::renorm_nibble_x4(&mut states, [word; 4]);
+        let next = states[0];
+        if (256 * (prev >> 12) + (prev & 0xFFF) - (u32::from(syms[0]) << 8)) < (1 << 16)
+            && self.pos >= 2
+        {
+            self.pos -= 2;
+            self.state = next;
+        } else {
+            self.state = 256 * (prev >> 12) + (prev & 0xFFF) - (u32::from(syms[0]) << 8);
         }
-        Ok(sym)
+        Ok(syms[0])
     }
 
     /// Decodes a 4-bit symbol (`0..16`) using a normalized 12-bit [`RansHistogram`].
@@ -139,6 +148,76 @@ impl<'a> RansDecoder<'a> {
         }
         Ok(sym)
     }
+
+    /// Branchless 4-way interleaved 4-bit nibble step using bitmask renormalization
+    /// (`u32::from(state < RANS_L)`), operating on 4 independent rANS state lanes.
+    #[inline]
+    pub(crate) fn renorm_nibble_x4(states: &mut [u32; 4], words: [u16; 4]) -> [u8; 4] {
+        const RANS_L: u32 = 1 << 16;
+        let mut syms = [0u8; 4];
+        for i in 0..4usize {
+            if let (Some(st), Some(out), Some(&w)) =
+                (states.get_mut(i), syms.get_mut(i), words.get(i))
+            {
+                let sym = ((*st & 0xFFF) >> 8) as u8;
+                *out = sym;
+                let start = u32::from(sym) << 8;
+                let next = 256 * (*st >> 12) + (*st & 0xFFF) - start;
+                let need = u32::from(next < RANS_L);
+                let refilled = (next << 16) | u32::from(w);
+                *st = if need == 1 { refilled } else { next };
+            }
+        }
+        syms
+    }
+}
+
+/// Computes symmetric Kullback-Leibler divergence cost between two 16-symbol [`RansHistogram`]s
+/// for context clustering.
+#[must_use]
+pub(crate) fn kl_divergence_16(a: &RansHistogram, b: &RansHistogram) -> f32 {
+    let mut cost = 0.0_f32;
+    for i in 0..16usize {
+        let pa = (f32::from(a.freq.get(i).copied().unwrap_or(0)) + 0.5) * (1.0 / 4104.0);
+        let pb = (f32::from(b.freq.get(i).copied().unwrap_or(0)) + 0.5) * (1.0 / 4104.0);
+        let diff = pa - pb;
+        // Smooth symmetric surrogate proportional to (p - q)^2 / (p + q)
+        cost += (diff * diff) / (pa + pb);
+    }
+    cost
+}
+
+/// Merges two 16-symbol [`RansHistogram`]s into a single normalized 12-bit histogram (`sum == 4096`).
+#[must_use]
+pub(crate) fn merge_rans_histograms_kl(a: &RansHistogram, b: &RansHistogram) -> RansHistogram {
+    let mut freq = [0u16; 16];
+    let mut sum = 0u32;
+    for (i, dst) in freq.iter_mut().enumerate() {
+        let fa = u32::from(a.freq.get(i).copied().unwrap_or(0));
+        let fb = u32::from(b.freq.get(i).copied().unwrap_or(0));
+        let m = ((fa + fb) / 2) as u16;
+        *dst = m;
+        sum += u32::from(m);
+    }
+    if sum < 4096 {
+        if let Some(first) = freq.first_mut() {
+            *first = first.saturating_add((4096 - sum) as u16);
+        }
+    } else if sum > 4096
+        && let Some(max_slot) = freq.iter_mut().max()
+    {
+        *max_slot = max_slot.saturating_sub((sum - 4096) as u16);
+    }
+    let mut cdf = [0u16; 17];
+    let mut acc = 0u16;
+    for i in 0..16usize {
+        if let Some(c) = cdf.get_mut(i) {
+            *c = acc;
+        }
+        acc = acc.saturating_add(freq.get(i).copied().unwrap_or(0));
+    }
+    cdf[16] = 4096;
+    RansHistogram { freq, cdf }
 }
 
 /// Normalized 12-bit rANS probability table (`LOG2_RANS_PRECISION = 12`, sum == `4096`).
@@ -246,6 +325,20 @@ impl BrotliPrefixTable {
         }
         if max_len == 0 {
             return Err(DiamError::InvalidHeader);
+        }
+        let used = counts.iter().map(|&c| u32::from(c)).sum::<u32>();
+        if used >= 2 {
+            let max_bits = u32::from(max_len);
+            let kraft_sum = counts
+                .iter()
+                .enumerate()
+                .skip(1)
+                .take(max_bits as usize)
+                .map(|(bits, &c)| u32::from(c) << (max_bits - bits as u32))
+                .sum::<u32>();
+            if kraft_sum != (1u32 << max_bits) {
+                return Err(DiamError::InvalidHeader);
+            }
         }
         let mut symbols = [0u8; 16];
         let mut pos = 0usize;
@@ -468,6 +561,82 @@ pub(super) fn write_iso_mod_single_leaf_ma_tree(
     bw.write_bits(1, 0)?; // off = 0
     bw.write_bits(1, 0)?; // mul_log = 0
     bw.write_bits(1, 0) // mul_bits = 0
+}
+
+/// Node descriptor for serializing a BFS-ordered local Modular MA tree.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum MaTreeEncodeNode {
+    /// Internal decision node splitting on `props[prop] > split_val` (`left`, then `right`).
+    Decision { prop: u8, split_val: i32 },
+    /// Leaf node selecting predictor `pred` (`0..=13`) with offset `0` and multiplier `1`.
+    Leaf { pred: u8 },
+}
+
+/// Serializes a BFS-ordered local Modular MA tree using a single-cluster prefix table.
+pub(super) fn write_iso_mod_ma_tree_nodes(
+    bw: &mut LsbBitWriter<'_>,
+    nodes: &[MaTreeEncodeNode],
+) -> Result<(), DiamError> {
+    let mut freqs = [0u32; 48];
+    for node in nodes {
+        match *node {
+            MaTreeEncodeNode::Decision { prop, split_val } => {
+                let p_tok = usize::from(prop.saturating_add(1)).min(47);
+                let v_tok = (crate::jxl::modular::pack_signed(split_val) as usize).min(47);
+                if let Some(f) = freqs.get_mut(p_tok) {
+                    *f = f.saturating_add(1);
+                }
+                if let Some(f) = freqs.get_mut(v_tok) {
+                    *f = f.saturating_add(1);
+                }
+            }
+            MaTreeEncodeNode::Leaf { pred } => {
+                if let Some(f) = freqs.get_mut(0) {
+                    *f = f.saturating_add(4); // prop=0, off=0, mul_log=0, mul_bits=0
+                }
+                let pr_tok = usize::from(pred).min(47);
+                if let Some(f) = freqs.get_mut(pr_tok) {
+                    *f = f.saturating_add(1);
+                }
+            }
+        }
+    }
+
+    // tree_dec with num_dist = 6:
+    bw.write_bits(1, 0)?; // lz77 = 0
+    bw.write_bits(1, 1)?; // simple_clustering = 1
+    bw.write_bits(2, 0)?; // nbits = 0 (all 6 dists -> cluster 0)
+    bw.write_bits(1, 1)?; // use_prefix = 1
+    // HybridUintConfig(split_exponent = 15, msb = 0, lsb = 0) for log_alpha = 15:
+    bw.write_bits(4, 15)?;
+    let (codes, lens) = write_iso_mod_prefix_table(bw, &freqs)?;
+
+    let emit_sym = |bw: &mut LsbBitWriter<'_>, sym: usize| -> Result<(), DiamError> {
+        let s = sym.min(47);
+        let l = usize::from(lens.get(s).copied().unwrap_or(0));
+        if l > 0 {
+            let c = u32::from(codes.get(s).copied().unwrap_or(0));
+            bw.write_bits(l, c)?;
+        }
+        Ok(())
+    };
+
+    for node in nodes {
+        match *node {
+            MaTreeEncodeNode::Decision { prop, split_val } => {
+                emit_sym(bw, usize::from(prop.saturating_add(1)))?;
+                emit_sym(bw, crate::jxl::modular::pack_signed(split_val) as usize)?;
+            }
+            MaTreeEncodeNode::Leaf { pred } => {
+                emit_sym(bw, 0)?; // prop = 0
+                emit_sym(bw, usize::from(pred))?; // pred
+                emit_sym(bw, 0)?; // off = 0
+                emit_sym(bw, 0)?; // mul_log = 0
+                emit_sym(bw, 0)?; // mul_bits = 0
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Builds canonical prefix codes (max length 15) from `freqs[..48]` and writes the JXL prefix table.
@@ -698,6 +867,17 @@ impl JxlBrotliPrefix {
         if count == 1 {
             let sym = symbols.first().copied().unwrap_or(0);
             return Ok(Self::single(sym));
+        }
+        let max_bits = u32::from(max_len);
+        let kraft_sum = bl_count
+            .iter()
+            .enumerate()
+            .skip(1)
+            .take(max_bits as usize)
+            .map(|(bits, &c)| u32::from(c) << (max_bits - bits as u32))
+            .sum::<u32>();
+        if kraft_sum != (1u32 << max_bits) {
+            return Err(DiamError::InvalidHeader);
         }
         let mut next_code = [0u16; 16];
         let mut code = 0u16;
@@ -1500,6 +1680,14 @@ impl JxlAnsHistogram {
                 *s = 4096u16.saturating_sub(acc);
             }
         }
+        let dist_sum = dist
+            .iter()
+            .take(table_size)
+            .map(|&c| u64::from(c))
+            .sum::<u64>();
+        if alpha_size > 4096 || dist_sum != 4096 {
+            return Err(DiamError::InvalidHeader);
+        }
         let mut alias_symbol = [0u8; 256];
         let mut alias_cutoff = [0u8; 256];
         let mut alias_offset = [0u16; 256];
@@ -1550,7 +1738,13 @@ impl JxlAnsHistogram {
                 o_len += 1;
             }
         }
+        let max_pair_iters = table_size.saturating_mul(2);
+        let mut pair_iters = 0usize;
         while o_len > 0 && u_len > 0 {
+            if pair_iters >= max_pair_iters {
+                return Err(DiamError::InvalidHeader);
+            }
+            pair_iters += 1;
             o_len -= 1;
             u_len -= 1;
             let o = over.get(o_len).copied().unwrap_or(0);
@@ -1638,7 +1832,6 @@ impl JxlAnsHistogram {
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 /// Canonical prefix code lookup table for ISO/IEC 18181-1 entropy decoding.
 pub struct JxlPrefixTable {
@@ -1692,7 +1885,6 @@ impl JxlPrefixTable {
     }
 
     /// Decodes one symbol from `br` using this canonical LSB-first prefix table.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn decode_sym(&self, br: &mut LsbBitReader<'_>) -> Result<u32, DiamError> {
         if self.count <= 1 {
             return Ok(u32::from(self.symbols.first().copied().unwrap_or(0)));
@@ -1799,6 +1991,7 @@ pub struct HybridUintConfig {
 
 impl HybridUintConfig {
     /// Decodes a `HybridUint` integer from `token` and `br`.
+    #[cfg(test)]
     pub(super) fn decode(self, token: u32, br: &mut LsbBitReader<'_>) -> Result<u32, DiamError> {
         let split = 1u32
             .checked_shl(u32::from(self.split_exponent))
@@ -1856,7 +2049,6 @@ pub struct JxlAnsAliasEntry {
 }
 
 /// Returns `ceil(log2(v))` for `v >= 1` (`0` for `v <= 1`).
-#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::manual_bit_width)]
 pub(super) fn ceil_log2_u32(v: u32) -> usize {
     if v <= 1 {
@@ -1867,7 +2059,6 @@ pub(super) fn ceil_log2_u32(v: u32) -> usize {
 
 /// Fixed-capacity `4096`-entry (`LOG2_TAB_SIZE = 12`) ISO/IEC 18181-1 ANS symbol table
 /// supporting dynamic `alphabet_size <= 256` in `#![no_std]`.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) struct JxlAns4096Table {
     pub(super) symbols: [u8; 4096],
     pub(super) freqs: [u16; 4096],
@@ -1875,7 +2066,6 @@ pub(super) struct JxlAns4096Table {
     pub(super) alphabet_size: usize,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 impl JxlAns4096Table {
     pub(super) fn new() -> Self {
         Self {
@@ -1918,7 +2108,6 @@ impl JxlAns4096Table {
 
 /// Decodes a dynamic `alphabet_size <= 256` ISO/IEC 18181-1 `ReadHistogram` distribution
 /// into a `4096`-entry `JxlAns4096Table` using `ceil_log2_u32(alphabet_size)` bit widths.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn read_iso_jxl_histogram_dynamic(
     br: &mut LsbBitReader<'_>,
     alphabet_size: usize,
@@ -2019,6 +2208,7 @@ pub fn build_ans_alias_table(
 /// Parsed ISO/IEC 18181-1 `LfGroup` (`LfCoeff` + `HfMetadata`).
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(test)]
 pub(super) struct JxlLz77Config {
     pub(super) enabled: bool,
     pub(super) min_symbol: u32,
@@ -2026,13 +2216,11 @@ pub(super) struct JxlLz77Config {
     pub(super) lz_len_conf: HybridUintConfig,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::manual_bit_width)]
 pub(super) fn jxl_add_log2_ceil(x: u32) -> usize {
     (u32::BITS - x.leading_zeros()) as usize
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn parse_jxl_integer_config(
     br: &mut LsbBitReader<'_>,
     log_alphabet_size: u32,
@@ -2061,7 +2249,7 @@ pub(super) fn parse_jxl_integer_config(
     })
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(super) fn parse_jxl_lz77_header(br: &mut LsbBitReader<'_>) -> Result<JxlLz77Config, DiamError> {
     if br.read_bits(1)? == 0 {
         return Ok(JxlLz77Config {
@@ -2086,18 +2274,16 @@ pub(super) fn parse_jxl_lz77_header(br: &mut LsbBitReader<'_>) -> Result<JxlLz77
     })
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 #[derive(Clone, Copy, Debug)]
 pub(super) struct IsoJxlEntropyHeader {
     pub(super) lz77: JxlLz77Config,
     pub(super) n_hist: usize,
-    pub(super) ctx_map: [u8; 3],
     pub(super) use_prefix_code: bool,
     pub(super) cfgs: [HybridUintConfig; 3],
-    pub(super) prefix_tables: [JxlPrefixTable; 3],
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub(super) fn parse_iso_jxl_entropy_header(
     br: &mut LsbBitReader<'_>,
     num_dist: usize,
@@ -2126,22 +2312,16 @@ pub(super) fn parse_iso_jxl_entropy_header(
             *slot = cfg;
         }
     }
-    let mut prefix_tables = [JxlPrefixTable::constant_zero(); 3];
     if use_prefix_code {
-        for i in 0..n_hist {
-            let ptable = read_iso_jxl_prefix_code(br)?;
-            if let Some(slot) = prefix_tables.get_mut(i) {
-                *slot = ptable;
-            }
+        for _ in 0..n_hist {
+            let _ = read_iso_jxl_prefix_code(br)?;
         }
     }
     Ok(IsoJxlEntropyHeader {
         lz77,
         n_hist,
-        ctx_map,
         use_prefix_code,
         cfgs,
-        prefix_tables,
     })
 }
 
@@ -2171,7 +2351,6 @@ pub(super) fn inverse_mtf_u8(data: &mut [u8]) {
 }
 
 /// Decodes a checked ISO/IEC 18181-1 integer context map into `out_map`.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn decode_iso_jxl_context_map(
     br: &mut LsbBitReader<'_>,
     num_contexts: usize,
@@ -2209,107 +2388,9 @@ pub(super) fn decode_iso_jxl_context_map(
     Ok(max_hist)
 }
 
-/// Decodes a normalized 16-symbol ISO/IEC 18181-1 ANS distribution summing to `4096`.
-///
-/// Supports `simple_code` (`1`- or `2`-symbol histograms), `is_flat` uniform histograms,
-/// and explicit 12-bit frequency lists summing to `4096`.
-#[allow(dead_code)]
-pub(super) fn decode_iso_jxl_ans_distribution(
-    br: &mut LsbBitReader<'_>,
-    out_freqs: &mut [u16; 16],
-) -> Result<(), DiamError> {
-    out_freqs.fill(0);
-    let simple_code = br.read_bits(1)? == 1;
-    if simple_code {
-        let two_syms = br.read_bits(1)? == 1;
-        let s0 = br.read_bits(4)? as usize;
-        if two_syms {
-            let s1 = br.read_bits(4)? as usize;
-            let p0 = br.read_bits(12)? as u16;
-            if p0 > 4096 {
-                return Err(DiamError::InvalidHeader);
-            }
-            if let Some(slot) = out_freqs.get_mut(s0) {
-                *slot = slot.saturating_add(p0);
-            }
-            if let Some(slot) = out_freqs.get_mut(s1) {
-                *slot = slot.saturating_add(4096 - p0);
-            }
-        } else if let Some(slot) = out_freqs.get_mut(s0) {
-            *slot = 4096;
-        }
-        return Ok(());
-    }
-    let is_flat = br.read_bits(1)? == 1;
-    if is_flat {
-        out_freqs.fill(256);
-        return Ok(());
-    }
-    let use_omit_pos = br.read_bits(1)? == 1;
-    if use_omit_pos {
-        let omit_pos = br.read_bits(4)? as usize;
-        let mut sum = 0u32;
-        let mut i = 0usize;
-        while i < 16 {
-            if i == omit_pos {
-                if let Some(slot) = out_freqs.get_mut(i) {
-                    *slot = 0;
-                }
-                i += 1;
-                continue;
-            }
-            let log_cnt = br.read_bits(4)? as u8;
-            if log_cnt == 15 {
-                // RLE zero run: next 4 bits give run length (1..=16).
-                let run = (br.read_bits(4)? as usize) + 1;
-                for _ in 0..run {
-                    if i >= 16 {
-                        break;
-                    }
-                    if i != omit_pos
-                        && let Some(slot) = out_freqs.get_mut(i)
-                    {
-                        *slot = 0;
-                    }
-                    i += 1;
-                }
-                continue;
-            }
-            let f: u16 = if log_cnt == 0 {
-                0
-            } else {
-                1u16 << (log_cnt.saturating_sub(1).min(11))
-            };
-            if let Some(slot) = out_freqs.get_mut(i) {
-                *slot = f;
-            }
-            sum = sum.saturating_add(u32::from(f));
-            i += 1;
-        }
-        if sum > 4096 {
-            return Err(DiamError::InvalidHeader);
-        }
-        if let Some(slot) = out_freqs.get_mut(omit_pos) {
-            *slot = (4096 - sum) as u16;
-        }
-        return Ok(());
-    }
-    let mut sum = 0u32;
-    for slot in out_freqs.iter_mut() {
-        let f = br.read_bits(12)? as u16;
-        *slot = f;
-        sum = sum.saturating_add(u32::from(f));
-    }
-    if sum != 4096 {
-        return Err(DiamError::InvalidHeader);
-    }
-    Ok(())
-}
-
 /// Decodes a variable-length prefix-coded ISO/IEC 18181-1 `LogCount` value (`0..=15`).
 ///
 /// Value `15` signals an RLE zero run.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn decode_iso_jxl_log_count(br: &mut LsbBitReader<'_>) -> Result<u8, DiamError> {
     if br.read_bits(1)? == 0 {
         return Ok(0);
@@ -2328,7 +2409,7 @@ pub(super) fn decode_iso_jxl_log_count(br: &mut LsbBitReader<'_>) -> Result<u8, 
 
 /// Decodes an ISO/IEC 18181-1 `ReadHistogram` distribution using variable-length
 /// prefix-coded `LogCount` and fractional extra-bits precision normalization to sum `4096`.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(super) fn read_iso_jxl_histogram(
     br: &mut LsbBitReader<'_>,
     out_freqs: &mut [u16; 16],
@@ -2416,307 +2497,4 @@ pub(super) fn read_iso_jxl_histogram(
         *slot = (4096 - sum) as u16;
     }
     Ok(())
-}
-
-/// Normalizes raw symbol counts into an ISO/IEC 18181-1 ANS histogram summing to `4096` (`1 << 12`).
-/// Every symbol with a non-zero raw count is guaranteed a frequency of at least `1`.
-#[cfg(feature = "alloc")]
-#[allow(dead_code)]
-pub(super) fn normalize_ans_counts(raw: &[u32], out: &mut [u16]) -> Result<(), DiamError> {
-    if raw.is_empty() || raw.len() != out.len() {
-        return Err(DiamError::InvalidHeader);
-    }
-    let total: u64 = raw.iter().map(|&c| u64::from(c)).sum();
-    if total == 0 {
-        if let Some(first) = out.first_mut() {
-            *first = 4096;
-        }
-        return Ok(());
-    }
-    let mut sum = 0u32;
-    let mut max_idx = 0usize;
-    let mut max_val = 0u16;
-    for (i, (&c, slot)) in raw.iter().zip(out.iter_mut()).enumerate() {
-        if c == 0 {
-            *slot = 0;
-        } else {
-            let scaled = ((u64::from(c) * 4096) / total).clamp(1, 4096) as u16;
-            *slot = scaled;
-            sum = sum.saturating_add(u32::from(scaled));
-            if scaled >= max_val {
-                max_val = scaled;
-                max_idx = i;
-            }
-        }
-    }
-    if sum < 4096 {
-        if let Some(slot) = out.get_mut(max_idx) {
-            *slot = slot.saturating_add((4096 - sum) as u16);
-        }
-    } else if sum > 4096 {
-        let mut excess = sum - 4096;
-        while excess > 0 {
-            let mut reduced = false;
-            for slot in out.iter_mut() {
-                if excess == 0 {
-                    break;
-                }
-                if *slot > 1 {
-                    *slot -= 1;
-                    excess -= 1;
-                    reduced = true;
-                }
-            }
-            if !reduced {
-                return Err(DiamError::InvalidHeader);
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Token emitted by [`JxlAnsEncoder`] for reverse-order rANS encoding.
-#[cfg(feature = "alloc")]
-#[allow(dead_code)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct JxlAnsToken {
-    /// Histogram cluster index.
-    pub(super) cluster: usize,
-    /// Symbol token in `0..alphabet_size`.
-    pub(super) symbol: u16,
-    /// Hybrid-uint extra bits value.
-    pub(super) extra_bits: u32,
-    /// Number of hybrid-uint extra bits (`0..=31`).
-    pub(super) n_extra_bits: u8,
-}
-
-/// Pure-`#![no_std]` (`alloc`) rANS encoder matching ISO/IEC 18181-1 `AliasTable` / `RansState`.
-#[cfg(feature = "alloc")]
-#[allow(dead_code)]
-pub(super) struct JxlAnsEncoder {
-    /// Buffered tokens encoded in reverse order during [`Self::finish`].
-    tokens: alloc::vec::Vec<JxlAnsToken>,
-    /// Normalized frequency tables (each summing to `4096`).
-    hists: alloc::vec::Vec<alloc::vec::Vec<u16>>,
-    /// Cumulative frequency tables for each histogram.
-    cum: alloc::vec::Vec<alloc::vec::Vec<u16>>,
-}
-
-#[cfg(feature = "alloc")]
-#[allow(dead_code)]
-impl JxlAnsEncoder {
-    /// Creates an encoder from one or more normalized frequency tables (each summing to `4096`).
-    pub(super) fn new(hists: alloc::vec::Vec<alloc::vec::Vec<u16>>) -> Result<Self, DiamError> {
-        if hists.is_empty() {
-            return Err(DiamError::InvalidHeader);
-        }
-        let mut cum = alloc::vec::Vec::with_capacity(hists.len());
-        for h in &hists {
-            let mut c = alloc::vec::Vec::with_capacity(h.len());
-            let mut acc = 0u32;
-            for &f in h {
-                c.push(acc as u16);
-                acc = acc.saturating_add(u32::from(f));
-            }
-            if acc != 4096 {
-                return Err(DiamError::InvalidHeader);
-            }
-            cum.push(c);
-        }
-        Ok(Self {
-            tokens: alloc::vec::Vec::new(),
-            hists,
-            cum,
-        })
-    }
-
-    /// Buffers a symbol token and its optional hybrid-uint extra bits.
-    pub(super) fn push(&mut self, cluster: usize, symbol: u16, extra_bits: u32, n_extra_bits: u8) {
-        self.tokens.push(JxlAnsToken {
-            cluster,
-            symbol,
-            extra_bits,
-            n_extra_bits,
-        });
-    }
-
-    /// Encodes all buffered tokens in reverse order and returns the byte-aligned rANS stream.
-    pub(super) fn finish(self) -> Result<alloc::vec::Vec<u8>, DiamError> {
-        let mut out_words: alloc::vec::Vec<u16> = alloc::vec::Vec::new();
-        let mut state: u32 = 0x0013_0000;
-        for tok in self.tokens.iter().rev() {
-            if tok.n_extra_bits > 0 {
-                let nb = u32::from(tok.n_extra_bits);
-                let mut rem = tok.extra_bits;
-                let mut bits_left = nb;
-                while bits_left > 0 {
-                    let take = bits_left.min(16);
-                    let mask = (1u32 << take) - 1;
-                    let chunk = rem & mask;
-                    rem >>= take;
-                    bits_left -= take;
-                    if state >= (1u32 << (32 - take)) {
-                        out_words.push((state & 0xFFFF) as u16);
-                        state >>= 16;
-                    }
-                    state = (state << take) | chunk;
-                }
-            }
-            let h = self
-                .hists
-                .get(tok.cluster)
-                .ok_or(DiamError::InvalidHeader)?;
-            let c = self.cum.get(tok.cluster).ok_or(DiamError::InvalidHeader)?;
-            let sym = usize::from(tok.symbol);
-            let freq = u32::from(h.get(sym).copied().ok_or(DiamError::InvalidHeader)?);
-            let start = u32::from(c.get(sym).copied().ok_or(DiamError::InvalidHeader)?);
-            if freq == 0 {
-                return Err(DiamError::InvalidHeader);
-            }
-            let x_max = ((0xFFFF_0000u32 >> 12) << 16)
-                .saturating_mul(freq)
-                .max(freq << 16);
-            while state >= x_max {
-                out_words.push((state & 0xFFFF) as u16);
-                state >>= 16;
-            }
-            state = ((state / freq) << 12) + (state % freq) + start;
-        }
-        let mut bytes = alloc::vec::Vec::with_capacity(4 + out_words.len() * 2);
-        bytes.extend_from_slice(&state.to_be_bytes());
-        for w in out_words.iter().rev() {
-            bytes.extend_from_slice(&w.to_be_bytes());
-        }
-        Ok(bytes)
-    }
-
-    /// Decodes a stream produced by [`Self::finish`] using the exact same normalized tables.
-    #[cfg(test)]
-    pub(super) fn decode_tokens(
-        data: &[u8],
-        hists: &[alloc::vec::Vec<u16>],
-        schedule: &[(usize, u8)],
-    ) -> Result<alloc::vec::Vec<(u16, u32)>, DiamError> {
-        if data.len() < 4 {
-            return Err(DiamError::UnexpectedEof);
-        }
-        let mut state = u32::from_be_bytes([
-            data.first().copied().unwrap_or(0),
-            data.get(1).copied().unwrap_or(0),
-            data.get(2).copied().unwrap_or(0),
-            data.get(3).copied().unwrap_or(0),
-        ]);
-        let mut pos = 4usize;
-        let mut out = alloc::vec::Vec::with_capacity(schedule.len());
-        for &(cluster, n_extra) in schedule {
-            let h = hists.get(cluster).ok_or(DiamError::InvalidHeader)?;
-            let slot = state & 0x0FFF;
-            let mut acc = 0u32;
-            let mut sym = 0usize;
-            let mut freq = 0u32;
-            let mut start = 0u32;
-            for (i, &f) in h.iter().enumerate() {
-                let fu = u32::from(f);
-                if slot < acc + fu {
-                    sym = i;
-                    freq = fu;
-                    start = acc;
-                    break;
-                }
-                acc += fu;
-            }
-            if freq == 0 {
-                return Err(DiamError::InvalidHeader);
-            }
-            state = freq * (state >> 12) + slot - start;
-            if state < 0x0001_0000 && pos + 1 < data.len() {
-                let w = u32::from(u16::from_be_bytes([
-                    data.get(pos).copied().unwrap_or(0),
-                    data.get(pos + 1).copied().unwrap_or(0),
-                ]));
-                state = (state << 16) | w;
-                pos += 2;
-            }
-            let mut extra = 0u32;
-            if n_extra > 0 {
-                let mut shift = 0u32;
-                let mut rem = u32::from(n_extra);
-                while rem > 0 {
-                    let take = rem.min(16);
-                    let mask = (1u32 << take) - 1;
-                    extra |= (state & mask) << shift;
-                    state >>= take;
-                    shift += take;
-                    rem -= take;
-                    if state < 0x0001_0000 && pos + 1 < data.len() {
-                        let w = u32::from(u16::from_be_bytes([
-                            data.get(pos).copied().unwrap_or(0),
-                            data.get(pos + 1).copied().unwrap_or(0),
-                        ]));
-                        state = (state << 16) | w;
-                        pos += 2;
-                    }
-                }
-            }
-            out.push((sym as u16, extra));
-        }
-        Ok(out)
-    }
-}
-
-/// Encodes repeated symbol runs using a bounded sliding-window LZ77 matcher compatible with
-/// ISO/IEC 18181-1 `JxlLz77Config` (`min_symbol`, `min_length`).
-#[cfg(feature = "alloc")]
-#[allow(dead_code)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Lz77EncodedToken {
-    Literal(u32),
-    Match { length: usize, distance: usize },
-}
-
-#[cfg(feature = "alloc")]
-#[allow(dead_code)]
-pub(super) fn encode_lz77_tokens(
-    symbols: &[u32],
-    min_length: usize,
-    window: usize,
-) -> alloc::vec::Vec<Lz77EncodedToken> {
-    let min_len = min_length.max(3);
-    let win = window.max(1);
-    let mut out = alloc::vec::Vec::with_capacity(symbols.len());
-    let mut i = 0usize;
-    while i < symbols.len() {
-        let mut best_len = 0usize;
-        let mut best_dist = 0usize;
-        let start = i.saturating_sub(win);
-        for j in start..i {
-            let mut len = 0usize;
-            while i + len < symbols.len()
-                && symbols.get(j + len) == symbols.get(i + len)
-                && len < 256
-            {
-                len += 1;
-            }
-            if len >= min_len && len > best_len {
-                best_len = len;
-                best_dist = i - j;
-                if best_len == 256 {
-                    break;
-                }
-            }
-        }
-        if best_len >= min_len {
-            out.push(Lz77EncodedToken::Match {
-                length: best_len,
-                distance: best_dist,
-            });
-            i += best_len;
-        } else {
-            out.push(Lz77EncodedToken::Literal(
-                symbols.get(i).copied().unwrap_or(0),
-            ));
-            i += 1;
-        }
-    }
-    out
 }

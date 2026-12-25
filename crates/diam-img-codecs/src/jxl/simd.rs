@@ -88,6 +88,254 @@ pub(crate) fn dct8_row8(io: [f32; 8]) -> [f32; 8] {
     [e0, o0 + o1, e1, o1 + o2, e2, o2 + o3, e3, o3]
 }
 
+/// 8-lane unrolled 2D `8×8` inverse DCT using `[f32; 8]` row/column butterfly passes.
+///
+/// Matches two-pass `idct8_row8` (rows then columns) while exposing straight-line
+/// 8-lane arithmetic for LLVM SLP vectorization with zero `unsafe`.
+#[inline]
+pub(crate) fn idct8x8_simd(block: &mut [f32; 64]) {
+    let mut rows = [[0.0_f32; 8]; 8];
+    for (row, &r_in) in rows.iter_mut().zip(block.as_chunks::<8>().0.iter()) {
+        *row = idct8_row8(r_in);
+    }
+    let [r0_in, r1_in, r2_in, r3_in, r4_in, r5_in, r6_in, r7_in] = rows;
+    let [sec0, sec1, sec2, sec3] = SEC_HALF_8;
+    let [s4_0, s4_1] = SEC_HALF_4;
+    let sqrt2 = core::f32::consts::SQRT_2;
+    let mut out = [[0.0_f32; 8]; 8];
+    for x in 0..8usize {
+        let x0 = r0_in.get(x).copied().unwrap_or(0.0);
+        let x1 = r1_in.get(x).copied().unwrap_or(0.0);
+        let x2 = r2_in.get(x).copied().unwrap_or(0.0);
+        let x3 = r3_in.get(x).copied().unwrap_or(0.0);
+        let x4 = r4_in.get(x).copied().unwrap_or(0.0);
+        let x5 = r5_in.get(x).copied().unwrap_or(0.0);
+        let x6 = r6_in.get(x).copied().unwrap_or(0.0);
+        let x7 = r7_in.get(x).copied().unwrap_or(0.0);
+
+        // Even 4-point inverse DCT on [x0, x2, x4, x6].
+        let et0 = x0 + x4;
+        let et1 = x0 - x4;
+        let et2 = x2 * sqrt2;
+        let et3 = x6 + x2;
+        let ea0 = (et2 + et3) * s4_0;
+        let ea1 = (et2 - et3) * s4_1;
+        let e0 = et0 + ea0;
+        let e1 = et1 + ea1;
+        let e2 = et1 - ea1;
+        let e3 = et0 - ea0;
+
+        // Odd 4-point inverse DCT on [x1*sqrt2, x3+x1, x5+x3, x7+x5].
+        let ox0 = x1 * sqrt2;
+        let ox1 = x3 + x1;
+        let ox2 = x5 + x3;
+        let ox3 = x7 + x5;
+        let ot0 = ox0 + ox2;
+        let ot1 = ox0 - ox2;
+        let ot2 = ox1 * sqrt2;
+        let ot3 = ox3 + ox1;
+        let oa0 = (ot2 + ot3) * s4_0;
+        let oa1 = (ot2 - ot3) * s4_1;
+        let c0 = (ot0 + oa0) * sec0;
+        let c1 = (ot1 + oa1) * sec1;
+        let c2 = (ot1 - oa1) * sec2;
+        let c3 = (ot0 - oa0) * sec3;
+
+        let vals = [
+            e0 + c0,
+            e1 + c1,
+            e2 + c2,
+            e3 + c3,
+            e3 - c3,
+            e2 - c2,
+            e1 - c1,
+            e0 - c0,
+        ];
+        for (row, val) in out.iter_mut().zip(vals) {
+            if let Some(slot) = row.get_mut(x) {
+                *slot = val;
+            }
+        }
+    }
+    for (dst_chunk, &row) in block.as_chunks_mut::<8>().0.iter_mut().zip(out.iter()) {
+        *dst_chunk = row;
+    }
+}
+
+/// Processes an interior EPF row span (`x_start >= 3`, `x_end + 3 <= wi`) in 8-pixel batches
+/// with branchless absolute-difference weighting and `[f32; 8]` accumulators.
+#[cfg(any(feature = "alloc", test))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn epf_step_row(
+    src: &[&[f32]; 3],
+    pw: usize,
+    y: usize,
+    x_start: usize,
+    x_end: usize,
+    bw: usize,
+    epf_sigma: &[f32],
+    channel_scale: [f32; 3],
+    kernel_offsets: &[(isize, isize)],
+    dist_offsets: &[(isize, isize)],
+    neg_inv_sigma_scale: f32,
+    step_multiplier: f32,
+    border_sad_mul: f32,
+    dst: &mut [&mut [f32]; 3],
+) {
+    let is_y_border = (y + 1) & 0b110 == 0;
+    let by = y / 8;
+    let mut x = x_start;
+    while x + 8 <= x_end {
+        let mut neg_inv_sigma = [0.0_f32; 8];
+        let mut skip_mask = [false; 8];
+        let mut acc = [[0.0_f32; 8]; 3];
+        let mut sum_w = [1.0_f32; 8];
+        let mut all_skip = true;
+        for lane in 0..8usize {
+            let xl = x + lane;
+            let bi = by * bw + (xl / 8);
+            let sigma_val = epf_sigma.get(bi).copied().unwrap_or(0.0);
+            let base_idx = y * pw + xl;
+            for (acc_p, &src_p) in acc.iter_mut().zip(src.iter()) {
+                if let Some(slot) = acc_p.get_mut(lane) {
+                    *slot = src_p.get(base_idx).copied().unwrap_or(0.0);
+                }
+            }
+            if sigma_val < 0.3_f32 {
+                if let Some(sm) = skip_mask.get_mut(lane) {
+                    *sm = true;
+                }
+            } else {
+                all_skip = false;
+                let border = is_y_border || xl & 7 == 0 || xl & 7 == 7;
+                let sm = if border {
+                    step_multiplier * border_sad_mul
+                } else {
+                    step_multiplier
+                };
+                if let Some(nis) = neg_inv_sigma.get_mut(lane) {
+                    *nis = neg_inv_sigma_scale / sigma_val * sm;
+                }
+            }
+        }
+        if !all_skip {
+            for &(kx, ky) in kernel_offsets {
+                let mut dist = [0.0_f32; 8];
+                for (&plane, &scale) in src.iter().zip(channel_scale.iter()) {
+                    let mut sad = [0.0_f32; 8];
+                    for &(ix, iy) in dist_offsets {
+                        let kny = (y as isize + ky + iy) as usize;
+                        let bny = (y as isize + iy) as usize;
+                        let row_k = kny * pw;
+                        let row_b = bny * pw;
+                        let off_k = (x as isize + kx + ix) as usize;
+                        let off_b = (x as isize + ix) as usize;
+                        for (lane, s_slot) in sad.iter_mut().enumerate() {
+                            let c0 = plane.get(row_k + off_k + lane).copied().unwrap_or(0.0);
+                            let c1 = plane.get(row_b + off_b + lane).copied().unwrap_or(0.0);
+                            *s_slot += (c0 - c1).abs();
+                        }
+                    }
+                    for (d_slot, &s_val) in dist.iter_mut().zip(sad.iter()) {
+                        *d_slot += scale * s_val;
+                    }
+                }
+                let ny = (y as isize + ky) as usize;
+                let row_n = ny * pw;
+                let off_n = (x as isize + kx) as usize;
+                for (lane, ((sw, d), nis)) in sum_w
+                    .iter_mut()
+                    .zip(dist.iter())
+                    .zip(neg_inv_sigma.iter())
+                    .enumerate()
+                {
+                    if skip_mask.get(lane).copied().unwrap_or(true) {
+                        continue;
+                    }
+                    let wt = (1.0_f32 + d * nis).max(0.0_f32);
+                    *sw += wt;
+                    let nidx = row_n + off_n + lane;
+                    for (acc_p, &src_p) in acc.iter_mut().zip(src.iter()) {
+                        if let Some(a) = acc_p.get_mut(lane) {
+                            *a += wt * src_p.get(nidx).copied().unwrap_or(0.0);
+                        }
+                    }
+                }
+            }
+        }
+        for (lane, (&skip, &sw)) in skip_mask.iter().zip(sum_w.iter()).enumerate() {
+            let base_idx = y * pw + x + lane;
+            let inv_w = if skip { 1.0_f32 } else { 1.0_f32 / sw };
+            for (dst_p, acc_p) in dst.iter_mut().zip(acc.iter()) {
+                if let (Some(d), Some(&a)) = (dst_p.get_mut(base_idx), acc_p.get(lane)) {
+                    *d = a * inv_w;
+                }
+            }
+        }
+        x += 8;
+    }
+    // Tail pixels (< 8).
+    while x < x_end {
+        let bi = by * bw + (x / 8);
+        let sigma_val = epf_sigma.get(bi).copied().unwrap_or(0.0);
+        let base_idx = y * pw + x;
+        if sigma_val < 0.3_f32 {
+            for (dst_p, &src_p) in dst.iter_mut().zip(src.iter()) {
+                let v = src_p.get(base_idx).copied().unwrap_or(0.0);
+                if let Some(d) = dst_p.get_mut(base_idx) {
+                    *d = v;
+                }
+            }
+            x += 1;
+            continue;
+        }
+        let border = is_y_border || x & 7 == 0 || x & 7 == 7;
+        let sm = if border {
+            step_multiplier * border_sad_mul
+        } else {
+            step_multiplier
+        };
+        let neg_inv_sigma = neg_inv_sigma_scale / sigma_val * sm;
+        let mut sum_w = 1.0_f32;
+        let mut acc = [
+            src[0].get(base_idx).copied().unwrap_or(0.0),
+            src[1].get(base_idx).copied().unwrap_or(0.0),
+            src[2].get(base_idx).copied().unwrap_or(0.0),
+        ];
+        for &(kx, ky) in kernel_offsets {
+            let mut dist = 0.0_f32;
+            for (&plane, &scale) in src.iter().zip(channel_scale.iter()) {
+                let mut sad = 0.0_f32;
+                for &(ix, iy) in dist_offsets {
+                    let kny = (y as isize + ky + iy) as usize;
+                    let knx = (x as isize + kx + ix) as usize;
+                    let bny = (y as isize + iy) as usize;
+                    let bnx = (x as isize + ix) as usize;
+                    let c0 = plane.get(kny * pw + knx).copied().unwrap_or(0.0);
+                    let c1 = plane.get(bny * pw + bnx).copied().unwrap_or(0.0);
+                    sad += (c0 - c1).abs();
+                }
+                dist += scale * sad;
+            }
+            let wt = (1.0_f32 + dist * neg_inv_sigma).max(0.0_f32);
+            sum_w += wt;
+            let ny = (y as isize + ky) as usize;
+            let nx = (x as isize + kx) as usize;
+            let nidx = ny * pw + nx;
+            for (acc_p, &src_p) in acc.iter_mut().zip(src.iter()) {
+                *acc_p += wt * src_p.get(nidx).copied().unwrap_or(0.0);
+            }
+        }
+        let inv_w = 1.0_f32 / sum_w;
+        for (dst_p, &acc_p) in dst.iter_mut().zip(acc.iter()) {
+            if let Some(d) = dst_p.get_mut(base_idx) {
+                *d = acc_p * inv_w;
+            }
+        }
+        x += 1;
+    }
+}
+
 /// 1D 8-point inverse DCT butterfly matching `jxl_dct8_inv_1d_f32`.
 #[inline]
 #[must_use]
@@ -108,6 +356,263 @@ pub(crate) fn idct8_row8(io: [f32; 8]) -> [f32; 8] {
         e1 + r1,
         e2 + r2,
         e3 + r3,
+        e3 - r3,
+        e2 - r2,
+        e1 - r1,
+        e0 - r0,
+    ]
+}
+
+/// `1.0 / (2.0 * cos((2*k + 1) * pi / 32.0))` for `k = 0..8`.
+const SEC_HALF_16: [f32; 8] = [
+    0.502_419_3,
+    0.522_498_6,
+    0.566_944_06,
+    0.646_821_8,
+    0.788_154_6,
+    1.060_677_6,
+    1.722_447_2,
+    5.101_148_6,
+];
+
+/// `1.0 / (2.0 * cos((2*k + 1) * pi / 64.0))` for `k = 0..16`.
+const SEC_HALF_32: [f32; 16] = [
+    0.500_603,
+    0.505_470_93,
+    0.515_447_3,
+    0.531_042_6,
+    0.553_103_9,
+    0.582_935,
+    0.622_504_1,
+    0.674_808_3,
+    0.744_536_3,
+    0.839_349_6,
+    0.972_568_2,
+    1.169_439_9,
+    1.484_164_6,
+    2.057_781,
+    3.407_608_5,
+    10.190_008,
+];
+
+/// 1D 16-point inverse DCT butterfly matching ISO/IEC 18181-1 Annex G (`#![no_std]`, safe).
+#[inline]
+#[must_use]
+pub(crate) fn idct16_row8(io: [f32; 16]) -> [f32; 16] {
+    let [
+        x0,
+        x1,
+        x2,
+        x3,
+        x4,
+        x5,
+        x6,
+        x7,
+        x8,
+        x9,
+        x10,
+        x11,
+        x12,
+        x13,
+        x14,
+        x15,
+    ] = io;
+    let [e0, e1, e2, e3, e4, e5, e6, e7] = idct8_row8([x0, x2, x4, x6, x8, x10, x12, x14]);
+    let [o0, o1, o2, o3, o4, o5, o6, o7] = idct8_row8([
+        x1 * core::f32::consts::SQRT_2,
+        x3 + x1,
+        x5 + x3,
+        x7 + x5,
+        x9 + x7,
+        x11 + x9,
+        x13 + x11,
+        x15 + x13,
+    ]);
+    let [s0, s1, s2, s3, s4, s5, s6, s7] = SEC_HALF_16;
+    let r0 = o0 * s0;
+    let r1 = o1 * s1;
+    let r2 = o2 * s2;
+    let r3 = o3 * s3;
+    let r4 = o4 * s4;
+    let r5 = o5 * s5;
+    let r6 = o6 * s6;
+    let r7 = o7 * s7;
+    [
+        e0 + r0,
+        e1 + r1,
+        e2 + r2,
+        e3 + r3,
+        e4 + r4,
+        e5 + r5,
+        e6 + r6,
+        e7 + r7,
+        e7 - r7,
+        e6 - r6,
+        e5 - r5,
+        e4 - r4,
+        e3 - r3,
+        e2 - r2,
+        e1 - r1,
+        e0 - r0,
+    ]
+}
+
+/// 1D 32-point inverse DCT butterfly matching ISO/IEC 18181-1 Annex G (`#![no_std]`, safe).
+#[inline]
+#[must_use]
+pub(crate) fn idct32_row8(io: [f32; 32]) -> [f32; 32] {
+    let [
+        x0,
+        x1,
+        x2,
+        x3,
+        x4,
+        x5,
+        x6,
+        x7,
+        x8,
+        x9,
+        x10,
+        x11,
+        x12,
+        x13,
+        x14,
+        x15,
+        x16,
+        x17,
+        x18,
+        x19,
+        x20,
+        x21,
+        x22,
+        x23,
+        x24,
+        x25,
+        x26,
+        x27,
+        x28,
+        x29,
+        x30,
+        x31,
+    ] = io;
+    let [
+        e0,
+        e1,
+        e2,
+        e3,
+        e4,
+        e5,
+        e6,
+        e7,
+        e8,
+        e9,
+        e10,
+        e11,
+        e12,
+        e13,
+        e14,
+        e15,
+    ] = idct16_row8([
+        x0, x2, x4, x6, x8, x10, x12, x14, x16, x18, x20, x22, x24, x26, x28, x30,
+    ]);
+    let [
+        o0,
+        o1,
+        o2,
+        o3,
+        o4,
+        o5,
+        o6,
+        o7,
+        o8,
+        o9,
+        o10,
+        o11,
+        o12,
+        o13,
+        o14,
+        o15,
+    ] = idct16_row8([
+        x1 * core::f32::consts::SQRT_2,
+        x3 + x1,
+        x5 + x3,
+        x7 + x5,
+        x9 + x7,
+        x11 + x9,
+        x13 + x11,
+        x15 + x13,
+        x17 + x15,
+        x19 + x17,
+        x21 + x19,
+        x23 + x21,
+        x25 + x23,
+        x27 + x25,
+        x29 + x27,
+        x31 + x29,
+    ]);
+    let [
+        s0,
+        s1,
+        s2,
+        s3,
+        s4,
+        s5,
+        s6,
+        s7,
+        s8,
+        s9,
+        s10,
+        s11,
+        s12,
+        s13,
+        s14,
+        s15,
+    ] = SEC_HALF_32;
+    let r0 = o0 * s0;
+    let r1 = o1 * s1;
+    let r2 = o2 * s2;
+    let r3 = o3 * s3;
+    let r4 = o4 * s4;
+    let r5 = o5 * s5;
+    let r6 = o6 * s6;
+    let r7 = o7 * s7;
+    let r8 = o8 * s8;
+    let r9 = o9 * s9;
+    let r10 = o10 * s10;
+    let r11 = o11 * s11;
+    let r12 = o12 * s12;
+    let r13 = o13 * s13;
+    let r14 = o14 * s14;
+    let r15 = o15 * s15;
+    [
+        e0 + r0,
+        e1 + r1,
+        e2 + r2,
+        e3 + r3,
+        e4 + r4,
+        e5 + r5,
+        e6 + r6,
+        e7 + r7,
+        e8 + r8,
+        e9 + r9,
+        e10 + r10,
+        e11 + r11,
+        e12 + r12,
+        e13 + r13,
+        e14 + r14,
+        e15 + r15,
+        e15 - r15,
+        e14 - r14,
+        e13 - r13,
+        e12 - r12,
+        e11 - r11,
+        e10 - r10,
+        e9 - r9,
+        e8 - r8,
+        e7 - r7,
+        e6 - r6,
+        e5 - r5,
+        e4 - r4,
         e3 - r3,
         e2 - r2,
         e1 - r1,
@@ -334,6 +839,7 @@ pub(crate) fn rgb_to_ycocg_x8(
 /// Computes `w[i] = (1.0 + sad[i] * neg_inv_sigma[i]).max(0.0)` and accumulates
 /// `sum_w[i] += w[i]` and `acc[p][i] += w[i] * neighbor[p][i]` for each plane `p`.
 #[inline]
+#[cfg(test)]
 pub(crate) fn epf_step_x8(
     neighbor: [[f32; 8]; 3],
     sad: [f32; 8],
@@ -348,13 +854,137 @@ pub(crate) fn epf_step_x8(
         .zip(w.iter_mut())
         .zip(sum_w.iter_mut())
     {
-        let wt = (1.0 + s * n).max(0.0);
+        let wt_raw = 1.0 + s * n;
+        let wt = if wt_raw.is_finite() {
+            wt_raw.max(0.0)
+        } else {
+            0.0
+        };
         *wd = wt;
         *sw += wt;
     }
     for (nb_plane, acc_plane) in neighbor.into_iter().zip(acc.iter_mut()) {
         for ((nb, ac), wt) in nb_plane.into_iter().zip(acc_plane.iter_mut()).zip(w) {
-            *ac += wt * nb;
+            let nb_f = if nb.is_finite() { nb } else { 0.0 };
+            *ac += wt * nb_f;
+        }
+    }
+}
+
+/// Converts a row of tightly packed `RGBA8` pixels into planar `XYB` `f32` slices in 8-pixel batches.
+#[cfg(feature = "alloc")]
+#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+pub(crate) fn srgb_rgba8_to_xyb_row(
+    rgba: &[u8],
+    out_x: &mut [f32],
+    out_y: &mut [f32],
+    out_b: &mut [f32],
+) {
+    let n = (rgba.len() / 4)
+        .min(out_x.len())
+        .min(out_y.len())
+        .min(out_b.len());
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let mut batch = [[0u8; 4]; 8];
+        for (k, slot) in batch.iter_mut().enumerate() {
+            let si = (i + k) * 4;
+            *slot = [
+                rgba.get(si).copied().unwrap_or(0),
+                rgba.get(si + 1).copied().unwrap_or(0),
+                rgba.get(si + 2).copied().unwrap_or(0),
+                rgba.get(si + 3).copied().unwrap_or(255),
+            ];
+        }
+        let (x8, y8, b8) = srgb_rgba8_to_xyb_x8(batch);
+        if let (Some(dx), Some(dy), Some(db)) = (
+            out_x.get_mut(i..i + 8),
+            out_y.get_mut(i..i + 8),
+            out_b.get_mut(i..i + 8),
+        ) {
+            dx.copy_from_slice(&x8);
+            dy.copy_from_slice(&y8);
+            db.copy_from_slice(&b8);
+        }
+        i += 8;
+    }
+    if i < n {
+        let mut batch = [[0u8; 4]; 8];
+        for (k, slot) in batch.iter_mut().take(n - i).enumerate() {
+            let si = (i + k) * 4;
+            *slot = [
+                rgba.get(si).copied().unwrap_or(0),
+                rgba.get(si + 1).copied().unwrap_or(0),
+                rgba.get(si + 2).copied().unwrap_or(0),
+                rgba.get(si + 3).copied().unwrap_or(255),
+            ];
+        }
+        let (x8, y8, b8) = srgb_rgba8_to_xyb_x8(batch);
+        let rem = n - i;
+        if let (Some(dx), Some(dy), Some(db), Some(sx), Some(sy), Some(sb)) = (
+            out_x.get_mut(i..n),
+            out_y.get_mut(i..n),
+            out_b.get_mut(i..n),
+            x8.get(..rem),
+            y8.get(..rem),
+            b8.get(..rem),
+        ) {
+            dx.copy_from_slice(sx);
+            dy.copy_from_slice(sy);
+            db.copy_from_slice(sb);
+        }
+    }
+}
+
+/// Converts a row of planar `XYB` `f32` slices into tightly packed `RGBA8` pixels in 8-pixel batches.
+#[cfg(feature = "alloc")]
+#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+pub(crate) fn xyb_to_srgb_rgba8_row(px: &[f32], py: &[f32], pb: &[f32], out_rgba: &mut [u8]) {
+    let n = px.len().min(py.len()).min(pb.len()).min(out_rgba.len() / 4);
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let mut x8 = [0.0_f32; 8];
+        let mut y8 = [0.0_f32; 8];
+        let mut b8 = [0.0_f32; 8];
+        if let (Some(sx), Some(sy), Some(sb)) =
+            (px.get(i..i + 8), py.get(i..i + 8), pb.get(i..i + 8))
+        {
+            x8.copy_from_slice(sx);
+            y8.copy_from_slice(sy);
+            b8.copy_from_slice(sb);
+        }
+        let rgba8 = xyb_to_srgb_rgba8_x8(x8, y8, b8);
+        for (k, px4) in rgba8.iter().enumerate() {
+            let di = (i + k) * 4;
+            if let Some(dst) = out_rgba.get_mut(di..di + 4) {
+                dst.copy_from_slice(px4);
+            }
+        }
+        i += 8;
+    }
+    if i < n {
+        let rem = n - i;
+        let mut x8 = [0.0_f32; 8];
+        let mut y8 = [0.0_f32; 8];
+        let mut b8 = [0.0_f32; 8];
+        if let (Some(sx), Some(sy), Some(sb), Some(dx), Some(dy), Some(db)) = (
+            px.get(i..n),
+            py.get(i..n),
+            pb.get(i..n),
+            x8.get_mut(..rem),
+            y8.get_mut(..rem),
+            b8.get_mut(..rem),
+        ) {
+            dx.copy_from_slice(sx);
+            dy.copy_from_slice(sy);
+            db.copy_from_slice(sb);
+        }
+        let rgba8 = xyb_to_srgb_rgba8_x8(x8, y8, b8);
+        for (k, px4) in rgba8.iter().take(rem).enumerate() {
+            let di = (i + k) * 4;
+            if let Some(dst) = out_rgba.get_mut(di..di + 4) {
+                dst.copy_from_slice(px4);
+            }
         }
     }
 }
@@ -460,6 +1090,131 @@ mod tests {
             for p in 0..3 {
                 let expected_acc = expected_w * neighbor[p][i];
                 assert!((acc[p][i] - expected_acc).abs() < 1.0e-6);
+            }
+        }
+    }
+
+    #[test]
+    fn idct8x8_simd_matches_scalar_reference() {
+        let mut src = [0.0_f32; 64];
+        for (i, slot) in src.iter_mut().enumerate() {
+            *slot = ((i as f32) * 0.37 - 5.0) * if i % 3 == 0 { -0.5 } else { 0.8 };
+        }
+        let mut simd_out = src;
+        idct8x8_simd(&mut simd_out);
+
+        let mut rows = [0.0_f32; 64];
+        for y in 0..8usize {
+            let r_out = idct8_row8([
+                src[y * 8],
+                src[y * 8 + 1],
+                src[y * 8 + 2],
+                src[y * 8 + 3],
+                src[y * 8 + 4],
+                src[y * 8 + 5],
+                src[y * 8 + 6],
+                src[y * 8 + 7],
+            ]);
+            rows[y * 8..y * 8 + 8].copy_from_slice(&r_out);
+        }
+        let mut ref_out = [0.0_f32; 64];
+        for x in 0..8usize {
+            let c_out = idct8_row8([
+                rows[x],
+                rows[8 + x],
+                rows[16 + x],
+                rows[24 + x],
+                rows[32 + x],
+                rows[40 + x],
+                rows[48 + x],
+                rows[56 + x],
+            ]);
+            for y in 0..8usize {
+                ref_out[y * 8 + x] = c_out[y];
+            }
+        }
+        for i in 0..64usize {
+            assert!(
+                (simd_out[i] - ref_out[i]).abs() < 1.0e-4,
+                "idct8x8_simd mismatch at {i}: simd={} ref={}",
+                simd_out[i],
+                ref_out[i]
+            );
+        }
+    }
+
+    #[test]
+    fn epf_step_row_matches_scalar_reference() {
+        let w = 24usize;
+        let h = 16usize;
+        let bw = w / 8;
+        let mut p0 = [0.0_f32; 24 * 16];
+        let mut p1 = [0.0_f32; 24 * 16];
+        let mut p2 = [0.0_f32; 24 * 16];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = y * w + x;
+                p0[idx] = ((x * 3 + y * 5) % 17) as f32 * 0.05;
+                p1[idx] = ((x * 7 + y * 2) % 13) as f32 * 0.07;
+                p2[idx] = ((x ^ y) % 11) as f32 * 0.09;
+            }
+        }
+        let sigma = [1.2_f32; 3 * 2];
+        let kernel = [(0, -1), (0, 1), (-1, 0), (1, 0)];
+        let dist = [(0, -1), (0, 0), (0, 1), (-1, 0), (1, 0)];
+        let cscale = [40.0_f32, 5.0_f32, 3.5_f32];
+        let neg_scale = 6.6 * (core::f32::consts::FRAC_1_SQRT_2 - 1.0);
+        let mut d0 = [0.0_f32; 24 * 16];
+        let mut d1 = [0.0_f32; 24 * 16];
+        let mut d2 = [0.0_f32; 24 * 16];
+        epf_step_row(
+            &[&p0, &p1, &p2],
+            w,
+            5,
+            3,
+            w - 3,
+            bw,
+            &sigma,
+            cscale,
+            &kernel,
+            &dist,
+            neg_scale,
+            1.0,
+            0.84,
+            &mut [&mut d0, &mut d1, &mut d2],
+        );
+        let src = [&p0[..], &p1[..], &p2[..]];
+        let dst = [&d0[..], &d1[..], &d2[..]];
+        for x in 3..(w - 3) {
+            let border = ((5 + 1) & 0b110 == 0) || x & 7 == 0 || x & 7 == 7;
+            let sm = if border { 0.84 } else { 1.0 };
+            let neg_inv_sigma = neg_scale / 1.2 * sm;
+            let mut sum_w = 1.0_f32;
+            let mut acc = [src[0][5 * w + x], src[1][5 * w + x], src[2][5 * w + x]];
+            for &(kx, ky) in &kernel {
+                let mut d = 0.0_f32;
+                for (p, &scale) in cscale.iter().enumerate() {
+                    let mut sad = 0.0_f32;
+                    for &(ix, iy) in &dist {
+                        let c0 = src[p][((5 + ky + iy) as usize) * w + ((x as isize + kx + ix) as usize)];
+                        let c1 = src[p][((5 + iy) as usize) * w + ((x as isize + ix) as usize)];
+                        sad += (c0 - c1).abs();
+                    }
+                    d += scale * sad;
+                }
+                let wt = (1.0_f32 + d * neg_inv_sigma).max(0.0_f32);
+                sum_w += wt;
+                let nidx = ((5 + ky) as usize) * w + ((x as isize + kx) as usize);
+                for p in 0..3 {
+                    acc[p] += wt * src[p][nidx];
+                }
+            }
+            for p in 0..3 {
+                let expected = acc[p] / sum_w;
+                assert!(
+                    (dst[p][5 * w + x] - expected).abs() < 1.0e-5,
+                    "epf_step_row mismatch at x={x} p={p}"
+                );
             }
         }
     }

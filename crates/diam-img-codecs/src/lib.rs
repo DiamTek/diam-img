@@ -108,7 +108,8 @@ pub use jxl::encode_jxl_vardct;
 #[cfg(feature = "alloc")]
 pub use jxl::reconstruct_jxl_jpeg;
 pub use jxl::{
-    JxlParallelRunner, SequentialJxlRunner, decode_jxl_with_runner, encode_jxl_with_runner,
+    JxlParallelRunner, SequentialJxlRunner, decode_jxl_with_runner,
+    encode_jxl_with_options_and_runner, encode_jxl_with_runner,
 };
 pub use pipeline::{detect_format, inspect_image, sanitize_image, sanitize_image_with_jxl_runner};
 #[cfg(feature = "std")]

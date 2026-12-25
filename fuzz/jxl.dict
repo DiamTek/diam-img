@@ -1,0 +1,33 @@
+# diam-img
+# Copyright (C) 2026 DiamTek / Alexéy Shishkin
+#
+# libFuzzer dictionary for JPEG XL (ISO/IEC 18181-1 & 18181-2) and lossless JPEG transcoding
+
+# JXL bare codestream & ISOBMFF signature box
+jxl_sig_bare="\xff\x0a"
+jxl_sig_box="\x00\x00\x00\x0cJXL \x0d\x0a\x87\x0a"
+
+# ISOBMFF container box FourCCs
+box_ftyp="ftyp"
+box_brand="jxl "
+box_jxlc="jxlc"
+box_jxlp="jxlp"
+box_jxll="jxll"
+box_jbrd="jbrd"
+box_jhgm="jhgm"
+box_brob="brob"
+box_exif="Exif"
+box_xml="xml "
+box_jumb="jumb"
+
+# JPEG markers (for jbrd reconstruction & lossless JPEG-to-JXL)
+jpg_soi="\xff\xd8"
+jpg_eoi="\xff\xd9"
+jpg_sof0="\xff\xc0"
+jpg_sof2="\xff\xc2"
+jpg_dht="\xff\xc4"
+jpg_dqt="\xff\xdb"
+jpg_sos="\xff\xda"
+jpg_dri="\xff\xdd"
+jpg_app0="\xff\xe0"
+jpg_com="\xff\xfe"

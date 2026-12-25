@@ -30,24 +30,6 @@ use diam_img_core::DiamError;
 // `#![no_std]` floating-point math helpers
 // ---------------------------------------------------------------------------
 
-/// Approximates `sqrt(x)` for non-negative `f32` in `#![no_std]` using Newton-Raphson.
-#[inline]
-#[must_use]
-#[allow(dead_code)]
-pub fn sqrt_f32(x: f32) -> f32 {
-    if x <= 0.0 || !x.is_finite() {
-        return 0.0;
-    }
-    let mut g = f32::from_bits((x.to_bits() >> 1) + 0x1FBD_1DF5);
-    for _ in 0..4 {
-        if g <= 0.0 {
-            return 0.0;
-        }
-        g = 0.5 * (g + x / g);
-    }
-    g
-}
-
 /// Approximates `log2(x)` for positive `f32` in `#![no_std]`.
 #[inline]
 #[must_use]
@@ -200,7 +182,7 @@ pub fn bradford_adapt(src_wp: [f32; 3], dst_wp: [f32; 3]) -> [[f32; 3]; 3] {
 /// D65 white point in XYZ (`Y = 1.0`).
 pub const D65_XYZ: [f32; 3] = [0.950_47, 1.0, 1.088_83];
 /// D50 white point in XYZ (`Y = 1.0`).
-#[allow(dead_code)]
+#[cfg(any(feature = "alloc", test))]
 pub const D50_XYZ: [f32; 3] = [0.964_22, 1.0, 0.825_21];
 
 /// XYZ (D65) -> Linear sRGB (D65) 3×3 matrix.
@@ -211,9 +193,9 @@ pub const XYZ_D65_TO_SRGB: [[f32; 3]; 3] = [
 ];
 
 /// Converts an ICC PCS XYZ (D50) triplet to linear sRGB (D65).
+#[cfg(any(feature = "alloc", test))]
 #[inline]
 #[must_use]
-#[allow(dead_code)]
 pub fn xyz_d50_to_linear_srgb(xyz: [f32; 3]) -> [f32; 3] {
     let adapt = bradford_adapt(D50_XYZ, D65_XYZ);
     let d65 = mat3_mul_vec(&adapt, xyz);
@@ -221,8 +203,8 @@ pub fn xyz_d50_to_linear_srgb(xyz: [f32; 3]) -> [f32; 3] {
 }
 
 /// Converts CIE `L*a*b*` (D50) to linear sRGB (D65).
+#[cfg(any(feature = "alloc", test))]
 #[must_use]
-#[allow(dead_code)]
 pub fn lab_d50_to_linear_srgb(lab: [f32; 3]) -> [f32; 3] {
     let fy = (lab[0] + 16.0) / 116.0;
     let fx = fy + lab[1] / 500.0;
@@ -488,7 +470,7 @@ impl JxlColourEncoding {
 /// (reference SDR diffuse white). Peak input `1.0` maps to `10_000 / 203 ≈ 49.26` linear units.
 #[inline]
 #[must_use]
-pub fn pq_eotf_normalized(v: f32, _intensity_target: f32) -> f32 {
+pub fn pq_eotf_normalized(v: f32, intensity_target: f32) -> f32 {
     const M1: f32 = 2610.0 / 16384.0;
     const M2: f32 = 2523.0 / 4096.0 * 128.0;
     const C1: f32 = 3424.0 / 4096.0;
@@ -501,7 +483,12 @@ pub fn pq_eotf_normalized(v: f32, _intensity_target: f32) -> f32 {
     let num = (vp - C1).max(0.0);
     let den = (C2 - C3 * vp).max(1e-6);
     let nits = 10_000.0 * pow_f32(num / den, 1.0 / M1);
-    nits / 203.0
+    let scale = if intensity_target > 0.0 && intensity_target.is_finite() {
+        1.0 / intensity_target.clamp(80.0, 10_000.0)
+    } else {
+        1.0 / 203.0
+    };
+    nits * scale
 }
 
 /// ARIB STD-B67 / Rec. 2100 HLG inverse OETF scaled to diffuse white (`1.0`).
@@ -1229,7 +1216,6 @@ pub fn decode_jxl_icc_stream(data: &[u8]) -> Result<(Vec<u8>, usize), DiamError>
 /// A parsed ICCv4 tone reproduction curve (`curv` or `para` types `0..=4`).
 #[cfg(feature = "alloc")]
 #[derive(Clone, Debug)]
-#[allow(dead_code)]
 enum IccCurve {
     Identity,
     Gamma(f32),
@@ -1284,7 +1270,6 @@ impl IccCurve {
         }
     }
 
-    #[allow(dead_code)]
     fn eval(&self, x: f32) -> f32 {
         let xc = x.clamp(0.0, 1.0);
         match self {
@@ -1344,7 +1329,6 @@ impl IccCurve {
 /// Parsed ICCv4 `A2B0` 3D lookup table (`mft1`, `mft2`, or `mAB `).
 #[cfg(feature = "alloc")]
 #[derive(Clone, Debug)]
-#[allow(dead_code)]
 struct IccLut3D {
     grid: usize,
     /// Row-major flattened `grid^3 * 3` normalized output entries in `[0, 1]`.
@@ -1356,7 +1340,6 @@ struct IccLut3D {
 
 #[cfg(feature = "alloc")]
 impl IccLut3D {
-    #[allow(dead_code)]
     fn eval(&self, rgb: [f32; 3]) -> [f32; 3] {
         let mut x = rgb;
         if let Some(ref ac) = self.a_curves {
@@ -1418,13 +1401,124 @@ impl IccLut3D {
     }
 }
 
-/// Parsed ICCv4 profile supporting Matrix/TRC (`rXYZ`/`gXYZ`/`bXYZ`/`rTRC`/`gTRC`/`bTRC`/`wtpt`)
-/// and `A2B0` LUT (`mft1`, `mft2`, `mAB `) evaluation to linear sRGB (D65).
+/// Parsed ICCv4 `A2B0` 4-channel (CMYK) lookup table (`mft1`, `mft2`, or `mAB `).
 #[cfg(feature = "alloc")]
 #[derive(Clone, Debug)]
-#[allow(dead_code)]
+struct IccLut4D {
+    grid: [usize; 4],
+    /// Row-major flattened `g0 * g1 * g2 * g3 * 3` normalized output entries in `[0, 1]`.
+    clut: Vec<f32>,
+    is_lab_pcs: bool,
+}
+
+#[cfg(feature = "alloc")]
+impl IccLut4D {
+    fn eval(&self, cmyk: [f32; 4]) -> [f32; 3] {
+        let g = self.grid;
+        let axis_calc = |val: f32, dim: usize| -> (usize, usize, f32) {
+            let max_i = dim.saturating_sub(1);
+            let max_g = max_i as f32;
+            let pos = (val.clamp(0.0, 1.0) * max_g).clamp(0.0, max_g);
+            let i0 = (pos as usize).min(max_i);
+            let i1 = (i0 + 1).min(max_i);
+            (i0, i1, pos - i0 as f32)
+        };
+        let (a0, b0, f0) = axis_calc(cmyk[0], g[0]);
+        let (a1, b1, f1) = axis_calc(cmyk[1], g[1]);
+        let (a2, b2, f2) = axis_calc(cmyk[2], g[2]);
+        let (a3, b3, f3) = axis_calc(cmyk[3], g[3]);
+        let idx0 = [a0, a1, a2, a3];
+        let idx1 = [b0, b1, b2, b3];
+        let frac = [f0, f1, f2, f3];
+        let s3 = g[3] * 3;
+        let s2 = g[2] * s3;
+        let s1 = g[1] * s2;
+        let sample = |i0: usize, i1: usize, i2: usize, i3: usize| -> [f32; 3] {
+            let off = i0 * s1 + i1 * s2 + i2 * s3 + i3 * 3;
+            [
+                self.clut.get(off).copied().unwrap_or(0.0),
+                self.clut.get(off + 1).copied().unwrap_or(0.0),
+                self.clut.get(off + 2).copied().unwrap_or(0.0),
+            ]
+        };
+        let lerp3 = |a: [f32; 3], b: [f32; 3], t: f32| -> [f32; 3] {
+            [
+                a[0] + (b[0] - a[0]) * t,
+                a[1] + (b[1] - a[1]) * t,
+                a[2] + (b[2] - a[2]) * t,
+            ]
+        };
+        // Quadrilinear interpolation over the 16 corners of the 4D hypercube.
+        let mut acc = [0.0_f32; 3];
+        for corner in 0..16usize {
+            let i0 = if (corner & 8) != 0 { idx1[0] } else { idx0[0] };
+            let i1 = if (corner & 4) != 0 { idx1[1] } else { idx0[1] };
+            let i2 = if (corner & 2) != 0 { idx1[2] } else { idx0[2] };
+            let i3 = if (corner & 1) != 0 { idx1[3] } else { idx0[3] };
+            let w0 = if (corner & 8) != 0 {
+                frac[0]
+            } else {
+                1.0 - frac[0]
+            };
+            let w1 = if (corner & 4) != 0 {
+                frac[1]
+            } else {
+                1.0 - frac[1]
+            };
+            let w2 = if (corner & 2) != 0 {
+                frac[2]
+            } else {
+                1.0 - frac[2]
+            };
+            let w3 = if (corner & 1) != 0 {
+                frac[3]
+            } else {
+                1.0 - frac[3]
+            };
+            let w = w0 * w1 * w2 * w3;
+            let v = sample(i0, i1, i2, i3);
+            acc = lerp3(acc, [acc[0] + v[0], acc[1] + v[1], acc[2] + v[2]], w);
+        }
+        if self.is_lab_pcs {
+            let lab = [
+                acc[0] * 100.0,
+                acc[1] * 255.0 - 128.0,
+                acc[2] * 255.0 - 128.0,
+            ];
+            lab_d50_to_linear_srgb(lab)
+        } else {
+            let xyz = [acc[0] * 1.999_97, acc[1] * 1.999_97, acc[2] * 1.999_97];
+            xyz_d50_to_linear_srgb(xyz)
+        }
+    }
+}
+
+/// Fallback CMYK `[0, 1]^4` to linear sRGB conversion when no 4-channel ICC `A2B0` CLUT is present.
+#[cfg(any(feature = "alloc", test))]
+#[inline]
+#[must_use]
+pub fn cmyk_fallback_to_linear_srgb(cmyk: [f32; 4]) -> [f32; 3] {
+    let k_inv = 1.0 - cmyk[3].clamp(0.0, 1.0);
+    let sr = (1.0 - cmyk[0].clamp(0.0, 1.0)) * k_inv;
+    let sg = (1.0 - cmyk[1].clamp(0.0, 1.0)) * k_inv;
+    let sb = (1.0 - cmyk[2].clamp(0.0, 1.0)) * k_inv;
+    let to_lin = |c: f32| {
+        if c <= 0.040_45 {
+            c / 12.92
+        } else {
+            pow_f32((c + 0.055) / 1.055, 2.4)
+        }
+    };
+    [to_lin(sr), to_lin(sg), to_lin(sb)]
+}
+
+/// Parsed ICCv4 profile supporting Matrix/TRC (`rXYZ`/`gXYZ`/`bXYZ`/`rTRC`/`gTRC`/`bTRC`/`wtpt`)
+/// and 3-channel RGB or 4-channel CMYK `A2B0` LUT (`mft1`, `mft2`, `mAB `) evaluation to linear sRGB (D65).
+#[cfg(feature = "alloc")]
+#[derive(Clone, Debug)]
 pub struct IccProfile {
     a2b0: Option<IccLut3D>,
+    a2b0_4d: Option<IccLut4D>,
     matrix: Option<[[f32; 3]; 3]>,
     trc: [IccCurve; 3],
 }
@@ -1462,11 +1556,14 @@ impl IccProfile {
         }
         let find_tag = |name: &[u8; 4]| tags.iter().find(|(s, _)| s == name).map(|(_, p)| *p);
 
-        // Parse optional A2B0 LUT.
-        let a2b0 = if let Some(p) = find_tag(b"A2B0") {
-            parse_a2b0_tag(p, is_lab_pcs).ok()
+        // Parse optional A2B0 LUT (3-channel RGB or 4-channel CMYK).
+        let (a2b0, a2b0_4d) = if let Some(p) = find_tag(b"A2B0") {
+            (
+                parse_a2b0_tag(p, is_lab_pcs).ok(),
+                parse_a2b0_4d_tag(p, is_lab_pcs).ok(),
+            )
         } else {
-            None
+            (None, None)
         };
 
         // Parse optional Matrix/TRC.
@@ -1493,19 +1590,29 @@ impl IccProfile {
             .and_then(|p| IccCurve::parse(p).ok())
             .unwrap_or_else(|| r_trc.clone());
 
-        if a2b0.is_none() && matrix.is_none() {
+        if a2b0.is_none() && a2b0_4d.is_none() && matrix.is_none() {
             return Err(DiamError::InvalidHeader);
         }
 
         Ok(Self {
             a2b0,
+            a2b0_4d,
             matrix,
             trc: [r_trc, g_trc, b_trc],
         })
     }
 
+    /// Evaluates an encoded CMYK sample in `[0, 1]^4` to linear sRGB (D65).
+    /// Uses the parsed 4-channel `A2B0` CLUT if present, otherwise [`cmyk_fallback_to_linear_srgb`].
+    #[must_use]
+    pub fn eval_cmyk_to_linear_srgb(&self, cmyk: [f32; 4]) -> [f32; 3] {
+        if let Some(ref lut4) = self.a2b0_4d {
+            return lut4.eval(cmyk);
+        }
+        cmyk_fallback_to_linear_srgb(cmyk)
+    }
+
     /// Evaluates an encoded RGB sample in `[0, 1]` to linear sRGB (D65).
-    #[allow(dead_code)]
     #[must_use]
     pub fn eval_to_linear_srgb(&self, rgb: [f32; 3]) -> [f32; 3] {
         if let Some(ref lut) = self.a2b0 {
@@ -1650,6 +1757,158 @@ fn parse_a2b0_tag(data: &[u8], is_lab_pcs: bool) -> Result<IccLut3D, DiamError> 
 }
 
 #[cfg(feature = "alloc")]
+fn parse_a2b0_4d_tag(data: &[u8], is_lab_pcs: bool) -> Result<IccLut4D, DiamError> {
+    let sig = data.get(..4).ok_or(DiamError::InvalidHeader)?;
+    match sig {
+        b"mft1" => {
+            if data.len() < 52 {
+                return Err(DiamError::InvalidHeader);
+            }
+            let in_ch = data.get(8).copied().ok_or(DiamError::UnexpectedEof)?;
+            let out_ch = data.get(9).copied().ok_or(DiamError::UnexpectedEof)?;
+            let g = usize::from(data.get(10).copied().ok_or(DiamError::UnexpectedEof)?);
+            if in_ch != 4 || out_ch != 3 || !(2..=33).contains(&g) {
+                return Err(DiamError::UnsupportedFormat);
+            }
+            let clut_entries = g
+                .checked_mul(g)
+                .and_then(|v| v.checked_mul(g))
+                .and_then(|v| v.checked_mul(g))
+                .and_then(|v| v.checked_mul(3))
+                .ok_or(DiamError::InvalidHeader)?;
+            let clut_off = 52 + 4 * 256;
+            let clut_bytes = data
+                .get(clut_off..clut_off + clut_entries)
+                .ok_or(DiamError::UnexpectedEof)?;
+            let clut = clut_bytes.iter().map(|&b| f32::from(b) / 255.0).collect();
+            Ok(IccLut4D {
+                grid: [g, g, g, g],
+                clut,
+                is_lab_pcs,
+            })
+        }
+        b"mft2" => {
+            if data.len() < 52 {
+                return Err(DiamError::InvalidHeader);
+            }
+            let in_ch = data.get(8).copied().ok_or(DiamError::UnexpectedEof)?;
+            let out_ch = data.get(9).copied().ok_or(DiamError::UnexpectedEof)?;
+            let g = usize::from(data.get(10).copied().ok_or(DiamError::UnexpectedEof)?);
+            if in_ch != 4 || out_ch != 3 || !(2..=33).contains(&g) {
+                return Err(DiamError::UnsupportedFormat);
+            }
+            let in_ent = usize::from(read_be_u16(data, 48)?);
+            let clut_entries = g
+                .checked_mul(g)
+                .and_then(|v| v.checked_mul(g))
+                .and_then(|v| v.checked_mul(g))
+                .and_then(|v| v.checked_mul(3))
+                .ok_or(DiamError::InvalidHeader)?;
+            let clut_off = 52 + 4 * in_ent * 2;
+            let end = clut_off
+                .checked_add(
+                    clut_entries
+                        .checked_mul(2)
+                        .ok_or(DiamError::InvalidHeader)?,
+                )
+                .ok_or(DiamError::InvalidHeader)?;
+            if end > data.len() {
+                return Err(DiamError::UnexpectedEof);
+            }
+            let mut clut = Vec::with_capacity(clut_entries);
+            for i in 0..clut_entries {
+                clut.push(f32::from(read_be_u16(data, clut_off + i * 2)?) / 65_535.0);
+            }
+            Ok(IccLut4D {
+                grid: [g, g, g, g],
+                clut,
+                is_lab_pcs,
+            })
+        }
+        b"mAB " => {
+            if data.len() < 32 {
+                return Err(DiamError::InvalidHeader);
+            }
+            let in_ch = data.get(8).copied().ok_or(DiamError::UnexpectedEof)?;
+            let out_ch = data.get(9).copied().ok_or(DiamError::UnexpectedEof)?;
+            if in_ch != 4 || out_ch != 3 {
+                return Err(DiamError::UnsupportedFormat);
+            }
+            let clut_off = read_be_u32(data, 24)? as usize;
+            if clut_off == 0 || data.len() < clut_off + 20 {
+                return Err(DiamError::InvalidHeader);
+            }
+            let grid = [
+                usize::from(
+                    data.get(clut_off)
+                        .copied()
+                        .ok_or(DiamError::UnexpectedEof)?,
+                ),
+                usize::from(
+                    data.get(clut_off + 1)
+                        .copied()
+                        .ok_or(DiamError::UnexpectedEof)?,
+                ),
+                usize::from(
+                    data.get(clut_off + 2)
+                        .copied()
+                        .ok_or(DiamError::UnexpectedEof)?,
+                ),
+                usize::from(
+                    data.get(clut_off + 3)
+                        .copied()
+                        .ok_or(DiamError::UnexpectedEof)?,
+                ),
+            ];
+            if grid.iter().any(|&g| !(2..=33).contains(&g)) {
+                return Err(DiamError::UnsupportedFormat);
+            }
+            let precision = data
+                .get(clut_off + 16)
+                .copied()
+                .ok_or(DiamError::UnexpectedEof)?;
+            let clut_entries = grid[0]
+                .checked_mul(grid[1])
+                .and_then(|v| v.checked_mul(grid[2]))
+                .and_then(|v| v.checked_mul(grid[3]))
+                .and_then(|v| v.checked_mul(3))
+                .ok_or(DiamError::InvalidHeader)?;
+            let start = clut_off + 20;
+            let clut = if precision == 1 {
+                let bytes = data
+                    .get(start..start + clut_entries)
+                    .ok_or(DiamError::UnexpectedEof)?;
+                bytes.iter().map(|&b| f32::from(b) / 255.0).collect()
+            } else if precision == 2 {
+                let end = start
+                    .checked_add(
+                        clut_entries
+                            .checked_mul(2)
+                            .ok_or(DiamError::InvalidHeader)?,
+                    )
+                    .ok_or(DiamError::InvalidHeader)?;
+                if end > data.len() {
+                    return Err(DiamError::UnexpectedEof);
+                }
+                let mut v = Vec::with_capacity(clut_entries);
+                for i in 0..clut_entries {
+                    v.push(f32::from(read_be_u16(data, start + i * 2)?) / 65_535.0);
+                }
+                v
+            } else {
+                return Err(DiamError::UnsupportedFormat);
+            };
+            Ok(IccLut4D {
+                grid,
+                clut,
+                is_lab_pcs,
+            })
+        }
+        _ => Err(DiamError::UnsupportedFormat),
+    }
+}
+
+#[cfg(feature = "alloc")]
 fn read_be_u16(data: &[u8], off: usize) -> Result<u16, DiamError> {
     let b = data.get(off..off + 2).ok_or(DiamError::UnexpectedEof)?;
     Ok(u16::from_be_bytes(
@@ -1778,5 +2037,57 @@ mod tests {
         let (out, consumed) = brotli_decompress(&raw, 64).expect("brotli uncompressed");
         assert_eq!(out, b"TEST");
         assert_eq!(consumed, raw.len());
+    }
+
+    #[test]
+    fn cmyk_fallback_conversion() {
+        let white = cmyk_fallback_to_linear_srgb([0.0, 0.0, 0.0, 0.0]);
+        assert!((white[0] - 1.0).abs() < 0.01);
+        assert!((white[1] - 1.0).abs() < 0.01);
+        assert!((white[2] - 1.0).abs() < 0.01);
+
+        let black = cmyk_fallback_to_linear_srgb([0.0, 0.0, 0.0, 1.0]);
+        assert!(black[0].abs() < 0.01 && black[1].abs() < 0.01 && black[2].abs() < 0.01);
+
+        let cyan = cmyk_fallback_to_linear_srgb([1.0, 0.0, 0.0, 0.0]);
+        assert!(
+            cyan[0].abs() < 0.01 && (cyan[1] - 1.0).abs() < 0.01 && (cyan[2] - 1.0).abs() < 0.01
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "alloc")]
+    fn icc_cmyk_a2b0_mft1_eval() {
+        // Minimal ICCv4 profile with a 4-in 3-out mft1 (grid=2) A2B0 Lab CLUT.
+        let grid = 2usize;
+        let clut_len = grid * grid * grid * grid * 3;
+        let a2b0_off = 148usize;
+        let a2b0_len = 52 + 4 * 256 + clut_len;
+        let mut prof = vec![0u8; a2b0_off + a2b0_len];
+        let prof_len = prof.len() as u32;
+        prof[..4].copy_from_slice(&prof_len.to_be_bytes());
+        prof[16..20].copy_from_slice(b"CMYK");
+        prof[20..24].copy_from_slice(b"Lab ");
+        prof[128..132].copy_from_slice(&1u32.to_be_bytes());
+        prof[132..136].copy_from_slice(b"A2B0");
+        prof[136..140].copy_from_slice(&(a2b0_off as u32).to_be_bytes());
+        prof[140..144].copy_from_slice(&(a2b0_len as u32).to_be_bytes());
+
+        prof[a2b0_off..a2b0_off + 4].copy_from_slice(b"mft1");
+        prof[a2b0_off + 8] = 4; // in_ch
+        prof[a2b0_off + 9] = 3; // out_ch
+        prof[a2b0_off + 10] = grid as u8;
+        // Fill CLUT with neutral white Lab (L=100 -> 255, a=0 -> 128, b=0 -> 128).
+        let clut_start = a2b0_off + 52 + 4 * 256;
+        for i in 0..(clut_len / 3) {
+            prof[clut_start + i * 3] = 255;
+            prof[clut_start + i * 3 + 1] = 128;
+            prof[clut_start + i * 3 + 2] = 128;
+        }
+        let parsed = IccProfile::parse(&prof).expect("valid 4D CMYK A2B0 ICC profile");
+        let srgb = parsed.eval_cmyk_to_linear_srgb([0.0, 0.0, 0.0, 0.0]);
+        assert!((srgb[0] - 1.0).abs() < 0.08);
+        assert!((srgb[1] - 1.0).abs() < 0.08);
+        assert!((srgb[2] - 1.0).abs() < 0.08);
     }
 }

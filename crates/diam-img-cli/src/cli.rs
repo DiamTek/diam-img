@@ -21,7 +21,7 @@ use diam_img_core::{
 };
 
 /// Parsed CLI subcommand.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Command {
     /// Prints help text and exits cleanly.
     Help,
@@ -49,7 +49,7 @@ pub struct BatchOpts {
 }
 
 /// Options for `sanitize` / `clean`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct SanitizeOpts {
     pub input_path: String,
@@ -60,6 +60,13 @@ pub struct SanitizeOpts {
     pub json: bool,
     pub quiet: bool,
     pub privacy_log: bool,
+    pub jxl_effort: u8,
+    pub jxl_distance: f32,
+    pub jxl_progressive: bool,
+    pub jxl_color_space: Option<String>,
+    pub jxl_recompress_jpeg: bool,
+    pub jxl_reconstruct_jpeg: bool,
+    pub jxl_strip_metadata: bool,
 }
 
 /// Options for `inspect`.
@@ -104,6 +111,13 @@ OPTIONS:
     --json                   Emit structured JSON report
     --quiet                  Suppress non-error output
     --privacy-log            Omit filenames and filesystem paths from output
+    --jxl-effort <1..9>      JPEG XL encoder effort (default: 7)
+    --jxl-distance <FLOAT>   JPEG XL Butteraugli distance (default: 1.0)
+    --jxl-progressive        Emit multi-pass progressive JXL streams
+    --jxl-color-space <CS>   JXL color space: srgb, display-p3, rec2020-pq, rec2020-hlg, linear-srgb
+    --jxl-recompress-jpeg    Losslessly transcode JPEG to JXL (`jbrd`)
+    --jxl-reconstruct-jpeg   Reconstruct byte-exact JPEG from JXL (`jbrd`)
+    --jxl-strip-metadata     Strip JXL container metadata boxes
     -h, --help               Print help information
     -V, --version            Print version information
 
@@ -148,6 +162,13 @@ where
     let mut json = false;
     let mut quiet = false;
     let mut privacy_log = false;
+    let mut jxl_effort: u8 = 7;
+    let mut jxl_distance: f32 = 1.0;
+    let mut jxl_progressive = false;
+    let mut jxl_color_space: Option<String> = None;
+    let mut jxl_recompress_jpeg = false;
+    let mut jxl_reconstruct_jpeg = false;
+    let mut jxl_strip_metadata = false;
 
     let mut positionals: Vec<String> = Vec::new();
     while let Some(arg) = iter.next() {
@@ -237,6 +258,26 @@ where
             "--json" => json = true,
             "--quiet" => quiet = true,
             "--privacy-log" => privacy_log = true,
+            "--jxl-effort" => {
+                let v = next_val(&mut iter, "--jxl-effort")?;
+                jxl_effort = v
+                    .parse::<u8>()
+                    .map_err(|_| format!("invalid --jxl-effort value '{v}'"))?
+                    .clamp(1, 9);
+            }
+            "--jxl-distance" => {
+                let v = next_val(&mut iter, "--jxl-distance")?;
+                jxl_distance = v
+                    .parse::<f32>()
+                    .map_err(|_| format!("invalid --jxl-distance value '{v}'"))?;
+            }
+            "--jxl-progressive" => jxl_progressive = true,
+            "--jxl-color-space" => {
+                jxl_color_space = Some(next_val(&mut iter, "--jxl-color-space")?);
+            }
+            "--jxl-recompress-jpeg" => jxl_recompress_jpeg = true,
+            "--jxl-reconstruct-jpeg" => jxl_reconstruct_jpeg = true,
+            "--jxl-strip-metadata" => jxl_strip_metadata = true,
             s if s.starts_with("--") => return Err(format!("unknown option '{s}'")),
             _ => positionals.push(arg),
         }
@@ -301,6 +342,13 @@ where
         json,
         quiet,
         privacy_log,
+        jxl_effort,
+        jxl_distance,
+        jxl_progressive,
+        jxl_color_space,
+        jxl_recompress_jpeg,
+        jxl_reconstruct_jpeg,
+        jxl_strip_metadata,
     }))
 }
 

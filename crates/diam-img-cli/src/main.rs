@@ -26,6 +26,10 @@ use std::io::{Read, Write};
 use std::process::ExitCode;
 use std::time::Instant;
 
+use diam_img_codecs::jxl::{
+    JxlEncodeColorEncoding, JxlEncodeOptions, decode_jxl_with_runner, encode_jpeg_to_jxl,
+    encode_jxl_with_options, reconstruct_jxl_jpeg,
+};
 use diam_img_codecs::{JxlParallelRunner, inspect_image, sanitize_image_to_vec_with_jxl_runner};
 
 /// Lightweight `std::thread::scope`-backed parallel runner for multi-group JPEG XL transcodes.
@@ -155,6 +159,77 @@ impl Drop for Scrubbed {
     fn drop(&mut self) {
         volatile_zero(&mut self.0);
     }
+}
+
+fn parse_jxl_color_space(name: &str) -> Option<JxlEncodeColorEncoding> {
+    match name.to_ascii_lowercase().as_str() {
+        "srgb" => Some(JxlEncodeColorEncoding::Srgb),
+        "display-p3" | "p3" => Some(JxlEncodeColorEncoding::DisplayP3),
+        "rec2020-pq" | "pq" => Some(JxlEncodeColorEncoding::Rec2020Pq),
+        "rec2020-hlg" | "hlg" => Some(JxlEncodeColorEncoding::Rec2020Hlg),
+        "linear-srgb" | "linear" => Some(JxlEncodeColorEncoding::LinearSrgb),
+        _ => None,
+    }
+}
+
+fn build_jxl_encode_options(opts: &cli::SanitizeOpts) -> JxlEncodeOptions<'static> {
+    let lossless = opts.jxl_distance <= 0.0;
+    let color_encoding = opts
+        .jxl_color_space
+        .as_deref()
+        .and_then(parse_jxl_color_space);
+    JxlEncodeOptions {
+        group_size_shift: 1,
+        enable_rd: opts.jxl_effort >= 5,
+        effort: opts.jxl_effort.clamp(1, 9),
+        lossless,
+        distance: opts.jxl_distance.clamp(0.0, 25.0),
+        color_encoding,
+        icc_profile: None,
+        progressive: opts.jxl_progressive,
+    }
+}
+
+fn handle_jxl_special_modes(
+    input: &[u8],
+    opts: &cli::SanitizeOpts,
+) -> Option<Result<Vec<u8>, DiamError>> {
+    if opts.jxl_recompress_jpeg {
+        return Some(encode_jpeg_to_jxl(input));
+    }
+    if opts.jxl_reconstruct_jpeg {
+        return Some(reconstruct_jxl_jpeg(input));
+    }
+    if opts.jxl_strip_metadata
+        || (opts.policy.output_format == diam_img_core::ImageFormat::Jxl
+            && diam_img_codecs::jxl::is_jxl(input))
+    {
+        let jxl_opts = build_jxl_encode_options(opts);
+        let info = match diam_img_codecs::jxl::parse_jxl_info(input, &opts.policy) {
+            Ok(i) => i,
+            Err(e) => return Some(Err(e)),
+        };
+        let rgba_len = match (info.width as usize)
+            .checked_mul(info.height as usize)
+            .and_then(|px| px.checked_mul(4))
+        {
+            Some(n) => n,
+            None => return Some(Err(DiamError::DecompressionBomb)),
+        };
+        let mut rgba = vec![0u8; rgba_len];
+        let decoded = decode_jxl_with_runner(input, &opts.policy, &mut rgba, &StdJxlParallelRunner);
+        return Some(decoded.and_then(|(w, h)| {
+            let cap = rgba_len.saturating_add(65_536);
+            let mut out = vec![0u8; cap];
+            let res = encode_jxl_with_options(&rgba, w, h, &jxl_opts, &mut out).map(|n| {
+                out.truncate(n);
+                out
+            });
+            volatile_zero(&mut rgba);
+            res
+        }));
+    }
+    None
 }
 
 fn emit(to_stderr: bool, line: &str) {
@@ -300,6 +375,53 @@ fn main() -> ExitCode {
             let mut arena_view = owned_arena.as_arena();
             let to_err = opts.output_path == "-";
             let _ = lock_memory(&input);
+
+            let special = handle_jxl_special_modes(&input, &opts);
+            if let Some(special_res) = special {
+                drop(arena_view);
+                owned_arena.scrub_all();
+                let _ = unlock_memory(&input);
+                return match special_res {
+                    Ok(out_bytes) => {
+                        if let Err(e) = write_output_bytes(&mut sink, &out_bytes) {
+                            if !opts.quiet {
+                                eprintln!("error: {e}");
+                            }
+                            return ExitCode::from(EXIT_USAGE_OR_IO);
+                        }
+                        let us = start.elapsed().as_micros();
+                        if !opts.quiet {
+                            if opts.json {
+                                let in_hex = sha256_hex(&input);
+                                let out_hex = sha256_hex(&out_bytes);
+                                emit(
+                                    to_err,
+                                    &format!(
+                                        "{{\"status\":\"ok\",\"input_bytes\":{},\"output_bytes\":{},\"input_sha256\":\"{in_hex}\",\"output_sha256\":\"{out_hex}\",\"elapsed_us\":{us}}}",
+                                        input.len(),
+                                        out_bytes.len()
+                                    ),
+                                );
+                            } else {
+                                emit(
+                                    to_err,
+                                    &format!("jxl mode complete: {} B in {us} us", out_bytes.len()),
+                                );
+                            }
+                        }
+                        ExitCode::from(EXIT_OK)
+                    }
+                    Err(e) => {
+                        if !to_err {
+                            let _ = fs::remove_file(&opts.output_path);
+                        }
+                        if !opts.quiet {
+                            eprintln!("rejected: {e}");
+                        }
+                        exit_code_for_error(e)
+                    }
+                };
+            }
 
             let res = sanitize_image_to_vec_with_jxl_runner(
                 &input,
