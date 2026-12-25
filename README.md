@@ -61,7 +61,7 @@ Legacy media pipelines link millions of lines of C/C++ codec code (`libjpeg`, `l
 
 ### From Source
 
-Requires Rust nightly `1.102` or newer (Edition 2024, configured automatically via [`rust-toolchain.toml`](rust-toolchain.toml)):
+Requires Rust nightly `1.103` or newer (Edition 2024, configured automatically via [`rust-toolchain.toml`](rust-toolchain.toml)):
 
 ```sh
 git clone https://github.com/DiamTek/diam-img.git

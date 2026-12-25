@@ -14,7 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-FROM rust:1.102-slim AS builder
+FROM rust:1.103-slim AS builder
 WORKDIR /src
 COPY . .
 RUN cargo build --release -p diam-img-serve
