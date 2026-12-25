@@ -38,13 +38,28 @@ use std::time::{Duration, Instant};
 use diam_img_codecs::jpeg::encode_jpeg_rgba;
 use diam_img_codecs::jxl::{
     JxlEncodeOptions, JxlParallelRunner, SequentialJxlRunner, decode_jxl_with_runner,
-    encode_jpeg_to_jxl, encode_jxl_with_options, encode_jxl_with_runner, reconstruct_jxl_jpeg,
+    encode_jpeg_to_jxl, encode_jxl_with_options, encode_jxl_with_runner,
+    reconstruct_jxl_to_jpeg_with_runner, transcode_jpeg_to_jxl_with_runner,
 };
 use diam_img_core::SecurityPolicy;
 
-struct StdThreadJxlRunner;
+struct StdThreadJxlRunner {
+    workers: usize,
+}
+
+impl StdThreadJxlRunner {
+    fn new() -> Self {
+        Self {
+            workers: std::thread::available_parallelism().map_or(1, usize::from),
+        }
+    }
+}
 
 impl JxlParallelRunner for StdThreadJxlRunner {
+    fn max_threads(&self) -> usize {
+        self.workers
+    }
+
     fn run_range(&self, count: usize, f: &mut dyn FnMut(usize)) {
         for i in 0..count {
             f(i);
@@ -59,26 +74,56 @@ impl JxlParallelRunner for StdThreadJxlRunner {
             }
             return out;
         }
-        let workers = std::thread::available_parallelism()
-            .map_or(1, usize::from)
-            .min(num_tasks);
+        let workers = self.workers.min(num_tasks);
         if workers <= 1 {
             return (0..num_tasks).map(task).collect();
         }
         let chunk_size = num_tasks.div_ceil(workers);
         std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(workers);
-            for start in (0..num_tasks).step_by(chunk_size) {
-                let end = start.saturating_add(chunk_size).min(num_tasks);
+            let mut handles = Vec::with_capacity(workers.saturating_sub(1));
+            let mut start = 0usize;
+            while start.saturating_add(chunk_size) < num_tasks {
+                let end = start.saturating_add(chunk_size);
                 handles.push(scope.spawn(move || (start..end).map(task).collect::<Vec<T>>()));
+                start = end;
             }
+            let tail: Vec<T> = (start..num_tasks).map(task).collect();
             let mut out = Vec::with_capacity(num_tasks);
             for handle in handles {
                 if let Ok(part) = handle.join() {
                     out.extend(part);
                 }
             }
+            out.extend(tail);
             out
+        })
+    }
+
+    fn run_chunks_mut(
+        &self,
+        dst: &mut [u8],
+        chunk_len: usize,
+        task: &(dyn Fn(usize, &mut [u8]) -> Result<(), diam_img_core::DiamError> + Sync),
+    ) -> Result<(), diam_img_core::DiamError> {
+        if chunk_len == 0 {
+            return Ok(());
+        }
+        let mut chunks: Vec<(usize, &mut [u8])> = dst.chunks_mut(chunk_len).enumerate().collect();
+        let tail = chunks.pop();
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(chunks.len());
+            for (idx, chunk) in chunks {
+                handles.push(scope.spawn(move || task(idx, chunk)));
+            }
+            let mut err = tail.and_then(|(idx, chunk)| task(idx, chunk).err());
+            for handle in handles {
+                if let Ok(Err(e)) = handle.join()
+                    && err.is_none()
+                {
+                    err = Some(e);
+                }
+            }
+            err.map_or(Ok(()), Err)
         })
     }
 }
@@ -147,7 +192,11 @@ fn bench<F>(name: &str, pixels: u64, warmup: usize, iters: usize, mut f: F)
 where
     F: FnMut(),
 {
+    let warm_start = Instant::now();
     for _ in 0..warmup {
+        f();
+    }
+    while warm_start.elapsed() < Duration::from_millis(500) {
         f();
     }
     let mut samples: Vec<Duration> = Vec::with_capacity(iters);
@@ -171,10 +220,18 @@ where
     );
 }
 
+fn should_run(name: &str, filters: &[String]) -> bool {
+    filters.is_empty() || filters.iter().any(|f| name.contains(f.as_str()))
+}
+
 fn main() {
+    let filters: Vec<String> = std::env::args()
+        .skip(1)
+        .filter(|a| !a.starts_with('-'))
+        .collect();
     let policy = SecurityPolicy::default();
     let seq = SequentialJxlRunner;
-    let par = StdThreadJxlRunner;
+    let par = StdThreadJxlRunner::new();
     let warmup = 1usize;
     let iters = 5usize;
 
@@ -216,47 +273,83 @@ fn main() {
         let jpg_bytes = jpg_buf[..jpg_len].to_vec();
         let jbrd_jxl = encode_jpeg_to_jxl(&jpg_bytes).expect("encode_jpeg_to_jxl");
 
-        bench("encode_modular_seq", pixels, warmup, iters, || {
-            let n = encode_jxl_with_runner(black_box(&photo), w, h, black_box(&mut enc_buf), &seq)
-                .expect("enc");
-            black_box(n);
-        });
-        bench("encode_modular_par", pixels, warmup, iters, || {
-            let n = encode_jxl_with_runner(black_box(&photo), w, h, black_box(&mut enc_buf), &par)
-                .expect("enc");
-            black_box(n);
-        });
-        bench("decode_modular_seq", pixels, warmup, iters, || {
-            let d =
-                decode_jxl_with_runner(black_box(&mod_jxl), &policy, black_box(&mut dec_buf), &seq)
-                    .expect("dec");
-            black_box(d);
-        });
-        bench("decode_modular_par", pixels, warmup, iters, || {
-            let d =
-                decode_jxl_with_runner(black_box(&mod_jxl), &policy, black_box(&mut dec_buf), &par)
-                    .expect("dec");
-            black_box(d);
-        });
-        bench("decode_palette_par", pixels, warmup, iters, || {
-            let d =
-                decode_jxl_with_runner(black_box(&pal_jxl), &policy, black_box(&mut dec_buf), &par)
-                    .expect("dec");
-            black_box(d);
-        });
-        bench("decode_vardct_par", pixels, warmup, iters, || {
-            let d =
-                decode_jxl_with_runner(black_box(&vd_jxl), &policy, black_box(&mut dec_buf), &par)
-                    .expect("dec");
-            black_box(d);
-        });
-        bench("transcode_jpeg_to_jxl", pixels, warmup, iters, || {
-            let out = encode_jpeg_to_jxl(black_box(&jpg_bytes)).expect("j2jxl");
-            black_box(out);
-        });
-        bench("reconstruct_jxl_to_jpeg", pixels, warmup, iters, || {
-            let out = reconstruct_jxl_jpeg(black_box(&jbrd_jxl)).expect("jxl2j");
-            black_box(out);
-        });
+        if should_run("encode_modular_seq", &filters) {
+            bench("encode_modular_seq", pixels, warmup, iters, || {
+                let n =
+                    encode_jxl_with_runner(black_box(&photo), w, h, black_box(&mut enc_buf), &seq)
+                        .expect("enc");
+                black_box(n);
+            });
+        }
+        if should_run("encode_modular_par", &filters) {
+            bench("encode_modular_par", pixels, warmup, iters, || {
+                let n =
+                    encode_jxl_with_runner(black_box(&photo), w, h, black_box(&mut enc_buf), &par)
+                        .expect("enc");
+                black_box(n);
+            });
+        }
+        if should_run("decode_modular_seq", &filters) {
+            bench("decode_modular_seq", pixels, warmup, iters, || {
+                let d = decode_jxl_with_runner(
+                    black_box(&mod_jxl),
+                    &policy,
+                    black_box(&mut dec_buf),
+                    &seq,
+                )
+                .expect("dec");
+                black_box(d);
+            });
+        }
+        if should_run("decode_modular_par", &filters) {
+            bench("decode_modular_par", pixels, warmup, iters, || {
+                let d = decode_jxl_with_runner(
+                    black_box(&mod_jxl),
+                    &policy,
+                    black_box(&mut dec_buf),
+                    &par,
+                )
+                .expect("dec");
+                black_box(d);
+            });
+        }
+        if should_run("decode_palette_par", &filters) {
+            bench("decode_palette_par", pixels, warmup, iters, || {
+                let d = decode_jxl_with_runner(
+                    black_box(&pal_jxl),
+                    &policy,
+                    black_box(&mut dec_buf),
+                    &par,
+                )
+                .expect("dec");
+                black_box(d);
+            });
+        }
+        if should_run("decode_vardct_par", &filters) {
+            bench("decode_vardct_par", pixels, warmup, iters, || {
+                let d = decode_jxl_with_runner(
+                    black_box(&vd_jxl),
+                    &policy,
+                    black_box(&mut dec_buf),
+                    &par,
+                )
+                .expect("dec");
+                black_box(d);
+            });
+        }
+        if should_run("transcode_jpeg_to_jxl", &filters) {
+            bench("transcode_jpeg_to_jxl", pixels, warmup, iters, || {
+                let out =
+                    transcode_jpeg_to_jxl_with_runner(black_box(&jpg_bytes), &par).expect("j2jxl");
+                black_box(out);
+            });
+        }
+        if should_run("reconstruct_jxl_to_jpeg", &filters) {
+            bench("reconstruct_jxl_to_jpeg", pixels, warmup, iters, || {
+                let out = reconstruct_jxl_to_jpeg_with_runner(black_box(&jbrd_jxl), &par)
+                    .expect("jxl2j");
+                black_box(out);
+            });
+        }
     }
 }

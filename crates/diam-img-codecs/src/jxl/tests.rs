@@ -3596,7 +3596,7 @@ fn jxl_ma_config_iterative_eval_bounded() {
             num_dists: 1,
             num_clusters: 1,
             configs: [HybridUintConfig::default(); 4],
-            tables: [JxlBrotliPrefix::default(); 4],
+            tables: core::array::from_fn(|_| JxlBrotliPrefix::default()),
         },
     };
     assert_eq!(cfg.eval(&[1, 0, 0, 0]), (0, 0, 0, 1));
@@ -3701,7 +3701,7 @@ fn jxl_encode_jpeg_to_jxl_emits_jpeg_upsampling_420_and_422() {
 fn jxl_jbrd_dri_rstm_progressive_sof2_and_padding_bits() {
     use super::jbrd::{
         JbrdBox, JbrdComponent, JbrdHuffmanTable, JbrdQuantTable, JbrdScan, JbrdScanComponent,
-        reconstruct_jpeg_from_jbrd_and_coeffs,
+        reconstruct_jpeg_from_jbrd_and_coeffs_with_runner,
     };
 
     let mut dc_counts = [0u8; 16];
@@ -3801,7 +3801,11 @@ fn jxl_jbrd_dri_rstm_progressive_sof2_and_padding_bits() {
     let mut b1 = [0i32; 64];
     b1[0] = 0;
     b1[1] = 1;
-    let out = reconstruct_jpeg_from_jbrd_and_coeffs(&jbrd, &[alloc::vec![b0, b1]])
+    let out = reconstruct_jpeg_from_jbrd_and_coeffs_with_runner(
+        &jbrd,
+        &[alloc::vec![b0, b1]],
+        &super::SequentialJxlRunner,
+    )
         .expect("reconstruct prog");
     assert_eq!(out.get(..2), Some(&[0xFF, 0xD8][..]));
     assert_eq!(out.get(out.len() - 2..), Some(&[0xFF, 0xD9][..]));
@@ -4474,4 +4478,69 @@ fn jxl_direct_dct_jpeg_transcode_256x256_smaller_and_exact() {
         jxl.len(),
         jpg.len()
     );
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn jxl_jbrd_parallel_mcu_row_reconstruct_byte_exact() {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    struct ParallelTestRunner {
+        map_calls: AtomicUsize,
+    }
+
+    impl super::JxlParallelRunner for ParallelTestRunner {
+        fn max_threads(&self) -> usize {
+            4
+        }
+
+        fn run_range(&self, num_tasks: usize, task: &mut dyn FnMut(usize)) {
+            for idx in 0..num_tasks {
+                task(idx);
+            }
+        }
+
+        fn run_map<T: Send>(
+            &self,
+            num_tasks: usize,
+            task: &(dyn Fn(usize) -> T + Sync),
+        ) -> alloc::vec::Vec<T> {
+            self.map_calls.fetch_add(1, Ordering::Relaxed);
+            (0..num_tasks).map(task).collect()
+        }
+    }
+
+    let w = 256u32;
+    let h = 256u32;
+    let wi = w as usize;
+    let hi = h as usize;
+    let mut rgba = alloc::vec![0u8; wi * hi * 4];
+    for y in 0..hi {
+        for x in 0..wi {
+            let i = (y * wi + x) * 4;
+            let r = (x as u8).saturating_add((y / 4) as u8);
+            let g = (y as u8).saturating_add(((x / 4) ^ (y / 8)) as u8);
+            let b = 255u8.saturating_sub(((x + y) / 2) as u8);
+            let ring = (x.abs_diff(128) + y.abs_diff(128)) < 48;
+            rgba[i] = if ring { 220 } else { r };
+            rgba[i + 1] = if ring { 140 } else { g };
+            rgba[i + 2] = if ring { 60 } else { b };
+            rgba[i + 3] = 255;
+        }
+    }
+    let mut jpg_buf = alloc::vec![0u8; wi * hi * 4];
+    let jpg_len = crate::jpeg::encode_jpeg_rgba(&rgba, w, h, 85, &mut jpg_buf).expect("encode jpg");
+    let jpg = &jpg_buf[..jpg_len];
+
+    let jxl = super::encode_jpeg_to_jxl(jpg).expect("encode_jpeg_to_jxl");
+    let seq = super::reconstruct_jxl_to_jpeg_with_runner(&jxl, &super::SequentialJxlRunner)
+        .expect("sequential reconstruct");
+    let runner = ParallelTestRunner {
+        map_calls: AtomicUsize::new(0),
+    };
+    let par = super::reconstruct_jxl_to_jpeg_with_runner(&jxl, &runner)
+        .expect("parallel reconstruct");
+    assert_eq!(runner.map_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(par, seq, "parallel JPEG output must match sequential byte-for-byte");
+    assert_eq!(par, jpg, "parallel JPEG output must match original JPEG byte-for-byte");
 }

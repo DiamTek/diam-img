@@ -41,7 +41,7 @@ pub(crate) mod vardct_enc;
 #[cfg(feature = "alloc")]
 pub use vardct_enc::{
     DecodedYcbcrDctBlocks, JpegSubsampling, decode_ycbcr_dct_blocks_from_jxlc, encode_jxl_vardct,
-    encode_jxl_vardct_from_ycbcr_dct_blocks,
+    encode_jxl_vardct_from_ycbcr_dct_blocks, encode_jxl_vardct_from_ycbcr_dct_blocks_with_runner,
 };
 
 pub use bitstream::{
@@ -102,6 +102,21 @@ pub fn encode_jpeg_to_jxl(jpeg_bytes: &[u8]) -> Result<alloc::vec::Vec<u8>, Diam
     crate::jxl::jbrd::encode_jpeg_to_jxl_container(jpeg_bytes)
 }
 
+/// Encodes a baseline or progressive JPEG bitstream into a lossless ISOBMFF JPEG XL container
+/// using the supplied [`JxlParallelRunner`].
+///
+/// # Errors
+///
+/// Returns [`DiamError::InvalidHeader`] or [`DiamError::UnexpectedEof`] when the input is not a
+/// valid JPEG bitstream.
+#[cfg(feature = "alloc")]
+pub fn transcode_jpeg_to_jxl_with_runner<R: JxlParallelRunner + ?Sized>(
+    jpeg_bytes: &[u8],
+    runner: &R,
+) -> Result<alloc::vec::Vec<u8>, DiamError> {
+    crate::jxl::jbrd::encode_jpeg_to_jxl_container_with_runner(jpeg_bytes, runner)
+}
+
 /// Reconstructs a `SOI` (`0xFF 0xD8`) .. `EOI` (`0xFF 0xD9`) JPEG bitstream from an ISOBMFF
 /// JPEG XL container containing a `jbrd` (`ISO/IEC 18181-2` Annex B) reconstruction box.
 ///
@@ -116,6 +131,16 @@ pub fn encode_jpeg_to_jxl(jpeg_bytes: &[u8]) -> Result<alloc::vec::Vec<u8>, Diam
 /// a valid `jbrd` box, contains malformed reconstruction metadata, or has a truncated codestream.
 #[cfg(feature = "alloc")]
 pub fn reconstruct_jxl_jpeg(jxl_bytes: &[u8]) -> Result<alloc::vec::Vec<u8>, DiamError> {
+    reconstruct_jxl_to_jpeg_with_runner(jxl_bytes, &SequentialJxlRunner)
+}
+
+/// Reconstructs the exact original JPEG bytes from a `jbrd`-enabled JXL container
+/// using the supplied [`JxlParallelRunner`].
+#[cfg(feature = "alloc")]
+pub fn reconstruct_jxl_to_jpeg_with_runner<R: JxlParallelRunner + ?Sized>(
+    jxl_bytes: &[u8],
+    runner: &R,
+) -> Result<alloc::vec::Vec<u8>, DiamError> {
     let (is_container, _off, _has_gm, jbrd_opt, codestream) =
         unwrap_jxl_container_with_jbrd(jxl_bytes)?;
     if !is_container {
@@ -152,7 +177,11 @@ pub fn reconstruct_jxl_jpeg(jxl_bytes: &[u8]) -> Result<alloc::vec::Vec<u8>, Dia
                     .collect()
             })
             .collect();
-        return crate::jxl::jbrd::reconstruct_jpeg_from_jbrd_and_coeffs(&jbrd, &comp_blocks);
+        return crate::jxl::jbrd::reconstruct_jpeg_from_jbrd_and_coeffs_with_runner(
+            &jbrd,
+            &comp_blocks,
+            runner,
+        );
     }
     // Validate codestream SizeHeader matches jbrd dimensions.
     let info = parse_jxl_info(cs, &SecurityPolicy::default())?;
@@ -176,7 +205,7 @@ pub fn reconstruct_jxl_jpeg(jxl_bytes: &[u8]) -> Result<alloc::vec::Vec<u8>, Dia
         let n_blocks = bw.checked_mul(bh).ok_or(DiamError::InvalidHeader)?;
         comp_blocks.push(alloc::vec![[0i32; 64]; n_blocks]);
     }
-    crate::jxl::jbrd::reconstruct_jpeg_from_jbrd_and_coeffs(&jbrd, &comp_blocks)
+    crate::jxl::jbrd::reconstruct_jpeg_from_jbrd_and_coeffs_with_runner(&jbrd, &comp_blocks, runner)
 }
 
 /// Validates a JPEG XL (JXL) header.
@@ -618,6 +647,11 @@ pub(crate) fn encode_jxl_with_group_size_shift_and_runner<R: JxlParallelRunner +
 /// Parallel task runner for multi-group JPEG XL decoding and encoding
 /// without requiring `std::thread` inside `diam-img-codecs`.
 pub trait JxlParallelRunner {
+    /// Maximum number of worker threads available to this runner.
+    fn max_threads(&self) -> usize {
+        1
+    }
+
     /// Executes `task(index)` for every `index` in `0..num_tasks`.
     fn run_range(&self, num_tasks: usize, task: &mut dyn FnMut(usize));
 
@@ -634,6 +668,31 @@ pub trait JxlParallelRunner {
         let mut out = alloc::vec::Vec::with_capacity(num_tasks);
         self.run_range(num_tasks, &mut |idx| out.push(task(idx)));
         out
+    }
+
+    /// Processes disjoint mutable byte chunks in parallel.
+    #[allow(clippy::type_complexity)]
+    fn run_chunks_mut(
+        &self,
+        dst: &mut [u8],
+        chunk_len: usize,
+        task: &(dyn Fn(usize, &mut [u8]) -> Result<(), DiamError> + Sync),
+    ) -> Result<(), DiamError> {
+        if chunk_len == 0 {
+            return Ok(());
+        }
+        let mut iter = dst.chunks_mut(chunk_len);
+        let num_chunks = iter.len();
+        let mut first_err: Option<DiamError> = None;
+        self.run_range(num_chunks, &mut |idx| {
+            if first_err.is_none()
+                && let Some(chunk) = iter.next()
+                && let Err(e) = task(idx, chunk)
+            {
+                first_err = Some(e);
+            }
+        });
+        first_err.map_or(Ok(()), Err)
     }
 }
 

@@ -36,6 +36,10 @@ use diam_img_core::SecurityPolicy;
 struct ScopedRunner;
 
 impl JxlParallelRunner for ScopedRunner {
+    fn max_threads(&self) -> usize {
+        std::thread::available_parallelism().map_or(1, usize::from)
+    }
+
     fn run_range(&self, num_tasks: usize, task: &mut dyn FnMut(usize)) {
         for idx in 0..num_tasks {
             task(idx);

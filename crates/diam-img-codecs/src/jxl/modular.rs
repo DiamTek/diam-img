@@ -28,6 +28,7 @@ use diam_img_core::DiamError;
 
 /// ZigZag-unpacks an unsigned Modular residual into a signed `i32`.
 #[must_use]
+#[inline]
 pub const fn unpack_signed(u: u32) -> i32 {
     if (u & 1) == 0 {
         (u >> 1) as i32
@@ -1503,6 +1504,185 @@ impl IsoLz77State {
     }
 }
 
+#[cfg(feature = "alloc")]
+pub(super) struct IsoModDecoderCursor<'a> {
+    tables: &'a IsoModDecoder,
+    ans_state: u32,
+    ans_started: bool,
+    lz77: IsoLz77State,
+}
+
+#[cfg(feature = "alloc")]
+impl IsoModDecoderCursor<'_> {
+    pub(super) fn begin(&mut self, br: &mut LsbBitReader<'_>) -> Result<(), DiamError> {
+        #[cfg(feature = "alloc")]
+        {
+            self.lz77.num_to_copy = 0;
+            self.lz77.num_decoded = 0;
+            self.lz77.copy_pos = 0;
+        }
+        if !self.tables.use_prefix {
+            self.ans_state = br.read_bits(32)?;
+            self.ans_started = true;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub(super) fn read_token(
+        &mut self,
+        br: &mut LsbBitReader<'_>,
+        cluster: usize,
+    ) -> Result<u32, DiamError> {
+        if cluster >= self.tables.num_clusters {
+            return Err(DiamError::InvalidHeader);
+        }
+        if self.tables.use_prefix {
+            self.tables
+                .prefix_tables
+                .get(cluster)
+                .ok_or(DiamError::InvalidHeader)?
+                .decode_sym(br)
+        } else {
+            if !self.ans_started {
+                self.begin(br)?;
+            }
+            let hist = self
+                .tables
+                .ans_hists
+                .get(cluster)
+                .and_then(|o| o.as_ref())
+                .ok_or(DiamError::InvalidHeader)?;
+            hist.read_symbol(br, &mut self.ans_state)
+        }
+    }
+
+    #[inline]
+    pub(super) fn read_varint(
+        &mut self,
+        br: &mut LsbBitReader<'_>,
+        ctx: usize,
+    ) -> Result<u32, DiamError> {
+        self.read_varint_with_multiplier(br, ctx, 0)
+    }
+
+    #[inline]
+    pub(super) fn read_varint_with_multiplier(
+        &mut self,
+        br: &mut LsbBitReader<'_>,
+        ctx: usize,
+        dist_multiplier: u32,
+    ) -> Result<u32, DiamError> {
+        if ctx >= self.tables.num_dists {
+            return Err(DiamError::InvalidHeader);
+        }
+        let cluster = usize::from(self.tables.clusters.get(ctx).copied().unwrap_or(0));
+        if cluster >= self.tables.num_clusters {
+            return Err(DiamError::InvalidHeader);
+        }
+        if !self.lz77.enabled {
+            let cfg = self
+                .tables
+                .configs
+                .get(cluster)
+                .copied()
+                .ok_or(DiamError::InvalidHeader)?;
+            let tok = self.read_token(br, cluster)?;
+            return cfg.decode_spec(tok, br);
+        }
+        #[cfg(not(feature = "alloc"))]
+        {
+            let _ = dist_multiplier;
+            Err(DiamError::UnsupportedFormat)
+        }
+        #[cfg(feature = "alloc")]
+        {
+            let val = if self.lz77.num_to_copy > 0 {
+                let idx = (self.lz77.copy_pos & ISO_LZ77_WINDOW_MASK) as usize;
+                let r = self
+                    .lz77
+                    .window
+                    .get(idx)
+                    .copied()
+                    .ok_or(DiamError::InvalidHeader)?;
+                self.lz77.copy_pos = self.lz77.copy_pos.wrapping_add(1);
+                self.lz77.num_to_copy -= 1;
+                r
+            } else {
+                let tok = self.read_token(br, cluster)?;
+                if tok >= self.lz77.min_symbol {
+                    if self.lz77.num_decoded == 0 {
+                        return Err(DiamError::InvalidHeader);
+                    }
+                    let num_to_copy = self
+                        .lz77
+                        .lz_len_conf
+                        .decode_spec(tok - self.lz77.min_symbol, br)?
+                        .checked_add(self.lz77.min_length)
+                        .ok_or(DiamError::InvalidHeader)?;
+                    if num_to_copy == 0 || num_to_copy > (1 << 24) {
+                        return Err(DiamError::InvalidHeader);
+                    }
+                    self.lz77.num_to_copy = num_to_copy;
+                    let lz_dist_cluster = usize::from(
+                        self.tables
+                            .clusters
+                            .get(self.tables.num_dists - 1)
+                            .copied()
+                            .unwrap_or(0),
+                    );
+                    let dist_tok = self.read_token(br, lz_dist_cluster)?;
+                    let dist_cfg = self
+                        .tables
+                        .configs
+                        .get(lz_dist_cluster)
+                        .copied()
+                        .ok_or(DiamError::InvalidHeader)?;
+                    let distance = dist_cfg.decode_spec(dist_tok, br)?;
+                    let distance = if dist_multiplier == 0 {
+                        distance
+                    } else if let Some(&[off, d]) =
+                        ISO_LZ77_SPECIAL_DISTANCES.get(distance as usize)
+                    {
+                        let computed = i32::from(off)
+                            .saturating_add((dist_multiplier as i32).saturating_mul(i32::from(d)));
+                        computed.saturating_sub(1).max(0) as u32
+                    } else {
+                        distance.saturating_sub(120)
+                    };
+                    let distance =
+                        (ISO_LZ77_WINDOW_MASK.min(distance) + 1).min(self.lz77.num_decoded);
+                    self.lz77.copy_pos = self.lz77.num_decoded - distance;
+                    let idx = (self.lz77.copy_pos & ISO_LZ77_WINDOW_MASK) as usize;
+                    let r = self
+                        .lz77
+                        .window
+                        .get(idx)
+                        .copied()
+                        .ok_or(DiamError::InvalidHeader)?;
+                    self.lz77.copy_pos = self.lz77.copy_pos.wrapping_add(1);
+                    self.lz77.num_to_copy -= 1;
+                    r
+                } else {
+                    let cfg = self
+                        .tables
+                        .configs
+                        .get(cluster)
+                        .copied()
+                        .ok_or(DiamError::InvalidHeader)?;
+                    cfg.decode_spec(tok, br)?
+                }
+            };
+            let widx = (self.lz77.num_decoded & ISO_LZ77_WINDOW_MASK) as usize;
+            if let Some(slot) = self.lz77.window.get_mut(widx) {
+                *slot = val;
+            }
+            self.lz77.num_decoded = self.lz77.num_decoded.wrapping_add(1);
+            Ok(val)
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct IsoModDecoder {
     pub(super) use_prefix: bool,
@@ -1518,6 +1698,16 @@ pub(super) struct IsoModDecoder {
 }
 
 impl IsoModDecoder {
+    #[cfg(feature = "alloc")]
+    pub(super) fn cursor(&self) -> IsoModDecoderCursor<'_> {
+        IsoModDecoderCursor {
+            tables: self,
+            ans_state: self.ans_state,
+            ans_started: self.ans_started,
+            lz77: self.lz77.clone(),
+        }
+    }
+
     pub(super) fn parse(br: &mut LsbBitReader<'_>, num_dist: usize) -> Result<Self, DiamError> {
         if num_dist == 0 {
             return Err(DiamError::InvalidHeader);
@@ -1644,6 +1834,7 @@ impl IsoModDecoder {
         Ok(())
     }
 
+    #[inline]
     pub(super) fn read_token(
         &mut self,
         br: &mut LsbBitReader<'_>,
@@ -1670,6 +1861,7 @@ impl IsoModDecoder {
         }
     }
 
+    #[inline]
     pub(super) fn read_varint(
         &mut self,
         br: &mut LsbBitReader<'_>,
@@ -1678,6 +1870,7 @@ impl IsoModDecoder {
         self.read_varint_with_multiplier(br, ctx, 0)
     }
 
+    #[inline]
     pub(super) fn read_varint_with_multiplier(
         &mut self,
         br: &mut LsbBitReader<'_>,
@@ -3576,6 +3769,167 @@ pub(super) fn mod_sample_to_u8(val: i32, bits_per_sample: u32) -> u8 {
     }
 }
 
+/// Decodes a `PassGroup` tile directly to packed `RGBA8` when the group header specifies
+/// a single zero-delta `Palette` transform with `<= 256` entries and no extra channels.
+#[cfg(feature = "alloc")]
+fn try_decode_palette_tile_rgba8(
+    pg_slice: &[u8],
+    global_ma: Option<&IsoModMaConfig>,
+    tile_dims: &[(usize, usize)],
+    color_chs: usize,
+    stream_id: i32,
+) -> Result<Option<Vec<u8>>, DiamError> {
+    let mut pg_br = LsbBitReader::new(pg_slice);
+    let mut pg_hdr = parse_iso_mod_header(&mut pg_br, tile_dims)?;
+    if pg_hdr.nb_transforms != 1 || pg_hdr.nb_meta != 1 || pg_hdr.num_ch != 2 {
+        return Ok(None);
+    }
+    let nb_colours = match pg_hdr.transforms.first() {
+        Some(&IsoModTransform::Palette {
+            begin_c: 0,
+            num_c,
+            nb_colours,
+            nb_deltas: 0,
+            ..
+        }) if num_c == color_chs && nb_colours > 0 && nb_colours <= 256 => nb_colours,
+        _ => return Ok(None),
+    };
+    let (Some(&(tw, th)),) = (tile_dims.first(),) else {
+        return Ok(None);
+    };
+    let n_px = tw.checked_mul(th).ok_or(DiamError::InvalidHeader)?;
+    let mut local_ma = if pg_hdr.use_global {
+        global_ma.cloned()
+    } else {
+        Some(IsoModMaConfig::parse(&mut pg_br)?)
+    };
+    let ma = local_ma.as_mut().ok_or(DiamError::InvalidHeader)?;
+    let mut tile_arena = IsoModArena::new();
+    for ci in 0..pg_hdr.num_ch {
+        let mut ch = pg_hdr.channels.get(ci).copied().unwrap_or_default();
+        let len = ch
+            .width
+            .checked_mul(ch.height)
+            .ok_or(DiamError::InvalidHeader)?;
+        ch.offset = tile_arena.alloc(len)?;
+        if let Some(dst) = pg_hdr.channels.get_mut(ci) {
+            *dst = ch;
+        }
+    }
+    ma.decoder.begin(&mut pg_br)?;
+    let pal_ch = pg_hdr.channels.first().copied().unwrap_or_default();
+    let idx_ch = pg_hdr.channels.get(1).copied().unwrap_or_default();
+    {
+        let ch_slice = pg_hdr
+            .channels
+            .get(..pg_hdr.num_ch)
+            .ok_or(DiamError::InvalidHeader)?;
+        decode_iso_mod_channel(
+            &mut pg_br,
+            ma,
+            &mut tile_arena,
+            ch_slice,
+            0,
+            stream_id,
+            pg_hdr.wp_params,
+        )?;
+    }
+    let mut lut = [0u32; 256];
+    let pal_w = pal_ch.width;
+    for (p, slot) in lut.iter_mut().enumerate().take(nb_colours) {
+        let r_raw = tile_arena
+            .data
+            .get(pal_ch.offset + p)
+            .copied()
+            .unwrap_or(0);
+        let g_raw = if color_chs == 1 {
+            r_raw
+        } else {
+            tile_arena
+                .data
+                .get(pal_ch.offset + pal_w + p)
+                .copied()
+                .unwrap_or(0)
+        };
+        let b_raw = if color_chs == 1 {
+            r_raw
+        } else {
+            tile_arena
+                .data
+                .get(pal_ch.offset + pal_w * 2 + p)
+                .copied()
+                .unwrap_or(0)
+        };
+        *slot = u32::from_le_bytes([
+            mod_sample_to_u8(r_raw, 8),
+            mod_sample_to_u8(g_raw, 8),
+            mod_sample_to_u8(b_raw, 8),
+            255,
+        ]);
+    }
+
+    {
+        let ch_slice = pg_hdr
+            .channels
+            .get(..pg_hdr.num_ch)
+            .ok_or(DiamError::InvalidHeader)?;
+        decode_iso_mod_channel(
+            &mut pg_br,
+            ma,
+            &mut tile_arena,
+            ch_slice,
+            1,
+            stream_id,
+            pg_hdr.wp_params,
+        )?;
+    }
+    ma.decoder.finalize()?;
+
+    let idx_slice = tile_arena
+        .data
+        .get(idx_ch.offset..idx_ch.offset + n_px)
+        .ok_or(DiamError::InvalidHeader)?;
+    let mut tile_rgba = alloc::vec![0u8; n_px.checked_mul(4).ok_or(DiamError::InvalidHeader)?];
+    let (idx_chunks, idx_rem) = idx_slice.as_chunks::<4>();
+    let (out_chunks, out_rem) = tile_rgba.as_chunks_mut::<16>();
+    for (&[i0, i1, i2, i3], oc) in idx_chunks.iter().zip(out_chunks.iter_mut()) {
+        let p0 = lut
+            .get(usize::try_from(i0).unwrap_or(usize::MAX))
+            .copied()
+            .unwrap_or(0)
+            .to_le_bytes();
+        let p1 = lut
+            .get(usize::try_from(i1).unwrap_or(usize::MAX))
+            .copied()
+            .unwrap_or(0)
+            .to_le_bytes();
+        let p2 = lut
+            .get(usize::try_from(i2).unwrap_or(usize::MAX))
+            .copied()
+            .unwrap_or(0)
+            .to_le_bytes();
+        let p3 = lut
+            .get(usize::try_from(i3).unwrap_or(usize::MAX))
+            .copied()
+            .unwrap_or(0)
+            .to_le_bytes();
+        let [o0, o1, o2, o3, o4, o5, o6, o7, o8, o9, o10, o11, o12, o13, o14, o15] = oc;
+        [*o0, *o1, *o2, *o3] = p0;
+        [*o4, *o5, *o6, *o7] = p1;
+        [*o8, *o9, *o10, *o11] = p2;
+        [*o12, *o13, *o14, *o15] = p3;
+    }
+    let (out_rem_chunks, _) = out_rem.as_chunks_mut::<4>();
+    for (&i_rem, oc) in idx_rem.iter().zip(out_rem_chunks.iter_mut()) {
+        *oc = lut
+            .get(usize::try_from(i_rem).unwrap_or(usize::MAX))
+            .copied()
+            .unwrap_or(0)
+            .to_le_bytes();
+    }
+    Ok(Some(tile_rgba))
+}
+
 #[allow(clippy::too_many_arguments, clippy::large_unopt_stack_frames)]
 pub(super) fn decode_iso_jxl_modular_frame<R: crate::jxl::JxlParallelRunner + ?Sized>(
     br: &mut LsbBitReader<'_>,
@@ -3676,8 +4030,8 @@ pub(super) fn decode_iso_jxl_modular_frame<R: crate::jxl::JxlParallelRunner + ?S
                 .get(..hdr.nb_transforms)
                 .is_some_and(|ts| ts.iter().all(|t| matches!(t, IsoModTransform::Rct { .. })));
 
-            // Fused parallel path: decode each PassGroup tile, apply inverse RCT, and pack
-            // RGBA8 inside each worker without allocating full-frame i32 planes.
+            // Fused parallel path: decode each PassGroup tile, apply inverse RCT or palette LUT,
+            // and pack RGBA8 inside each worker without allocating full-frame i32 planes.
             if toc.num_groups > 1
                 && toc.num_passes == 1
                 && hdr.nb_meta == 0
@@ -3707,117 +4061,151 @@ pub(super) fn decode_iso_jxl_modular_frame<R: crate::jxl::JxlParallelRunner + ?S
                 let global_ma_ref = global_ma.as_ref();
                 let results: Vec<GroupRgbaResult> =
                     runner.run_map(toc.num_groups, &|group: usize| {
-                    let gx = group % num_groups_x;
-                    let gy = group / num_groups_x;
-                    let x0 = gx.saturating_mul(group_size);
-                    let y0 = gy.saturating_mul(group_size);
-                    let tw = wi.saturating_sub(x0).min(group_size);
-                    let th = hi.saturating_sub(y0).min(group_size);
-                    if tw == 0 || th == 0 {
-                        return Ok((x0, y0, 0, 0, Vec::new()));
-                    }
-                    let mut pg_dims = [(0usize, 0usize); ISO_MAX_MOD_CHANNELS];
-                    for d in pg_dims.iter_mut().take(num_ch) {
-                        *d = (tw, th);
-                    }
-                    let mut pg_br = LsbBitReader::new(toc.pass_group(fh_slice, 0, group)?);
-                    let mut tile_arena = IsoModArena::new();
-                    let mut ma_clone = global_ma_ref.cloned();
-                    let stream_id = i32::try_from(1 + toc.num_lf_groups + group)
-                        .map_err(|_| DiamError::InvalidHeader)?;
-                    let (mut tile_chs, mut tile_n) = decode_iso_jxl_modular_substream(
-                        &mut pg_br,
-                        ma_clone.as_mut(),
-                        pg_dims.get(..num_ch).ok_or(DiamError::InvalidHeader)?,
-                        meta.bits_per_sample,
-                        stream_id,
-                        &mut tile_arena,
-                    )?;
-                    if tile_n < num_ch {
-                        return Err(DiamError::InvalidHeader);
-                    }
-                    let tr_slice = transforms_copy
-                        .get(..tr_len)
-                        .ok_or(DiamError::InvalidHeader)?;
-                    apply_iso_mod_inverse_transforms(
-                        &mut tile_arena,
-                        &mut tile_chs,
-                        &mut tile_n,
-                        tr_slice,
-                        meta.bits_per_sample,
-                    )?;
-                    let c0 = tile_chs.first().copied().unwrap_or_default();
-                    let c1 = tile_chs.get(1).copied().unwrap_or(c0);
-                    let c2 = tile_chs.get(2).copied().unwrap_or(c0);
-                    let ac = alpha_ch_idx.and_then(|idx| tile_chs.get(idx).copied());
-                    let n_px = tw.checked_mul(th).ok_or(DiamError::InvalidHeader)?;
-                    let mut tile_rgba =
-                        alloc::vec![0u8; n_px.checked_mul(4).ok_or(DiamError::InvalidHeader)?];
-                    for idx in 0..n_px {
-                        let raw0 = tile_arena.data.get(c0.offset + idx).copied().unwrap_or(0);
-                        let raw1 = if color_chs == 1 {
-                            raw0
-                        } else {
-                            tile_arena.data.get(c1.offset + idx).copied().unwrap_or(0)
-                        };
-                        let raw2 = if color_chs == 1 {
-                            raw0
-                        } else {
-                            tile_arena.data.get(c2.offset + idx).copied().unwrap_or(0)
-                        };
-                        let (r, g, b) = if fast_srgb8 {
-                            (
-                                mod_sample_to_u8(raw0, 8),
-                                mod_sample_to_u8(raw1, 8),
-                                mod_sample_to_u8(raw2, 8),
-                            )
-                        } else {
-                            let rgb_f = [
-                                crate::jxl::icc::normalize_sample_to_f32(
-                                    raw0,
-                                    meta.bits_per_sample,
-                                    meta.exp_bits,
-                                ),
-                                crate::jxl::icc::normalize_sample_to_f32(
-                                    raw1,
-                                    meta.bits_per_sample,
-                                    meta.exp_bits,
-                                ),
-                                crate::jxl::icc::normalize_sample_to_f32(
-                                    raw2,
-                                    meta.bits_per_sample,
-                                    meta.exp_bits,
-                                ),
-                            ];
-                            let lin = meta.colour_encoding.to_linear_srgb(rgb_f, &color_mat);
-                            (
-                                crate::jxl::icc::linear_srgb_to_u8(lin[0]),
-                                crate::jxl::icc::linear_srgb_to_u8(lin[1]),
-                                crate::jxl::icc::linear_srgb_to_u8(lin[2]),
-                            )
-                        };
-                        let a = if let Some(ac) = ac {
-                            let raw_a = tile_arena.data.get(ac.offset + idx).copied().unwrap_or(0);
-                            if alpha_eb == 0 && alpha_bps == 8 {
-                                mod_sample_to_u8(raw_a, 8)
-                            } else {
-                                crate::jxl::icc::normalize_alpha_to_u8(raw_a, alpha_bps, alpha_eb)
-                            }
-                        } else {
-                            255
-                        };
-                        let off = idx * 4;
-                        if let Some(out) = tile_rgba.get_mut(off..off + 4)
-                            && let [o0, o1, o2, o3] = out
-                        {
-                            *o0 = r;
-                            *o1 = g;
-                            *o2 = b;
-                            *o3 = a;
+                        let gx = group % num_groups_x;
+                        let gy = group / num_groups_x;
+                        let x0 = gx.saturating_mul(group_size);
+                        let y0 = gy.saturating_mul(group_size);
+                        let tw = wi.saturating_sub(x0).min(group_size);
+                        let th = hi.saturating_sub(y0).min(group_size);
+                        if tw == 0 || th == 0 {
+                            return Ok((x0, y0, 0, 0, Vec::new()));
                         }
-                    }
-                    Ok((x0, y0, tw, th, tile_rgba))
-                });
+                        let mut pg_dims = [(0usize, 0usize); ISO_MAX_MOD_CHANNELS];
+                        for d in pg_dims.iter_mut().take(num_ch) {
+                            *d = (tw, th);
+                        }
+                        let pg_slice = toc.pass_group(fh_slice, 0, group)?;
+                        let stream_id = i32::try_from(1 + toc.num_lf_groups + group)
+                            .map_err(|_| DiamError::InvalidHeader)?;
+                        let pg_dims_slice = pg_dims.get(..num_ch).ok_or(DiamError::InvalidHeader)?;
+                        if fast_srgb8
+                            && tr_len == 0
+                            && meta.num_extra == 0
+                            && let Some(tile_rgba) = try_decode_palette_tile_rgba8(
+                                pg_slice,
+                                global_ma_ref,
+                                pg_dims_slice,
+                                color_chs,
+                                stream_id,
+                            )?
+                        {
+                            return Ok((x0, y0, tw, th, tile_rgba));
+                        }
+                        let mut ma_clone = global_ma_ref.cloned();
+                        let mut pg_br = LsbBitReader::new(pg_slice);
+                        let mut tile_arena = IsoModArena::new();
+                        let (mut tile_chs, mut tile_n) = decode_iso_jxl_modular_substream(
+                            &mut pg_br,
+                            ma_clone.as_mut(),
+                            pg_dims_slice,
+                            meta.bits_per_sample,
+                            stream_id,
+                            &mut tile_arena,
+                        )?;
+                        if tile_n < num_ch {
+                            return Err(DiamError::InvalidHeader);
+                        }
+                        let tr_slice = transforms_copy
+                            .get(..tr_len)
+                            .ok_or(DiamError::InvalidHeader)?;
+                        apply_iso_mod_inverse_transforms(
+                            &mut tile_arena,
+                            &mut tile_chs,
+                            &mut tile_n,
+                            tr_slice,
+                            meta.bits_per_sample,
+                        )?;
+                        let c0 = tile_chs.first().copied().unwrap_or_default();
+                        let c1 = tile_chs.get(1).copied().unwrap_or(c0);
+                        let c2 = tile_chs.get(2).copied().unwrap_or(c0);
+                        let ac = alpha_ch_idx.and_then(|idx| tile_chs.get(idx).copied());
+                        let n_px = tw.checked_mul(th).ok_or(DiamError::InvalidHeader)?;
+                        let mut tile_rgba =
+                            alloc::vec![0u8; n_px.checked_mul(4).ok_or(DiamError::InvalidHeader)?];
+                        for idx in 0..n_px {
+                            let raw0 = tile_arena
+                                .data
+                                .get(c0.offset + idx)
+                                .copied()
+                                .unwrap_or(0);
+                            let raw1 = if color_chs == 1 {
+                                raw0
+                            } else {
+                                tile_arena
+                                    .data
+                                    .get(c1.offset + idx)
+                                    .copied()
+                                    .unwrap_or(0)
+                            };
+                            let raw2 = if color_chs == 1 {
+                                raw0
+                            } else {
+                                tile_arena
+                                    .data
+                                    .get(c2.offset + idx)
+                                    .copied()
+                                    .unwrap_or(0)
+                            };
+                            let (r, g, b) = if fast_srgb8 {
+                                (
+                                    mod_sample_to_u8(raw0, 8),
+                                    mod_sample_to_u8(raw1, 8),
+                                    mod_sample_to_u8(raw2, 8),
+                                )
+                            } else {
+                                let rgb_f = [
+                                    crate::jxl::icc::normalize_sample_to_f32(
+                                        raw0,
+                                        meta.bits_per_sample,
+                                        meta.exp_bits,
+                                    ),
+                                    crate::jxl::icc::normalize_sample_to_f32(
+                                        raw1,
+                                        meta.bits_per_sample,
+                                        meta.exp_bits,
+                                    ),
+                                    crate::jxl::icc::normalize_sample_to_f32(
+                                        raw2,
+                                        meta.bits_per_sample,
+                                        meta.exp_bits,
+                                    ),
+                                ];
+                                let lin =
+                                    meta.colour_encoding.to_linear_srgb(rgb_f, &color_mat);
+                                (
+                                    crate::jxl::icc::linear_srgb_to_u8(lin[0]),
+                                    crate::jxl::icc::linear_srgb_to_u8(lin[1]),
+                                    crate::jxl::icc::linear_srgb_to_u8(lin[2]),
+                                )
+                            };
+                            let a = if let Some(ac) = ac {
+                                let raw_a = tile_arena
+                                    .data
+                                    .get(ac.offset + idx)
+                                    .copied()
+                                    .unwrap_or(0);
+                                if alpha_eb == 0 && alpha_bps == 8 {
+                                    mod_sample_to_u8(raw_a, 8)
+                                } else {
+                                    crate::jxl::icc::normalize_alpha_to_u8(
+                                        raw_a, alpha_bps, alpha_eb,
+                                    )
+                                }
+                            } else {
+                                255
+                            };
+                            let off = idx * 4;
+                            if let Some(out) = tile_rgba.get_mut(off..off + 4)
+                                && let [o0, o1, o2, o3] = out
+                            {
+                                *o0 = r;
+                                *o1 = g;
+                                *o2 = b;
+                                *o3 = a;
+                            }
+                        }
+                        Ok((x0, y0, tw, th, tile_rgba))
+                    });
                 for res in results {
                     let (x0, y0, tw, th, tile_rgba) = res?;
                     let row_bytes = tw.checked_mul(4).ok_or(DiamError::InvalidHeader)?;

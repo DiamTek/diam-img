@@ -29,6 +29,30 @@ impl<'a> LsbBitReader<'a> {
         Self { data, bit_pos: 0 }
     }
 
+    #[cfg(feature = "alloc")]
+    #[inline]
+    pub(super) fn remaining_bits(&self) -> usize {
+        self.data.len().saturating_mul(8).saturating_sub(self.bit_pos)
+    }
+
+    #[cfg(feature = "alloc")]
+    #[inline]
+    pub(super) fn peek_bits_12(&self) -> u32 {
+        let mut val = 0u32;
+        for i in 0..12usize {
+            let bp = self.bit_pos + i;
+            let byte = self.data.get(bp >> 3).copied().unwrap_or(0);
+            val |= u32::from((byte >> (bp & 7)) & 1) << i;
+        }
+        val
+    }
+
+    #[cfg(feature = "alloc")]
+    #[inline]
+    pub(super) fn consume_bits(&mut self, n: usize) {
+        self.bit_pos += n;
+    }
+
     pub(super) fn read_bits(&mut self, n: usize) -> Result<u32, DiamError> {
         let mut val = 0u32;
         for i in 0..n {
@@ -140,21 +164,36 @@ impl<'a> LsbBitWriter<'a> {
         Self { out, bit_pos: 0 }
     }
 
+    #[inline]
     pub(crate) fn write_bits(&mut self, n: usize, val: u32) -> Result<(), DiamError> {
-        for i in 0..n {
-            let bp = self.bit_pos + i;
+        if n == 0 {
+            return Ok(());
+        }
+        let mut rem = n;
+        let mut v = if n < 32 { val & ((1u32 << n) - 1) } else { val };
+        let mut bp = self.bit_pos;
+        while rem > 0 {
+            let byte_idx = bp >> 3;
+            let bit_off = bp & 7;
+            let take = rem.min(8 - bit_off);
             let byte = self
                 .out
-                .get_mut(bp >> 3)
+                .get_mut(byte_idx)
                 .ok_or(DiamError::OutputBufferTooSmall)?;
-            if (bp & 7) == 0 {
+            if bit_off == 0 {
                 *byte = 0;
             }
-            if ((val >> i) & 1) != 0 {
-                *byte |= 1 << (bp & 7);
+            #[allow(clippy::cast_possible_truncation)]
+            let mask = ((1u32 << take) - 1) as u8;
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                *byte |= ((v as u8) & mask) << bit_off;
             }
+            v >>= take;
+            bp += take;
+            rem -= take;
         }
-        self.bit_pos += n;
+        self.bit_pos = bp;
         Ok(())
     }
 

@@ -36,6 +36,10 @@ use diam_img_codecs::{JxlParallelRunner, inspect_image, sanitize_image_to_vec_wi
 struct StdJxlParallelRunner;
 
 impl JxlParallelRunner for StdJxlParallelRunner {
+    fn max_threads(&self) -> usize {
+        std::thread::available_parallelism().map_or(1, usize::from)
+    }
+
     fn run_range(&self, num_tasks: usize, task: &mut dyn FnMut(usize)) {
         for idx in 0..num_tasks {
             task(idx);
@@ -70,6 +74,29 @@ impl JxlParallelRunner for StdJxlParallelRunner {
                 }
             }
             out
+        })
+    }
+
+    fn run_chunks_mut(
+        &self,
+        dst: &mut [u8],
+        chunk_len: usize,
+        task: &(dyn Fn(usize, &mut [u8]) -> Result<(), diam_img_core::DiamError> + Sync),
+    ) -> Result<(), diam_img_core::DiamError> {
+        if chunk_len == 0 {
+            return Ok(());
+        }
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for (idx, chunk) in dst.chunks_mut(chunk_len).enumerate() {
+                handles.push(scope.spawn(move || task(idx, chunk)));
+            }
+            for handle in handles {
+                if let Ok(res) = handle.join() {
+                    res?;
+                }
+            }
+            Ok(())
         })
     }
 }

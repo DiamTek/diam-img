@@ -182,6 +182,44 @@ pub(crate) fn epf_step_row(
     border_sad_mul: f32,
     dst: &mut [&mut [f32]; 3],
 ) {
+    epf_step_row_at(
+        src,
+        pw,
+        y,
+        x_start,
+        x_end,
+        bw,
+        epf_sigma,
+        channel_scale,
+        kernel_offsets,
+        dist_offsets,
+        neg_inv_sigma_scale,
+        step_multiplier,
+        border_sad_mul,
+        y * pw,
+        dst,
+    );
+}
+
+#[cfg(feature = "alloc")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn epf_step_row_at(
+    src: &[&[f32]; 3],
+    pw: usize,
+    y: usize,
+    x_start: usize,
+    x_end: usize,
+    bw: usize,
+    epf_sigma: &[f32],
+    channel_scale: [f32; 3],
+    kernel_offsets: &[(isize, isize)],
+    dist_offsets: &[(isize, isize)],
+    neg_inv_sigma_scale: f32,
+    step_multiplier: f32,
+    border_sad_mul: f32,
+    dst_row_offset: usize,
+    dst: &mut [&mut [f32]; 3],
+) {
     let is_y_border = (y + 1) & 0b110 == 0;
     let by = y / 8;
     let mut x = x_start;
@@ -264,10 +302,10 @@ pub(crate) fn epf_step_row(
             }
         }
         for (lane, (&skip, &sw)) in skip_mask.iter().zip(sum_w.iter()).enumerate() {
-            let base_idx = y * pw + x + lane;
+            let dst_idx = dst_row_offset + x + lane;
             let inv_w = if skip { 1.0_f32 } else { 1.0_f32 / sw };
             for (dst_p, acc_p) in dst.iter_mut().zip(acc.iter()) {
-                if let (Some(d), Some(&a)) = (dst_p.get_mut(base_idx), acc_p.get(lane)) {
+                if let (Some(d), Some(&a)) = (dst_p.get_mut(dst_idx), acc_p.get(lane)) {
                     *d = a * inv_w;
                 }
             }
@@ -279,10 +317,11 @@ pub(crate) fn epf_step_row(
         let bi = by * bw + (x / 8);
         let sigma_val = epf_sigma.get(bi).copied().unwrap_or(0.0);
         let base_idx = y * pw + x;
+        let dst_idx = dst_row_offset + x;
         if sigma_val < 0.3_f32 {
             for (dst_p, &src_p) in dst.iter_mut().zip(src.iter()) {
                 let v = src_p.get(base_idx).copied().unwrap_or(0.0);
-                if let Some(d) = dst_p.get_mut(base_idx) {
+                if let Some(d) = dst_p.get_mut(dst_idx) {
                     *d = v;
                 }
             }
@@ -328,7 +367,7 @@ pub(crate) fn epf_step_row(
         }
         let inv_w = 1.0_f32 / sum_w;
         for (dst_p, &acc_p) in dst.iter_mut().zip(acc.iter()) {
-            if let Some(d) = dst_p.get_mut(base_idx) {
+            if let Some(d) = dst_p.get_mut(dst_idx) {
                 *d = acc_p * inv_w;
             }
         }

@@ -25,7 +25,7 @@ Pure-Rust, `#![no_std]`, `#![forbid(unsafe_code)]`, zero-dependency JPEG XL (ISO
 2. **Headers & TOC (`bitstream.rs`):** Parse `ImageMetadata`, `FrameHeader`, `ZeroPadToByte()`, and `TOC` (with Lehmer `permuted_toc` reconstruction). Validate `width * height * bpp` against `SecurityPolicy` before allocating.
 3. **Incremental Streaming (`JxlStreamDecoder`):** State machine (`AwaitingHeader -> AwaitingToc -> DecodingSections -> Complete`) tracks `consumed_sections` and decodes newly completed TOC entries into a persistent RGBA canvas, yielding `PreviewReady` on progressive updates.
 4. **Entropy & Frame Decode (`entropy.rs`, `modular.rs`, `vardct.rs`):**
-   - **Modular:** Forwarded `runner` into `decode_iso_jxl_modular_frame` for fused per-group entropy decode, inverse `RCT`, and `RGBA8` packing without intermediate full-frame `i32` plane allocations. Uses channel-invariant and 2-leaf gradient-split branch-free row fast paths (`eval_channel_invariant` / `eval_gradient_split`), plus inverse `Squeeze`, `RCT`, and `Palette`/`DeltaPalette` transforms.
+   - **Modular:** Forwarded `runner` into `decode_iso_jxl_modular_frame` for fused per-group entropy decode, inverse `RCT`, and `RGBA8` packing without intermediate full-frame `i32` plane allocations. Uses right-sized `1 << max_len.min(11)` Brotli prefix LUTs (`entropy.rs`), immutable `global_ma` tree sharing across parallel group workers, single-pass stack `[u32; 256]` packed `RGBA8` LUT emission (`as_chunks_mut::<16>()`), channel-invariant and 2-leaf gradient-split branch-free row fast paths (`eval_channel_invariant` / `eval_gradient_split`), plus inverse `Squeeze`, `RCT`, and `Palette`/`DeltaPalette` transforms.
    - **VarDCT:** Forwarded `runner` into `decode_iso_jxl_vardct_multigroup` for parallel per-group entropy decode, dequantization, `CfL`, and `idct8x8_simd`. Streams `LfGlobal`, `LfGroup`, `HfGlobal`, and `PassGroup` sections through `RingStripBuffer` (`24`–`32` row sliding window) for fused `Inverse Gaborish -> 3-step EPF (epf_step_row) -> XYB-to-sRGB / YCbCr-to-RGB`.
 5. **Post-Processing (`mod.rs`, `icc.rs`):** Apply 4-slot reference frame `BlendingInfo`, optional ICCv4 / CMYK `A2B0` conversion, rounded `alpha_associated` unpremultiplication, and lossless `orientation = 1..=8` auto-rotation.
 
@@ -34,7 +34,7 @@ Pure-Rust, `#![no_std]`, `#![forbid(unsafe_code)]`, zero-dependency JPEG XL (ISO
 - **VarDCT (`encode_jxl_vardct_with_options`):** Uses 8-lane row-batch SIMD color conversion (`srgb_rgba8_to_xyb_row` / `xyb_to_srgb_rgba8_row` with `#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]` and `#![forbid(unsafe_code)]`), runs 2-pass XYB contrast-masking refinement (`effort >= 7`), Lagrangian `AcStrategy` selection (`effort >= 6`), least-squares `CfL` slopes (`effort >= 5`), and 2-pass progressive `PassGroup` streams when `progressive` is enabled.
 - **Animation (`JxlAnimationEncoder`):** Records all frames and encodes dirty-rectangle `have_crop` + `BlendingInfo` delta frames with `have_animation = true`.
 - **Gain Map (`encode_jxl_with_gain_map`):** Packages SDR base codestream + gain-map codestream + ISO/IEC 21496-1 metadata in a `jhgm` container box.
-- **Lossless JPEG (`encode_jpeg_to_jxl` / `reconstruct_jxl_jpeg`):** Uses `extract_baseline_jpeg_dct` and compact Annex B `serialize_jbrd_box` (preserving non-scan markers, `DHT`/`DQT` tables, and exact scan/restart `padding_bits` without duplicating entropy scan bytes) paired with `encode_jxl_vardct_from_ycbcr_dct_blocks` / `decode_ycbcr_dct_blocks_from_jxlc` / `decode_ycbcr_dct_blocks_to_rgba` (`YDCT` codestream with `do_ycbcr = 1`, `jpeg_upsampling`, DPCM DC, and image-adapted canonical prefix coding over zig-zag AC `(run, cat)` symbols) for bit-exact `reconstruct_jxl_jpeg` reconstruction and smaller-than-source `.jxl` output.
+- **Lossless JPEG (`encode_jpeg_to_jxl` / `reconstruct_jxl_jpeg`):** Uses `extract_baseline_jpeg_dct_with_runner` (`u64` MSB bit-buffer JPEG Huffman decoder with 8-bit fast LUT, precomputed `min_code`, and parallel restart-interval `DRI > 0` scan decoding) and compact Annex B `serialize_jbrd_box` (preserving non-scan markers, `DHT`/`DQT` tables, and exact scan/restart `padding_bits` without duplicating entropy scan bytes) paired with `encode_jxl_vardct_from_ycbcr_dct_blocks` / `decode_ycbcr_dct_blocks_from_jxlc` / `decode_ycbcr_dct_blocks_to_rgba` (`YDCT` codestream with `do_ycbcr = 1`, `jpeg_upsampling`, DPCM DC, and image-adapted canonical prefix coding over zig-zag AC `(run, cat)` symbols). Reconstruction (`reconstruct_jpeg_from_jbrd_and_coeffs_with_runner`) computes each strip's starting DC predictor in O(1) directly from the preceding MCU block (no sequential DC pre-pass), encodes strips in parallel into `RawJpegBitWriter`, and splices them sequentially with 8-byte SWAR `0xFF`-free detection for bit-exact `reconstruct_jxl_jpeg` output.
 
 ## Adversarial & CDR Security Model
 - **Zero `unsafe` & Zero External Crates:** Enforced via `#![forbid(unsafe_code)]` and empty `[dependencies]` / `[dev-dependencies]`.
@@ -57,18 +57,18 @@ Measured with `cargo bench -p diam-img-codecs --bench jxl_bench`:
 
 | Benchmark | `1024×1024` (1 MP) | `2048×2048` (4 MP) |
 | --- | --- | --- |
-| `encode_modular_seq` | `1072.73 ms` (`0.98 MP/s`) | `4103.25 ms` (`1.02 MP/s`) |
-| `encode_modular_par` | `531.77 ms` (`1.97 MP/s`) | `1901.23 ms` (`2.21 MP/s`) |
-| `decode_modular_seq` | `213.70 ms` (`4.91 MP/s`) | `813.63 ms` (`5.16 MP/s`) |
-| `decode_modular_par` | `132.40 ms` (`7.92 MP/s`) | `466.05 ms` (`9.00 MP/s`) |
-| `decode_palette_par` | `24.20 ms` (`43.34 MP/s`) | `65.32 ms` (`64.21 MP/s`) |
-| `decode_vardct_par` | `201.44 ms` (`5.21 MP/s`) | `701.87 ms` (`5.98 MP/s`) |
-| `transcode_jpeg_to_jxl` | `10.20 ms` (`102.78 MP/s`) | `39.69 ms` (`105.68 MP/s`) |
-| `reconstruct_jxl_to_jpeg` | `6.35 ms` (`165.04 MP/s`) | `21.41 ms` (`195.86 MP/s`) |
+| `encode_modular_seq` | `881.48 ms` (`1.19 MP/s`) | `3524.98 ms` (`1.19 MP/s`) |
+| `encode_modular_par` | `265.18 ms` (`3.95 MP/s`) | `951.94 ms` (`4.41 MP/s`) |
+| `decode_modular_seq` | `146.08 ms` (`7.18 MP/s`) | `576.70 ms` (`7.27 MP/s`) |
+| `decode_modular_par` | `46.77 ms` (`22.42 MP/s`) | `150.59 ms` (`27.85 MP/s`) |
+| `decode_palette_par` | `6.22 ms` (`168.71 MP/s`) | `20.52 ms` (`204.35 MP/s`) |
+| `decode_vardct_par` | `100.38 ms` (`10.45 MP/s`) | `389.88 ms` (`10.76 MP/s`) |
+| `transcode_jpeg_to_jxl` | `5.57 ms` (`188.22 MP/s`) | `20.09 ms` (`208.82 MP/s`) |
+| `reconstruct_jxl_to_jpeg` | `3.67 ms` (`285.72 MP/s`) | `12.71 ms` (`330.01 MP/s`) |
 
 ### Test & Conformance Stats
 
-- `157` unit tests passing in `diam-img-codecs` (`0` failed, `2` ignored; `185` total tests passing across workspace including doctests)
+- `158` unit tests passing in `diam-img-codecs` (`0` failed, `2` ignored; `186` total tests passing across workspace including doctests)
 - `40` `libjxl` conformance vectors (`tests/jxl_conformance.rs`)
 - `21`-file interop gallery (`tests/jxl_interop.rs`)
 - `49` fuzz corpus seeds (`seed_fuzz_jxl`)

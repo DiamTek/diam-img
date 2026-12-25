@@ -176,14 +176,14 @@ Measured with `cargo bench -p diam-img-codecs --bench jxl_bench`:
 
 | Benchmark | `1024×1024` (1 MP) | `2048×2048` (4 MP) |
 | --- | --- | --- |
-| `encode_modular_seq` | `1072.73 ms` (`0.98 MP/s`) | `4103.25 ms` (`1.02 MP/s`) |
-| `encode_modular_par` | `531.77 ms` (`1.97 MP/s`) | `1901.23 ms` (`2.21 MP/s`) |
-| `decode_modular_seq` | `213.70 ms` (`4.91 MP/s`) | `813.63 ms` (`5.16 MP/s`) |
-| `decode_modular_par` | `132.40 ms` (`7.92 MP/s`) | `466.05 ms` (`9.00 MP/s`) |
-| `decode_palette_par` | `24.20 ms` (`43.34 MP/s`) | `65.32 ms` (`64.21 MP/s`) |
-| `decode_vardct_par` | `201.44 ms` (`5.21 MP/s`) | `701.87 ms` (`5.98 MP/s`) |
-| `transcode_jpeg_to_jxl` | `10.20 ms` (`102.78 MP/s`) | `39.69 ms` (`105.68 MP/s`) |
-| `reconstruct_jxl_to_jpeg` | `6.35 ms` (`165.04 MP/s`) | `21.41 ms` (`195.86 MP/s`) |
+| `encode_modular_seq` | `881.48 ms` (`1.19 MP/s`) | `3524.98 ms` (`1.19 MP/s`) |
+| `encode_modular_par` | `265.18 ms` (`3.95 MP/s`) | `951.94 ms` (`4.41 MP/s`) |
+| `decode_modular_seq` | `146.08 ms` (`7.18 MP/s`) | `576.70 ms` (`7.27 MP/s`) |
+| `decode_modular_par` | `46.77 ms` (`22.42 MP/s`) | `150.59 ms` (`27.85 MP/s`) |
+| `decode_palette_par` | `6.22 ms` (`168.71 MP/s`) | `20.52 ms` (`204.35 MP/s`) |
+| `decode_vardct_par` | `100.38 ms` (`10.45 MP/s`) | `389.88 ms` (`10.76 MP/s`) |
+| `transcode_jpeg_to_jxl` | `5.57 ms` (`188.22 MP/s`) | `20.09 ms` (`208.82 MP/s`) |
+| `reconstruct_jxl_to_jpeg` | `3.67 ms` (`285.72 MP/s`) | `12.71 ms` (`330.01 MP/s`) |
 
 - **Compression & Quality:**
   - `1024×1024` (1 MP): Modular `1,574,572 B` (`12.013 bpp`, `PSNR = inf`), Palette `139,537 B` (`1.065 bpp`, `PSNR = inf`), VarDCT `413,986 B` (`3.158 bpp`, `PSNR = 50.29 dB`)

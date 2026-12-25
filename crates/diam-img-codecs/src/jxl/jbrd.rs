@@ -529,7 +529,7 @@ fn build_huff_codes(table: &JbrdHuffmanTable) -> [HuffCode; 256] {
 #[cfg(feature = "alloc")]
 struct JpegBitWriter<'a> {
     out: &'a mut Vec<u8>,
-    bit_buf: u32,
+    bit_buf: u64,
     bit_count: u8,
 }
 
@@ -543,6 +543,7 @@ impl<'a> JpegBitWriter<'a> {
         }
     }
 
+    #[inline]
     fn emit_byte(&mut self, b: u8) {
         self.out.push(b);
         if b == 0xFF {
@@ -550,21 +551,37 @@ impl<'a> JpegBitWriter<'a> {
         }
     }
 
+    #[inline]
     fn write_bits(&mut self, val: u16, nbits: u8) {
         if nbits == 0 {
             return;
         }
-        let mask = (1u32 << nbits) - 1;
-        self.bit_buf = (self.bit_buf << nbits) | (u32::from(val) & mask);
+        let mask = (1u64 << nbits) - 1;
+        self.bit_buf = (self.bit_buf << nbits) | (u64::from(val) & mask);
         self.bit_count = self.bit_count.saturating_add(nbits);
-        while self.bit_count >= 8 {
-            self.bit_count -= 8;
-            let byte = ((self.bit_buf >> self.bit_count) & 0xFF) as u8;
-            self.emit_byte(byte);
+        if self.bit_count >= 32 {
+            self.bit_count -= 32;
+            #[allow(clippy::cast_possible_truncation)]
+            let word = (self.bit_buf >> self.bit_count) as u32;
+            let inv = !word;
+            let has_ff = (inv.wrapping_sub(0x0101_0101) & !inv & 0x8080_8080) != 0;
+            if has_ff {
+                for b in word.to_be_bytes() {
+                    self.emit_byte(b);
+                }
+            } else {
+                self.out.extend_from_slice(&word.to_be_bytes());
+            }
         }
     }
 
     fn flush_with_pad_bits(&mut self, pad_bits: &[u8], cursor: &mut usize) {
+        while self.bit_count >= 8 {
+            self.bit_count -= 8;
+            #[allow(clippy::cast_possible_truncation)]
+            let byte = ((self.bit_buf >> self.bit_count) & 0xFF) as u8;
+            self.emit_byte(byte);
+        }
         if self.bit_count > 0 {
             let pad = 8 - self.bit_count;
             let mut fill = 0u16;
@@ -576,9 +593,72 @@ impl<'a> JpegBitWriter<'a> {
                 fill = (fill << 1) | u16::from(bit);
             }
             self.write_bits(fill, pad);
+            while self.bit_count >= 8 {
+                self.bit_count -= 8;
+                #[allow(clippy::cast_possible_truncation)]
+                let byte = ((self.bit_buf >> self.bit_count) & 0xFF) as u8;
+                self.emit_byte(byte);
+            }
         }
         self.bit_buf = 0;
         self.bit_count = 0;
+    }
+}
+
+/// MSB-first bit writer that buffers raw entropy bits without `0xFF` byte stuffing
+/// for parallel MCU-row encoding and subsequent sequential splicing.
+#[cfg(feature = "alloc")]
+struct RawJpegBitWriter {
+    buf: Vec<u8>,
+    bit_buf: u64,
+    bit_count: u8,
+    total_bits: usize,
+}
+
+#[cfg(feature = "alloc")]
+impl RawJpegBitWriter {
+    fn new(capacity: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(capacity),
+            bit_buf: 0,
+            bit_count: 0,
+            total_bits: 0,
+        }
+    }
+
+    #[inline]
+    fn write_bits(&mut self, val: u16, nbits: u8) {
+        if nbits == 0 {
+            return;
+        }
+        let mask = (1u64 << nbits) - 1;
+        self.bit_buf = (self.bit_buf << nbits) | (u64::from(val) & mask);
+        self.bit_count = self.bit_count.saturating_add(nbits);
+        self.total_bits = self.total_bits.saturating_add(usize::from(nbits));
+        if self.bit_count >= 32 {
+            self.bit_count -= 32;
+            #[allow(clippy::cast_possible_truncation)]
+            let word = (self.bit_buf >> self.bit_count) as u32;
+            self.buf.extend_from_slice(&word.to_be_bytes());
+        }
+    }
+
+    fn finish(mut self) -> (Vec<u8>, u8) {
+        while self.bit_count >= 8 {
+            self.bit_count -= 8;
+            #[allow(clippy::cast_possible_truncation)]
+            let byte = ((self.bit_buf >> self.bit_count) & 0xFF) as u8;
+            self.buf.push(byte);
+        }
+        if self.bit_count > 0 {
+            let shift = 8 - self.bit_count;
+            #[allow(clippy::cast_possible_truncation)]
+            let byte = ((self.bit_buf << shift) & 0xFF) as u8;
+            self.buf.push(byte);
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        let rem_bits = (self.total_bits % 8) as u8;
+        (self.buf, rem_bits)
     }
 }
 
@@ -674,12 +754,13 @@ fn write_blob(out: &mut Vec<u8>, blob: &JbrdBlob) {
     out.extend_from_slice(&blob.data);
 }
 
-/// Reconstructs a `SOI`..`EOI` JPEG bitstream from a parsed [`JbrdBox`] and per-component
-/// quantized `8×8` DCT blocks (in natural row-major order per block).
 #[cfg(feature = "alloc")]
-pub(crate) fn reconstruct_jpeg_from_jbrd_and_coeffs(
+pub(crate) fn reconstruct_jpeg_from_jbrd_and_coeffs_with_runner<
+    R: super::JxlParallelRunner + ?Sized,
+>(
     jbrd: &JbrdBox,
     comp_blocks: &[Vec<[i32; 64]>],
+    runner: &R,
 ) -> Result<Vec<u8>, DiamError> {
     if comp_blocks.len() != jbrd.components.len() {
         return Err(DiamError::InvalidHeader);
@@ -761,6 +842,245 @@ pub(crate) fn reconstruct_jpeg_from_jbrd_and_coeffs(
                     || scan.se < 63
                     || scan.ah > 0
                     || scan.al > 0;
+
+                if !is_prog_scan
+                    && runner.max_threads() > 1
+                    && mcu_h >= 8
+                    && jbrd.restart_interval == 0
+                {
+                    let mut scan_plans = Vec::with_capacity(scan.components.len());
+                    for sc in &scan.components {
+                        let c_idx = jbrd
+                            .components
+                            .iter()
+                            .position(|c| c.id == sc.cs)
+                            .ok_or(DiamError::InvalidHeader)?;
+                        let comp = jbrd.components.get(c_idx).ok_or(DiamError::InvalidHeader)?;
+                        let dc_tbl = dc_codes
+                            .get(usize::from(sc.td))
+                            .and_then(|o| o.as_ref())
+                            .ok_or(DiamError::InvalidHeader)?;
+                        let ac_tbl = ac_codes
+                            .get(usize::from(sc.ta))
+                            .and_then(|o| o.as_ref())
+                            .ok_or(DiamError::InvalidHeader)?;
+                        let h_samp = usize::from(comp.h_samp);
+                        let v_samp = usize::from(comp.v_samp);
+                        let blocks_per_row = mcu_w
+                            .checked_mul(h_samp)
+                            .ok_or(DiamError::InvalidHeader)?;
+                        let blocks = comp_blocks.get(c_idx).ok_or(DiamError::InvalidHeader)?;
+                        scan_plans.push((c_idx, h_samp, v_samp, blocks_per_row, dc_tbl, ac_tbl, blocks));
+                    }
+
+                    // Encode coarse MCU-row strips independently into unstuffed bit buffers.
+                    let num_strips = mcu_h.clamp(1, 64);
+                    let rows_per_strip = mcu_h.div_ceil(num_strips);
+                    let strip_results: Vec<Result<(Vec<u8>, u8), DiamError>> =
+                        runner.run_map(num_strips, &|strip_idx| {
+                            let row_start = strip_idx.saturating_mul(rows_per_strip).min(mcu_h);
+                            let row_end = row_start.saturating_add(rows_per_strip).min(mcu_h);
+                            if row_start >= row_end {
+                                return Ok((Vec::new(), 0));
+                            }
+                            let mut local_dc = [0i32; 4];
+                            if row_start > 0 && mcu_w > 0 {
+                                for &(c_idx, h_samp, v_samp, blocks_per_row, _, _, blocks) in
+                                    &scan_plans
+                                {
+                                    let gx = (mcu_w - 1) * h_samp + (h_samp - 1);
+                                    let gy = (row_start - 1) * v_samp + (v_samp - 1);
+                                    let b_idx = gy * blocks_per_row + gx;
+                                    let last_dc = blocks
+                                        .get(b_idx)
+                                        .and_then(|b| b.first())
+                                        .copied()
+                                        .unwrap_or(0);
+                                    if let Some(slot) = local_dc.get_mut(c_idx) {
+                                        *slot = last_dc;
+                                    }
+                                }
+                            }
+                            let cap = (row_end - row_start)
+                                .saturating_mul(mcu_w)
+                                .saturating_mul(16)
+                                .max(64);
+                            let mut rw = RawJpegBitWriter::new(cap);
+                            for mcu_y in row_start..row_end {
+                                for mcu_x in 0..mcu_w {
+                                    for &(c_idx, h_samp, v_samp, blocks_per_row, dc_tbl, ac_tbl, blocks) in &scan_plans {
+                                        for by in 0..v_samp {
+                                            for bx in 0..h_samp {
+                                                let gx = mcu_x * h_samp + bx;
+                                                let gy = mcu_y * v_samp + by;
+                                                let b_idx = gy * blocks_per_row + gx;
+                                                let block = blocks.get(b_idx).copied().unwrap_or([0i32; 64]);
+
+                                                let dc = block.first().copied().unwrap_or(0);
+                                                let diff = dc.saturating_sub(
+                                                    local_dc.get(c_idx).copied().unwrap_or(0),
+                                                );
+                                                if let Some(slot) = local_dc.get_mut(c_idx) {
+                                                    *slot = dc;
+                                                }
+                                                let (cat, bits) = jpeg_category(diff);
+                                                let hc = dc_tbl
+                                                    .get(usize::from(cat))
+                                                    .copied()
+                                                    .ok_or(DiamError::InvalidHeader)?;
+                                                if hc.len == 0 {
+                                                    return Err(DiamError::InvalidHeader);
+                                                }
+                                                rw.write_bits(hc.code, hc.len);
+                                                rw.write_bits(bits, cat);
+
+                                                let mut blk = [0i32; 64];
+                                                if let Some(src64) = block.get(..64) {
+                                                    blk.copy_from_slice(src64);
+                                                }
+                                                let mut zero_run = 0u8;
+                                                for &zz in JPEG_ZIGZAG.iter().skip(1) {
+                                                    let ac = blk.get(zz).copied().unwrap_or(0);
+                                                    if ac == 0 {
+                                                        zero_run = zero_run.saturating_add(1);
+                                                    } else {
+                                                        while zero_run >= 16 {
+                                                            let zrl = ac_tbl
+                                                                .get(0xF0)
+                                                                .copied()
+                                                                .ok_or(DiamError::InvalidHeader)?;
+                                                            if zrl.len == 0 {
+                                                                return Err(DiamError::InvalidHeader);
+                                                            }
+                                                            rw.write_bits(zrl.code, zrl.len);
+                                                            zero_run -= 16;
+                                                        }
+                                                        let (ac_cat, ac_bits) = jpeg_category(ac);
+                                                        let sym = (zero_run << 4) | ac_cat;
+                                                        let ahc = ac_tbl
+                                                            .get(usize::from(sym))
+                                                            .copied()
+                                                            .ok_or(DiamError::InvalidHeader)?;
+                                                        if ahc.len == 0 {
+                                                            return Err(DiamError::InvalidHeader);
+                                                        }
+                                                        rw.write_bits(ahc.code, ahc.len);
+                                                        rw.write_bits(ac_bits, ac_cat);
+                                                        zero_run = 0;
+                                                    }
+                                                }
+                                                if zero_run > 0 {
+                                                    let eob = ac_tbl
+                                                        .first()
+                                                        .copied()
+                                                        .ok_or(DiamError::InvalidHeader)?;
+                                                    if eob.len == 0 {
+                                                        return Err(DiamError::InvalidHeader);
+                                                    }
+                                                    rw.write_bits(eob.code, eob.len);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            Ok(rw.finish())
+                        });
+
+                    // Step C: splice unstuffed strip bit-buffers sequentially with SWAR 8-byte 0xFF detection.
+                    let mut carry = 0u64;
+                    let mut carry_bits = 0u8;
+                    for res in strip_results {
+                        let (row_buf, rem_bits) = res?;
+                        let full_len = row_buf.len().saturating_sub(usize::from(rem_bits > 0));
+                        if let Some(full_bytes) = row_buf.get(..full_len) {
+                            let (chunks, rem_bytes) = full_bytes.as_chunks::<8>();
+                            for &chunk in chunks {
+                                let raw = u64::from_be_bytes(chunk);
+                                let word = if carry_bits == 0 {
+                                    raw
+                                } else {
+                                    let w = (carry << (64 - carry_bits)) | (raw >> carry_bits);
+                                    carry = raw & ((1u64 << carry_bits) - 1);
+                                    w
+                                };
+                                let inv = !word;
+                                let has_ff = (inv.wrapping_sub(0x0101_0101_0101_0101)
+                                    & !inv
+                                    & 0x8080_8080_8080_8080)
+                                    != 0;
+                                let bytes = word.to_be_bytes();
+                                if has_ff {
+                                    for b in bytes {
+                                        out.push(b);
+                                        if b == 0xFF {
+                                            out.push(0x00);
+                                        }
+                                    }
+                                } else {
+                                    out.extend_from_slice(&bytes);
+                                }
+                            }
+                            for &b in rem_bytes {
+                                carry = (carry << 8) | u64::from(b);
+                                carry_bits = carry_bits.saturating_add(8);
+                                while carry_bits >= 8 {
+                                    carry_bits -= 8;
+                                    #[allow(clippy::cast_possible_truncation)]
+                                    let emit = ((carry >> carry_bits) & 0xFF) as u8;
+                                    out.push(emit);
+                                    if emit == 0xFF {
+                                        out.push(0x00);
+                                    }
+                                }
+                                carry &= if carry_bits == 0 {
+                                    0
+                                } else {
+                                    (1u64 << carry_bits) - 1
+                                };
+                            }
+                        }
+                        if rem_bits > 0
+                            && let Some(&last) = row_buf.last()
+                        {
+                            let tail = u64::from(last >> (8 - rem_bits));
+                            carry = (carry << rem_bits) | tail;
+                            carry_bits = carry_bits.saturating_add(rem_bits);
+                            while carry_bits >= 8 {
+                                carry_bits -= 8;
+                                #[allow(clippy::cast_possible_truncation)]
+                                let emit = ((carry >> carry_bits) & 0xFF) as u8;
+                                out.push(emit);
+                                if emit == 0xFF {
+                                    out.push(0x00);
+                                }
+                            }
+                            carry &= if carry_bits == 0 {
+                                0
+                            } else {
+                                (1u64 << carry_bits) - 1
+                            };
+                        }
+                    }
+                    if carry_bits > 0 {
+                        let pad = 8 - carry_bits;
+                        let mut fill = 0u64;
+                        for _ in 0..pad {
+                            let bit = jbrd.padding_bits.get(pad_cursor).copied().unwrap_or(1) & 1;
+                            if pad_cursor < jbrd.padding_bits.len() {
+                                pad_cursor = pad_cursor.saturating_add(1);
+                            }
+                            fill = (fill << 1) | u64::from(bit);
+                        }
+                        #[allow(clippy::cast_possible_truncation)]
+                        let emit = (((carry << pad) | fill) & 0xFF) as u8;
+                        out.push(emit);
+                        if emit == 0xFF {
+                            out.push(0x00);
+                        }
+                    }
+                    continue;
+                }
 
                 for mcu_idx in 0..total_mcus {
                     let mcu_x = mcu_idx % mcu_w;
@@ -935,9 +1255,15 @@ pub(crate) fn reconstruct_jpeg_from_jbrd_and_coeffs(
                                 bw.write_bits(bits, cat);
 
                                 // AC run-length coding in zigzag order
+                                let mut blk = [0i32; 64];
+                                if block.len() >= 64
+                                    && let Some(src64) = block.get(..64)
+                                {
+                                    blk.copy_from_slice(src64);
+                                }
                                 let mut zero_run = 0u8;
                                 for &zz in JPEG_ZIGZAG.iter().skip(1) {
-                                    let ac = block.get(zz).copied().unwrap_or(0);
+                                    let ac = blk.get(zz).copied().unwrap_or(0);
                                     if ac == 0 {
                                         zero_run = zero_run.saturating_add(1);
                                     } else {
@@ -1066,23 +1392,40 @@ pub(crate) struct BaselineJpegDct {
 
 #[cfg(feature = "alloc")]
 struct HuffDecodeTable {
+    min_code: [i32; 17],
     max_code: [i32; 17],
     val_offset: [usize; 17],
     values: Vec<u8>,
+    fast_lut: [u16; 256],
 }
 
 #[cfg(feature = "alloc")]
 impl HuffDecodeTable {
     fn from_jbrd(table: &JbrdHuffmanTable) -> Option<Self> {
+        let mut min_code = [0i32; 17];
         let mut max_code = [-1i32; 17];
         let mut val_offset = [0usize; 17];
+        let mut fast_lut = [0u16; 256];
         let mut code = 0i32;
         let mut idx = 0usize;
         for len in 1..=16usize {
             let count = usize::from(*table.counts.get(len - 1)?);
             if count > 0 {
+                *min_code.get_mut(len)? = code;
                 *val_offset.get_mut(len)? = idx;
                 *max_code.get_mut(len)? = code + i32::try_from(count).ok()? - 1;
+                if len <= 8 {
+                    let shift = 8 - len;
+                    for k in 0..count {
+                        let sym = *table.values.get(idx + k)?;
+                        let entry = ((len as u16) << 8) | u16::from(sym);
+                        let base = usize::try_from(code + i32::try_from(k).ok()?).ok()? << shift;
+                        let span = 1usize << shift;
+                        if let Some(slots) = fast_lut.get_mut(base..base + span) {
+                            slots.fill(entry);
+                        }
+                    }
+                }
                 code = code.checked_add(i32::try_from(count).ok()?)?;
                 idx = idx.checked_add(count)?;
             }
@@ -1092,9 +1435,11 @@ impl HuffDecodeTable {
             return None;
         }
         Some(Self {
+            min_code,
             max_code,
             val_offset,
             values: table.values.clone(),
+            fast_lut,
         })
     }
 }
@@ -1103,7 +1448,7 @@ impl HuffDecodeTable {
 struct JpegScanBitReader<'a> {
     data: &'a [u8],
     pos: usize,
-    bit_buf: u32,
+    bit_buf: u64,
     bit_count: u8,
     saw_marker: Option<u8>,
 }
@@ -1142,57 +1487,70 @@ impl<'a> JpegScanBitReader<'a> {
             return false;
         }
         self.pos = self.pos.saturating_add(1);
-        self.bit_buf = (self.bit_buf << 8) | u32::from(b);
+        self.bit_buf = (self.bit_buf << 8) | u64::from(b);
         self.bit_count = self.bit_count.saturating_add(8);
         true
     }
 
-    fn read_bit(&mut self) -> Option<u32> {
-        if self.bit_count == 0 && !self.fill_byte() {
-            return None;
-        }
-        self.bit_count -= 1;
-        Some((self.bit_buf >> self.bit_count) & 1)
+    #[inline]
+    fn refill(&mut self) {
+        while self.bit_count <= 32 && self.fill_byte() {}
     }
 
+    #[inline]
+    fn read_bit(&mut self) -> Option<u32> {
+        if self.bit_count == 0 {
+            self.refill();
+            if self.bit_count == 0 {
+                return None;
+            }
+        }
+        self.bit_count -= 1;
+        #[allow(clippy::cast_possible_truncation)]
+        Some(((self.bit_buf >> self.bit_count) & 1) as u32)
+    }
+
+    #[inline]
     fn read_bits(&mut self, n: u8) -> Option<u32> {
         if n == 0 {
             return Some(0);
         }
-        while self.bit_count < n {
-            if !self.fill_byte() {
+        if self.bit_count < n {
+            self.refill();
+            if self.bit_count < n {
                 return None;
             }
         }
         self.bit_count -= n;
-        let mask = (1u32 << n) - 1;
-        Some((self.bit_buf >> self.bit_count) & mask)
+        let mask = (1u64 << n) - 1;
+        #[allow(clippy::cast_possible_truncation)]
+        Some(((self.bit_buf >> self.bit_count) & mask) as u32)
     }
 
+    #[inline]
     fn decode_huff(&mut self, tbl: &HuffDecodeTable) -> Option<u8> {
+        if self.bit_count < 16 {
+            self.refill();
+        }
+        if self.bit_count >= 8 {
+            #[allow(clippy::cast_possible_truncation)]
+            let peek = ((self.bit_buf >> (self.bit_count - 8)) & 0xFF) as usize;
+            let entry = tbl.fast_lut.get(peek).copied().unwrap_or(0);
+            if entry != 0 {
+                let len = (entry >> 8) as u8;
+                self.bit_count -= len;
+                return Some((entry & 0xFF) as u8);
+            }
+        }
         let mut code = 0i32;
         for len in 1..=16usize {
             let bit = i32::try_from(self.read_bit()?).ok()?;
             code = (code << 1) | bit;
             let mc = *tbl.max_code.get(len)?;
             if code <= mc {
-                // Compute index using exact min_code = max_code - (count - 1).
-                let next_offset = if len < 16 {
-                    let mut no = tbl.values.len();
-                    for l2 in (len + 1)..=16 {
-                        if *tbl.max_code.get(l2)? >= 0 {
-                            no = *tbl.val_offset.get(l2)?;
-                            break;
-                        }
-                    }
-                    no
-                } else {
-                    tbl.values.len()
-                };
                 let offset = *tbl.val_offset.get(len)?;
-                let count = i32::try_from(next_offset.checked_sub(offset)?).ok()?;
-                let min_code = mc - (count - 1);
-                let val_idx = offset.checked_add(usize::try_from(code - min_code).ok()?)?;
+                let min_c = *tbl.min_code.get(len)?;
+                let val_idx = offset.checked_add(usize::try_from(code - min_c).ok()?)?;
                 return tbl.values.get(val_idx).copied();
             }
         }
@@ -1241,7 +1599,10 @@ fn receive_extend(val: u32, nbits: u8) -> i32 {
 /// `SOF0` JPEG (`4:4:4`, `4:2:2`, or `4:2:0`). Returns `None` for progressive, non-3-component,
 /// or non-round-tripping JPEGs so callers fall back to `JLR0`.
 #[cfg(feature = "alloc")]
-pub(crate) fn extract_baseline_jpeg_dct(jpeg_bytes: &[u8]) -> Option<BaselineJpegDct> {
+pub(crate) fn extract_baseline_jpeg_dct_with_runner<R: super::JxlParallelRunner + ?Sized>(
+    jpeg_bytes: &[u8],
+    runner: &R,
+) -> Option<BaselineJpegDct> {
     if jpeg_bytes.len() < 4 || jpeg_bytes.get(..2) != Some(&[0xFF, 0xD8]) {
         return None;
     }
@@ -1472,78 +1833,196 @@ pub(crate) fn extract_baseline_jpeg_dct(jpeg_bytes: &[u8]) -> Option<BaselineJpe
         alloc::vec![[0i16; 64]; total_mcus],
         alloc::vec![[0i16; 64]; total_mcus],
     ];
-    let mut prev_dc = [0i32; 3];
     let mut padding_bits = Vec::new();
-    let mut br = JpegScanBitReader::new(jpeg_bytes, pos);
     let scan = scans.first()?;
+    let ri = usize::from(restart_interval);
+    let num_intervals = if ri > 0 { total_mcus.div_ceil(ri) } else { 1 };
 
-    for mcu_idx in 0..total_mcus {
-        let mcu_x = mcu_idx % mcu_w;
-        let mcu_y = mcu_idx / mcu_w;
-        if restart_interval > 0 && mcu_idx > 0 && mcu_idx % usize::from(restart_interval) == 0 {
-            br.drain_pad_bits(&mut padding_bits);
-            let m = br.consume_to_marker()?;
-            if !(0xD0..=0xD7).contains(&m) {
-                return None;
+    let mut used_parallel = false;
+    if ri > 0 && runner.max_threads() > 1 && num_intervals > 1 {
+        let mut interval_ranges: Vec<(usize, usize)> = Vec::with_capacity(num_intervals);
+        let mut cur_start = pos;
+        let mut p = pos;
+        while p + 1 < jpeg_bytes.len() {
+            let b = *jpeg_bytes.get(p)?;
+            if b == 0xFF {
+                let next = *jpeg_bytes.get(p + 1)?;
+                if next == 0x00 {
+                    p += 2;
+                    continue;
+                }
+                if (0xD0..=0xD7).contains(&next) {
+                    interval_ranges.push((cur_start, p));
+                    p += 2;
+                    cur_start = p;
+                    continue;
+                }
+                if next == 0xD9 {
+                    interval_ranges.push((cur_start, p));
+                    break;
+                }
+                if next == 0xFF {
+                    p += 1;
+                    continue;
+                }
+                break;
             }
-            prev_dc = [0i32; 3];
+            p += 1;
         }
-        for sc in &scan.components {
-            let c_idx = components.iter().position(|c| c.id == sc.cs)?;
-            let comp = components.get(c_idx)?;
-            let dc_tbl = dc_dec.get(usize::from(sc.td))?.as_ref()?;
-            let ac_tbl = ac_dec.get(usize::from(sc.ta))?.as_ref()?;
-            let blocks_per_row = mcu_w.checked_mul(usize::from(comp.h_samp))?;
-
-            for by in 0..usize::from(comp.v_samp) {
-                for bx in 0..usize::from(comp.h_samp) {
-                    let gx = mcu_x * usize::from(comp.h_samp) + bx;
-                    let gy = mcu_y * usize::from(comp.v_samp) + by;
-                    let b_idx = gy * blocks_per_row + gx;
-                    let block = blocks_natural.get_mut(c_idx)?.get_mut(b_idx)?;
-
-                    let dc_cat = br.decode_huff(dc_tbl)?;
-                    if dc_cat > 11 {
-                        return None;
+        if interval_ranges.len() == num_intervals {
+            used_parallel = true;
+            type IntervalOut = Option<(Vec<Vec<(usize, usize, [i16; 64])>>, Vec<u8>)>;
+            let interval_results: Vec<IntervalOut> =
+                runner.run_map(num_intervals, &|iv_idx| {
+                    let (start_off, end_off) = *interval_ranges.get(iv_idx)?;
+                    let slice = jpeg_bytes.get(start_off..end_off)?;
+                    let mut br = JpegScanBitReader::new(slice, 0);
+                    let mut local_dc = [0i32; 3];
+                    let mcu_start = iv_idx.checked_mul(ri)?;
+                    let mcu_end = mcu_start.saturating_add(ri).min(total_mcus);
+                    let mut per_comp: Vec<Vec<(usize, usize, [i16; 64])>> =
+                        alloc::vec![Vec::new(); 3];
+                    for mcu_idx in mcu_start..mcu_end {
+                        let mcu_x = mcu_idx % mcu_w;
+                        let mcu_y = mcu_idx / mcu_w;
+                        for sc in &scan.components {
+                            let c_idx = components.iter().position(|c| c.id == sc.cs)?;
+                            let comp = components.get(c_idx)?;
+                            let dc_tbl = dc_dec.get(usize::from(sc.td))?.as_ref()?;
+                            let ac_tbl = ac_dec.get(usize::from(sc.ta))?.as_ref()?;
+                            let blocks_per_row = mcu_w.checked_mul(usize::from(comp.h_samp))?;
+                            for by in 0..usize::from(comp.v_samp) {
+                                for bx in 0..usize::from(comp.h_samp) {
+                                    let gx = mcu_x * usize::from(comp.h_samp) + bx;
+                                    let gy = mcu_y * usize::from(comp.v_samp) + by;
+                                    let b_idx = gy * blocks_per_row + gx;
+                                    let mut blk = [0i16; 64];
+                                    let dc_cat = br.decode_huff(dc_tbl)?;
+                                    if dc_cat > 11 {
+                                        return None;
+                                    }
+                                    let dc_bits = br.read_bits(dc_cat)?;
+                                    let diff = receive_extend(dc_bits, dc_cat);
+                                    let dc_slot = local_dc.get_mut(c_idx)?;
+                                    *dc_slot = dc_slot.checked_add(diff)?;
+                                    *blk.first_mut()? = i16::try_from(*dc_slot).ok()?;
+                                    let mut k = 1usize;
+                                    while k < 64 {
+                                        let sym = br.decode_huff(ac_tbl)?;
+                                        if sym == 0x00 {
+                                            break;
+                                        }
+                                        if sym == 0xF0 {
+                                            k += 16;
+                                            continue;
+                                        }
+                                        let run = usize::from(sym >> 4);
+                                        let cat = sym & 0x0F;
+                                        if cat == 0 || cat > 10 {
+                                            return None;
+                                        }
+                                        k = k.checked_add(run)?;
+                                        if k >= 64 {
+                                            return None;
+                                        }
+                                        let ac_bits = br.read_bits(cat)?;
+                                        let val = receive_extend(ac_bits, cat);
+                                        let zz = *JPEG_ZIGZAG.get(k)?;
+                                        *blk.get_mut(zz)? = i16::try_from(val).ok()?;
+                                        k += 1;
+                                    }
+                                    per_comp.get_mut(c_idx)?.push((c_idx, b_idx, blk));
+                                }
+                            }
+                        }
                     }
-                    let dc_bits = br.read_bits(dc_cat)?;
-                    let diff = receive_extend(dc_bits, dc_cat);
-                    let dc_slot = prev_dc.get_mut(c_idx)?;
-                    *dc_slot = dc_slot.checked_add(diff)?;
-                    *block.first_mut()? = i16::try_from(*dc_slot).ok()?;
+                    let mut pad = Vec::new();
+                    br.drain_pad_bits(&mut pad);
+                    Some((per_comp, pad))
+                });
+            for res in interval_results {
+                let (per_comp, pad) = res?;
+                for list in per_comp {
+                    for (c_idx, b_idx, blk) in list {
+                        *blocks_natural.get_mut(c_idx)?.get_mut(b_idx)? = blk;
+                    }
+                }
+                padding_bits.extend_from_slice(&pad);
+            }
+        }
+    }
 
-                    let mut k = 1usize;
-                    while k < 64 {
-                        let sym = br.decode_huff(ac_tbl)?;
-                        if sym == 0x00 {
-                            break;
-                        }
-                        if sym == 0xF0 {
-                            k += 16;
-                            continue;
-                        }
-                        let run = usize::from(sym >> 4);
-                        let cat = sym & 0x0F;
-                        if cat == 0 || cat > 10 {
+    if !used_parallel {
+        let mut prev_dc = [0i32; 3];
+        let mut br = JpegScanBitReader::new(jpeg_bytes, pos);
+        for mcu_idx in 0..total_mcus {
+            let mcu_x = mcu_idx % mcu_w;
+            let mcu_y = mcu_idx / mcu_w;
+            if restart_interval > 0 && mcu_idx > 0 && mcu_idx % usize::from(restart_interval) == 0 {
+                br.drain_pad_bits(&mut padding_bits);
+                let m = br.consume_to_marker()?;
+                if !(0xD0..=0xD7).contains(&m) {
+                    return None;
+                }
+                prev_dc = [0i32; 3];
+            }
+            for sc in &scan.components {
+                let c_idx = components.iter().position(|c| c.id == sc.cs)?;
+                let comp = components.get(c_idx)?;
+                let dc_tbl = dc_dec.get(usize::from(sc.td))?.as_ref()?;
+                let ac_tbl = ac_dec.get(usize::from(sc.ta))?.as_ref()?;
+                let blocks_per_row = mcu_w.checked_mul(usize::from(comp.h_samp))?;
+
+                for by in 0..usize::from(comp.v_samp) {
+                    for bx in 0..usize::from(comp.h_samp) {
+                        let gx = mcu_x * usize::from(comp.h_samp) + bx;
+                        let gy = mcu_y * usize::from(comp.v_samp) + by;
+                        let b_idx = gy * blocks_per_row + gx;
+                        let block = blocks_natural.get_mut(c_idx)?.get_mut(b_idx)?;
+
+                        let dc_cat = br.decode_huff(dc_tbl)?;
+                        if dc_cat > 11 {
                             return None;
                         }
-                        k = k.checked_add(run)?;
-                        if k >= 64 {
-                            return None;
+                        let dc_bits = br.read_bits(dc_cat)?;
+                        let diff = receive_extend(dc_bits, dc_cat);
+                        let dc_slot = prev_dc.get_mut(c_idx)?;
+                        *dc_slot = dc_slot.checked_add(diff)?;
+                        *block.first_mut()? = i16::try_from(*dc_slot).ok()?;
+
+                        let mut k = 1usize;
+                        while k < 64 {
+                            let sym = br.decode_huff(ac_tbl)?;
+                            if sym == 0x00 {
+                                break;
+                            }
+                            if sym == 0xF0 {
+                                k += 16;
+                                continue;
+                            }
+                            let run = usize::from(sym >> 4);
+                            let cat = sym & 0x0F;
+                            if cat == 0 || cat > 10 {
+                                return None;
+                            }
+                            k = k.checked_add(run)?;
+                            if k >= 64 {
+                                return None;
+                            }
+                            let ac_bits = br.read_bits(cat)?;
+                            let val = receive_extend(ac_bits, cat);
+                            let zz = *JPEG_ZIGZAG.get(k)?;
+                            *block.get_mut(zz)? = i16::try_from(val).ok()?;
+                            k += 1;
                         }
-                        let ac_bits = br.read_bits(cat)?;
-                        let val = receive_extend(ac_bits, cat);
-                        let zz = *JPEG_ZIGZAG.get(k)?;
-                        *block.get_mut(zz)? = i16::try_from(val).ok()?;
-                        k += 1;
                     }
                 }
             }
         }
-    }
-    br.drain_pad_bits(&mut padding_bits);
-    if br.consume_to_marker()? != 0xD9 {
-        return None;
+        br.drain_pad_bits(&mut padding_bits);
+        if br.consume_to_marker()? != 0xD9 {
+            return None;
+        }
     }
 
     let jbrd = JbrdBox {
@@ -1578,7 +2057,8 @@ pub(crate) fn extract_baseline_jpeg_dct(jpeg_bytes: &[u8]) -> Option<BaselineJpe
                 .collect()
         })
         .collect();
-    let check = reconstruct_jpeg_from_jbrd_and_coeffs(&jbrd, &comp_blocks_i32).ok()?;
+    let check =
+        reconstruct_jpeg_from_jbrd_and_coeffs_with_runner(&jbrd, &comp_blocks_i32, runner).ok()?;
     if check != jpeg_bytes {
         return None;
     }
@@ -1600,6 +2080,14 @@ pub(crate) fn extract_baseline_jpeg_dct(jpeg_bytes: &[u8]) -> Option<BaselineJpe
 /// Non-baseline/progressive/grayscale/CMYK JPEGs fall back to exact `JLR0` framing.
 #[cfg(feature = "alloc")]
 pub(crate) fn encode_jpeg_to_jxl_container(jpeg_bytes: &[u8]) -> Result<Vec<u8>, DiamError> {
+    encode_jpeg_to_jxl_container_with_runner(jpeg_bytes, &super::SequentialJxlRunner)
+}
+
+#[cfg(feature = "alloc")]
+pub(crate) fn encode_jpeg_to_jxl_container_with_runner<R: super::JxlParallelRunner + ?Sized>(
+    jpeg_bytes: &[u8],
+    runner: &R,
+) -> Result<Vec<u8>, DiamError> {
     if jpeg_bytes.len() < 4
         || jpeg_bytes.get(..2) != Some(&[0xFF, 0xD8])
         || jpeg_bytes.get(jpeg_bytes.len() - 2..) != Some(&[0xFF, 0xD9])
@@ -1620,13 +2108,14 @@ pub(crate) fn encode_jpeg_to_jxl_container(jpeg_bytes: &[u8]) -> Result<Vec<u8>,
         Ok(())
     };
 
-    if let Some(dct) = extract_baseline_jpeg_dct(jpeg_bytes) {
-        let jxlc = super::vardct_enc::encode_jxl_vardct_from_ycbcr_dct_blocks(
+    if let Some(dct) = extract_baseline_jpeg_dct_with_runner(jpeg_bytes, runner) {
+        let jxlc = super::vardct_enc::encode_jxl_vardct_from_ycbcr_dct_blocks_with_runner(
             u32::from(dct.jbrd.width),
             u32::from(dct.jbrd.height),
             dct.subsampling,
             &dct.quant_tables_natural,
             &dct.blocks_natural,
+            runner,
         )?;
         let jbrd_payload = serialize_jbrd_box(&dct.jbrd)?;
         let mut out = Vec::with_capacity(12 + 20 + 8 + jbrd_payload.len() + 8 + jxlc.len());

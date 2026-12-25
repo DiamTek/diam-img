@@ -80,7 +80,8 @@ pub fn jxl_idct8x8(coeffs: &[i32; 64], out: &mut [i32; 64]) {
 }
 
 /// Parsed ISO/IEC 18181-1 VarDCT `LfGlobal` section header.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(not(feature = "alloc"), derive(Copy))]
 pub struct IsoJxlLfGlobal {
     /// Global scale / quantizer selector flag.
     pub all_default_quant: bool,
@@ -162,7 +163,7 @@ pub(super) fn parse_iso_jxl_lf_global(
     } else {
         None
     };
-    let global_ma_num_dists = global_ma_config.map_or(0, |m| m.num_dists);
+    let global_ma_num_dists = global_ma_config.as_ref().map_or(0, |m| m.num_dists);
     Ok(IsoJxlLfGlobal {
         all_default_quant: false,
         all_default_dequant,
@@ -3391,6 +3392,82 @@ pub(super) fn jxl_apply_gabor_slice(
 }
 
 #[cfg(feature = "alloc")]
+fn jxl_apply_gabor_par<R: super::JxlParallelRunner + ?Sized>(
+    xyb: &mut [alloc::vec::Vec<f32>; 3],
+    pw: usize,
+    wi: usize,
+    hi: usize,
+    weights: [[f32; 2]; 3],
+    runner: &R,
+) {
+    if wi == 0 || hi == 0 {
+        return;
+    }
+    const STRIP_HEIGHT: usize = 64;
+    let num_strips = hi.div_ceil(STRIP_HEIGHT);
+    let strips = runner.run_map(num_strips, &|s| {
+        let y0 = s * STRIP_HEIGHT;
+        let y1 = (y0 + STRIP_HEIGHT).min(hi);
+        let strip_rows = y1 - y0;
+        let mut out = [
+            alloc::vec![0.0_f32; strip_rows * wi],
+            alloc::vec![0.0_f32; strip_rows * wi],
+            alloc::vec![0.0_f32; strip_rows * wi],
+        ];
+        for p in 0..3usize {
+            let w = weights.get(p).copied().unwrap_or([0.0, 0.0]);
+            let norm = 1.0_f32 / (1.0_f32 + 4.0_f32 * (w[0] + w[1]));
+            let (Some(plane), Some(dst_plane)) = (xyb.get(p), out.get_mut(p)) else {
+                continue;
+            };
+            for y in y0..y1 {
+                let ym = jxl_mirror(y as isize - 1, hi);
+                let yp = jxl_mirror(y as isize + 1, hi);
+                let out_off = (y - y0) * wi;
+                if let Some(out_row) = dst_plane.get_mut(out_off..out_off + wi) {
+                    for x in 0..wi {
+                        let xm = jxl_mirror(x as isize - 1, wi);
+                        let xp = jxl_mirror(x as isize + 1, wi);
+                        let c = plane.get(y * pw + x).copied().unwrap_or(0.0);
+                        let cross = plane.get(ym * pw + x).copied().unwrap_or(0.0)
+                            + plane.get(yp * pw + x).copied().unwrap_or(0.0)
+                            + plane.get(y * pw + xm).copied().unwrap_or(0.0)
+                            + plane.get(y * pw + xp).copied().unwrap_or(0.0);
+                        let diag = plane.get(ym * pw + xm).copied().unwrap_or(0.0)
+                            + plane.get(ym * pw + xp).copied().unwrap_or(0.0)
+                            + plane.get(yp * pw + xm).copied().unwrap_or(0.0)
+                            + plane.get(yp * pw + xp).copied().unwrap_or(0.0);
+                        if let Some(d) = out_row.get_mut(x) {
+                            *d = (c + w[0] * cross + w[1] * diag) * norm;
+                        }
+                    }
+                }
+            }
+        }
+        out
+    });
+    for (s, strip) in strips.into_iter().enumerate() {
+        let y0 = s * STRIP_HEIGHT;
+        let y1 = (y0 + STRIP_HEIGHT).min(hi);
+        for p in 0..3usize {
+            let (Some(src_p), Some(dst_p)) = (strip.get(p), xyb.get_mut(p)) else {
+                continue;
+            };
+            for y in y0..y1 {
+                let src_off = (y - y0) * wi;
+                let dst_off = y * pw;
+                if let (Some(src_row), Some(dst_row)) = (
+                    src_p.get(src_off..src_off + wi),
+                    dst_p.get_mut(dst_off..dst_off + wi),
+                ) {
+                    dst_row.copy_from_slice(src_row);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "alloc")]
 pub(super) fn jxl_apply_epf_slice(
     xyb: &mut [alloc::vec::Vec<f32>; 3],
     pw: usize,
@@ -3568,6 +3645,212 @@ pub(super) fn jxl_apply_epf_slice(
                         (dst.get_mut(start..start + wi), src.get(start..start + wi))
                     {
                         d.copy_from_slice(s);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "alloc")]
+#[allow(clippy::too_many_arguments)]
+fn jxl_apply_epf_par<R: super::JxlParallelRunner + ?Sized>(
+    xyb: &mut [alloc::vec::Vec<f32>; 3],
+    pw: usize,
+    wi: usize,
+    hi: usize,
+    bw: usize,
+    epf_sigma: &[f32],
+    fh: &IsoJxlFrameHeader,
+    runner: &R,
+) {
+    const NEG_INV_SIGMA_SCALE: f32 = 6.6 * (core::f32::consts::FRAC_1_SQRT_2 - 1.0);
+    const EPF_KERNEL_0: [(isize, isize); 12] = [
+        (0, -2),
+        (-1, -1),
+        (0, -1),
+        (1, -1),
+        (-2, 0),
+        (-1, 0),
+        (1, 0),
+        (2, 0),
+        (-1, 1),
+        (0, 1),
+        (1, 1),
+        (0, 2),
+    ];
+    const EPF_KERNEL_12: [(isize, isize); 4] = [(0, -1), (0, 1), (-1, 0), (1, 0)];
+    const EPF_DIST_0: [(isize, isize); 5] = [(0, -1), (1, 0), (0, 0), (-1, 0), (0, 1)];
+    const EPF_DIST_1: [(isize, isize); 5] = [(0, -1), (0, 0), (0, 1), (-1, 0), (1, 0)];
+    const EPF_DIST_2: [(isize, isize); 1] = [(0, 0)];
+    const STRIP_HEIGHT: usize = 64;
+
+    let steps: &[u8] = match fh.epf_iters {
+        3 => &[0u8, 1, 2],
+        2 => &[1u8, 2],
+        1 => &[1u8],
+        _ => return,
+    };
+
+    let num_strips = hi.div_ceil(STRIP_HEIGHT);
+    for &step in steps {
+        let kernel_offsets: &[(isize, isize)] = if step == 0 {
+            &EPF_KERNEL_0
+        } else {
+            &EPF_KERNEL_12
+        };
+        let dist_offsets: &[(isize, isize)] = match step {
+            0 => &EPF_DIST_0,
+            1 => &EPF_DIST_1,
+            _ => &EPF_DIST_2,
+        };
+        let step_multiplier = match step {
+            0 => fh.epf_sigma_pass0_scale,
+            2 => fh.epf_sigma_pass2_scale,
+            _ => 1.0_f32,
+        };
+
+        let xyb_ref: &[alloc::vec::Vec<f32>; 3] = xyb;
+        let strips = runner.run_map(num_strips, &|s| {
+            let y0 = s * STRIP_HEIGHT;
+            let y1 = (y0 + STRIP_HEIGHT).min(hi);
+            let strip_rows = y1 - y0;
+            let mut out = [
+                alloc::vec![0.0_f32; strip_rows * wi],
+                alloc::vec![0.0_f32; strip_rows * wi],
+                alloc::vec![0.0_f32; strip_rows * wi],
+            ];
+            for y in y0..y1 {
+                let is_y_border = (y + 1) & 0b110 == 0;
+                let use_simd_row = y >= 3 && y + 3 < hi && wi >= 14;
+                if use_simd_row
+                    && let [src0, src1, src2] = xyb_ref
+                    && let [dst0, dst1, dst2] = &mut out
+                {
+                    crate::jxl::simd::epf_step_row_at(
+                        &[src0.as_slice(), src1.as_slice(), src2.as_slice()],
+                        pw,
+                        y,
+                        3,
+                        wi - 3,
+                        bw,
+                        epf_sigma,
+                        fh.epf_channel_scale,
+                        kernel_offsets,
+                        dist_offsets,
+                        NEG_INV_SIGMA_SCALE,
+                        step_multiplier,
+                        fh.epf_sigma_border_sad_mul,
+                        (y - y0) * wi,
+                        &mut [dst0.as_mut_slice(), dst1.as_mut_slice(), dst2.as_mut_slice()],
+                    );
+                }
+                for x in 0..wi {
+                    if use_simd_row && (3..(wi - 3)).contains(&x) {
+                        continue;
+                    }
+                    let bi = (y / 8) * bw + (x / 8);
+                    let sigma_val = epf_sigma.get(bi).copied().unwrap_or(0.0);
+                    let base_idx = y * pw + x;
+                    let out_idx = (y - y0) * wi + x;
+                    if sigma_val < 0.3_f32 {
+                        for p in 0..3usize {
+                            let v = xyb
+                                .get(p)
+                                .and_then(|pl| pl.get(base_idx))
+                                .copied()
+                                .unwrap_or(0.0);
+                            if let Some(d) = out.get_mut(p).and_then(|pl| pl.get_mut(out_idx)) {
+                                *d = v;
+                            }
+                        }
+                        continue;
+                    }
+                    let border = is_y_border || x & 7 == 0 || x & 7 == 7;
+                    let sm = if border {
+                        step_multiplier * fh.epf_sigma_border_sad_mul
+                    } else {
+                        step_multiplier
+                    };
+                    let neg_inv_sigma = NEG_INV_SIGMA_SCALE / sigma_val * sm;
+                    let mut sum_w = 1.0_f32;
+                    let mut acc = [
+                        xyb.first()
+                            .and_then(|pl| pl.get(base_idx))
+                            .copied()
+                            .unwrap_or(0.0),
+                        xyb.get(1)
+                            .and_then(|pl| pl.get(base_idx))
+                            .copied()
+                            .unwrap_or(0.0),
+                        xyb.get(2)
+                            .and_then(|pl| pl.get(base_idx))
+                            .copied()
+                            .unwrap_or(0.0),
+                    ];
+                    for &(kx, ky) in kernel_offsets {
+                        let mut dist = 0.0_f32;
+                        for p in 0..3usize {
+                            let scale = fh.epf_channel_scale.get(p).copied().unwrap_or(1.0);
+                            let mut sad = 0.0_f32;
+                            for &(ix, iy) in dist_offsets {
+                                let kny = jxl_mirror(y as isize + ky + iy, hi);
+                                let knx = jxl_mirror(x as isize + kx + ix, wi);
+                                let bny = jxl_mirror(y as isize + iy, hi);
+                                let bnx = jxl_mirror(x as isize + ix, wi);
+                                let c0 = xyb
+                                    .get(p)
+                                    .and_then(|pl| pl.get(kny * pw + knx))
+                                    .copied()
+                                    .unwrap_or(0.0);
+                                let c1 = xyb
+                                    .get(p)
+                                    .and_then(|pl| pl.get(bny * pw + bnx))
+                                    .copied()
+                                    .unwrap_or(0.0);
+                                sad += (c0 - c1).abs();
+                            }
+                            dist += scale * sad;
+                        }
+                        let wt = (1.0_f32 + dist * neg_inv_sigma).max(0.0_f32);
+                        sum_w += wt;
+                        let ny = jxl_mirror(y as isize + ky, hi);
+                        let nx = jxl_mirror(x as isize + kx, wi);
+                        let nidx = ny * pw + nx;
+                        for (p, acc_p) in acc.iter_mut().enumerate() {
+                            *acc_p += wt
+                                * xyb
+                                    .get(p)
+                                    .and_then(|pl| pl.get(nidx))
+                                    .copied()
+                                    .unwrap_or(0.0);
+                        }
+                    }
+                    let inv_w = 1.0_f32 / sum_w;
+                    for (p, &acc_p) in acc.iter().enumerate() {
+                        if let Some(d) = out.get_mut(p).and_then(|pl| pl.get_mut(out_idx)) {
+                            *d = acc_p * inv_w;
+                        }
+                    }
+                }
+            }
+            out
+        });
+
+        for (s, strip) in strips.into_iter().enumerate() {
+            let y0 = s * STRIP_HEIGHT;
+            let y1 = (y0 + STRIP_HEIGHT).min(hi);
+            for p in 0..3usize {
+                if let (Some(dst), Some(src)) = (xyb.get_mut(p), strip.get(p)) {
+                    for y in y0..y1 {
+                        let src_start = (y - y0) * wi;
+                        let dst_start = y * pw;
+                        if let (Some(d), Some(s_row)) = (
+                            dst.get_mut(dst_start..dst_start + wi),
+                            src.get(src_start..src_start + wi),
+                        ) {
+                            d.copy_from_slice(s_row);
+                        }
                     }
                 }
             }
@@ -4727,7 +5010,6 @@ pub(super) fn decode_iso_jxl_vardct_multigroup<R: super::JxlParallelRunner + ?Si
             alloc::vec![0.0_f32; gpw * gph],
             alloc::vec![0.0_f32; gpw * gph],
         ];
-        let mut hf_passes_local = hf_passes.clone();
         let mut ac_order = [(0u16, 0u16); 1024];
         let mut block_c = [[0.0_f32; 1024]; 3];
         let mut dm_buf = [1.0_f32; 1024];
@@ -4740,8 +5022,9 @@ pub(super) fn decode_iso_jxl_vardct_multigroup<R: super::JxlParallelRunner + ?Si
         let mut group_coeffs = alloc::vec![[0.0_f32; 1024]; group_vbs.len() * 3];
         let lg_bw = gbx1 - gbx0;
         for pass in 0..toc.num_passes {
-            let (coeff_orders, hf_dec) =
-                hf_passes_local.get_mut(pass).ok_or(DiamError::InvalidHeader)?;
+            let (coeff_orders, hf_dec_tables) =
+                hf_passes.get(pass).ok_or(DiamError::InvalidHeader)?;
+            let mut hf_dec = hf_dec_tables.cursor();
             let mut pg_br = LsbBitReader::new(toc.pass_group(fh_slice, pass, group)?);
             let preset_idx = if num_hf_presets > 1 {
                 let bits = (num_hf_presets - 1).next_power_of_two().trailing_zeros() as usize;
@@ -5076,7 +5359,11 @@ pub(super) fn decode_iso_jxl_vardct_multigroup<R: super::JxlParallelRunner + ?Si
 
     // 5b. Full-frame inverse Gaborish & EPF filtering
     if fh.gab {
-        jxl_apply_gabor_slice(&mut xyb_f, pw, wi, hi, fh.gab_weights);
+        if hi >= 128 {
+            jxl_apply_gabor_par(&mut xyb_f, pw, wi, hi, fh.gab_weights, runner);
+        } else {
+            jxl_apply_gabor_slice(&mut xyb_f, pw, wi, hi, fh.gab_weights);
+        }
     }
     if fh.epf_iters > 0 {
         let mut epf_sigma = alloc::vec![0.0_f32; num_cells];
@@ -5089,7 +5376,11 @@ pub(super) fn decode_iso_jxl_vardct_multigroup<R: super::JxlParallelRunner + ?Si
                 *s = (base / hf_mul) * lut;
             }
         }
-        jxl_apply_epf_slice(&mut xyb_f, pw, wi, hi, bw, &epf_sigma, fh);
+        if hi >= 128 {
+            jxl_apply_epf_par(&mut xyb_f, pw, wi, hi, bw, &epf_sigma, fh, runner);
+        } else {
+            jxl_apply_epf_slice(&mut xyb_f, pw, wi, hi, bw, &epf_sigma, fh);
+        }
     }
 
     // 5c. Auxiliary coding tools: patches, splines, procedural noise (Clauses 10.2-10.4)
@@ -5113,6 +5404,41 @@ pub(super) fn decode_iso_jxl_vardct_multigroup<R: super::JxlParallelRunner + ?Si
     // 6. YCbCr or XYB -> sRGB RGBA8
     if fh.do_ycbcr {
         jxl_ycbcr_f32_to_rgba8_crop(&xyb_f, pw, wi, hi, fh.jpeg_upsampling, dst_rgba)?;
+    } else if hi >= 128 {
+        const STRIP_HEIGHT: usize = 64;
+        let num_strips = hi.div_ceil(STRIP_HEIGHT);
+        let strips = runner.run_map(num_strips, &|s| {
+            let y0 = s * STRIP_HEIGHT;
+            let y1 = (y0 + STRIP_HEIGHT).min(hi);
+            let mut strip_rgba = alloc::vec![0_u8; (y1 - y0) * wi * 4];
+            for y in y0..y1 {
+                let row_start = y * pw;
+                let row_end = row_start + wi;
+                let dst_start = (y - y0) * wi * 4;
+                let dst_end = dst_start + wi * 4;
+                if let (Some(rx), Some(ry), Some(rb), Some(dst_row)) = (
+                    xyb_f.first().and_then(|g| g.get(row_start..row_end)),
+                    xyb_f.get(1).and_then(|g| g.get(row_start..row_end)),
+                    xyb_f.get(2).and_then(|g| g.get(row_start..row_end)),
+                    strip_rgba.get_mut(dst_start..dst_end),
+                ) {
+                    crate::jxl::simd::xyb_to_srgb_rgba8_row(rx, ry, rb, dst_row);
+                }
+            }
+            strip_rgba
+        });
+        for (s, strip_rgba) in strips.into_iter().enumerate() {
+            let y0 = s * STRIP_HEIGHT;
+            let y1 = (y0 + STRIP_HEIGHT).min(hi);
+            let dst_start = y0 * wi * 4;
+            let dst_end = y1 * wi * 4;
+            if let (Some(dst_slice), Some(src_slice)) = (
+                dst_rgba.get_mut(dst_start..dst_end),
+                strip_rgba.get(..(y1 - y0) * wi * 4),
+            ) {
+                dst_slice.copy_from_slice(src_slice);
+            }
+        }
     } else {
         for y in 0..hi {
             let row_start = y * pw;

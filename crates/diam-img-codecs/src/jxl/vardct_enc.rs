@@ -1374,6 +1374,31 @@ pub fn encode_jxl_vardct_from_ycbcr_dct_blocks(
     quant_tables: &[[u16; 64]; 3],
     blocks: &[Vec<[i16; 64]>; 3],
 ) -> Result<Vec<u8>, DiamError> {
+    encode_jxl_vardct_from_ycbcr_dct_blocks_with_runner(
+        width,
+        height,
+        subsampling,
+        quant_tables,
+        blocks,
+        &super::SequentialJxlRunner,
+    )
+}
+
+/// Encodes quantized YCbCr `8×8` DCT blocks into a `YDCT` JXL codestream using `runner`.
+///
+/// # Errors
+///
+/// Returns [`DiamError::InvalidHeader`] if dimensions are zero or block counts do not match
+/// the subsampling grid.
+#[cfg(feature = "alloc")]
+pub fn encode_jxl_vardct_from_ycbcr_dct_blocks_with_runner<R: super::JxlParallelRunner + ?Sized>(
+    width: u32,
+    height: u32,
+    subsampling: JpegSubsampling,
+    quant_tables: &[[u16; 64]; 3],
+    blocks: &[Vec<[i16; 64]>; 3],
+    _runner: &R,
+) -> Result<Vec<u8>, DiamError> {
     if width == 0 || height == 0 {
         return Err(DiamError::InvalidHeader);
     }
@@ -1412,6 +1437,8 @@ pub fn encode_jxl_vardct_from_ycbcr_dct_blocks(
     let mut dc_freqs = [0u32; 16];
     let mut ac_freqs = [0u32; 256];
     let mut dc_pred = [0i32; 3];
+    let total_blocks: usize = blocks.iter().map(Vec::len).sum();
+    let mut stream: Vec<u32> = Vec::with_capacity(total_blocks.saturating_mul(8));
     for (ci, comp_blocks) in blocks.iter().enumerate() {
         for blk in comp_blocks {
             let dc = i32::from(blk[0]);
@@ -1420,10 +1447,16 @@ pub fn encode_jxl_vardct_from_ycbcr_dct_blocks(
             if let Some(dp) = dc_pred.get_mut(ci) {
                 *dp = dc;
             }
-            let (dc_cat, _) = ydct_category(diff);
+            let (dc_cat, dc_bits) = ydct_category(diff);
             if let Some(f) = dc_freqs.get_mut(usize::from(dc_cat)) {
                 *f = f.saturating_add(1);
             }
+            stream.push(
+                0x8000_0000
+                    | (u32::from(dc_cat) << 16)
+                    | (u32::from(dc_cat & 0x0F) << 12)
+                    | u32::from(dc_bits & 0x0FFF),
+            );
             let mut zrun = 0u8;
             for &zi in ZZ.iter().skip(1) {
                 let c = blk.get(zi).copied().unwrap_or(0);
@@ -1434,20 +1467,27 @@ pub fn encode_jxl_vardct_from_ycbcr_dct_blocks(
                         if let Some(f) = ac_freqs.get_mut(0xF0) {
                             *f = f.saturating_add(1);
                         }
+                        stream.push(0x00F0_0000);
                         zrun -= 16;
                     }
-                    let (ac_cat, _) = ydct_category(i32::from(c));
+                    let (ac_cat, ac_bits) = ydct_category(i32::from(c));
                     let sym = (zrun << 4) | ac_cat;
                     if let Some(f) = ac_freqs.get_mut(usize::from(sym)) {
                         *f = f.saturating_add(1);
                     }
+                    stream.push(
+                        (u32::from(sym) << 16)
+                            | (u32::from(ac_cat & 0x0F) << 12)
+                            | u32::from(ac_bits & 0x0FFF),
+                    );
                     zrun = 0;
                 }
             }
-            if zrun > 0
-                && let Some(f) = ac_freqs.get_mut(0)
-            {
-                *f = f.saturating_add(1);
+            if zrun > 0 {
+                if let Some(f) = ac_freqs.get_mut(0) {
+                    *f = f.saturating_add(1);
+                }
+                stream.push(0);
             }
         }
     }
@@ -1480,52 +1520,26 @@ pub fn encode_jxl_vardct_from_ycbcr_dct_blocks(
     }
 
     let mut bw = YdctMsbBitWriter::new(&mut payload);
-    let mut dc_pred2 = [0i32; 3];
-    for (ci, comp_blocks) in blocks.iter().enumerate() {
-        for blk in comp_blocks {
-            let dc = i32::from(blk[0]);
-            let prev = dc_pred2.get(ci).copied().unwrap_or(0);
-            let diff = dc.wrapping_sub(prev);
-            if let Some(dp) = dc_pred2.get_mut(ci) {
-                *dp = dc;
-            }
-            let (dc_cat, dc_bits) = ydct_category(diff);
-            let dci = usize::from(dc_cat);
+    for &entry in &stream {
+        let is_dc = (entry & 0x8000_0000) != 0;
+        let sym = ((entry >> 16) & 0xFF) as usize;
+        #[allow(clippy::cast_possible_truncation)]
+        let extra_len = ((entry >> 12) & 0x0F) as u8;
+        #[allow(clippy::cast_possible_truncation)]
+        let extra_bits = (entry & 0x0FFF) as u16;
+        if is_dc {
             bw.write_bits(
-                dc_codes.get(dci).copied().unwrap_or(0),
-                dc_lens.get(dci).copied().unwrap_or(0),
+                dc_codes.get(sym).copied().unwrap_or(0),
+                dc_lens.get(sym).copied().unwrap_or(0),
             );
-            bw.write_bits(dc_bits, dc_cat);
-
-            let mut zrun = 0u8;
-            for &zi in ZZ.iter().skip(1) {
-                let c = blk.get(zi).copied().unwrap_or(0);
-                if c == 0 {
-                    zrun = zrun.saturating_add(1);
-                } else {
-                    while zrun >= 16 {
-                        bw.write_bits(
-                            ac_codes.get(0xF0).copied().unwrap_or(0),
-                            ac_lens.get(0xF0).copied().unwrap_or(0),
-                        );
-                        zrun -= 16;
-                    }
-                    let (ac_cat, ac_bits) = ydct_category(i32::from(c));
-                    let sym = usize::from((zrun << 4) | ac_cat);
-                    bw.write_bits(
-                        ac_codes.get(sym).copied().unwrap_or(0),
-                        ac_lens.get(sym).copied().unwrap_or(0),
-                    );
-                    bw.write_bits(ac_bits, ac_cat);
-                    zrun = 0;
-                }
-            }
-            if zrun > 0 {
-                bw.write_bits(
-                    ac_codes.first().copied().unwrap_or(0),
-                    ac_lens.first().copied().unwrap_or(0),
-                );
-            }
+        } else {
+            bw.write_bits(
+                ac_codes.get(sym).copied().unwrap_or(0),
+                ac_lens.get(sym).copied().unwrap_or(0),
+            );
+        }
+        if extra_len > 0 {
+            bw.write_bits(extra_bits, extra_len);
         }
     }
     bw.flush();

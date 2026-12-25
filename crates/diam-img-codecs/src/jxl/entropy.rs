@@ -802,13 +802,16 @@ pub(crate) fn write_iso_mod_prefix_table(
     Ok((codes, lens))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(not(feature = "alloc"), derive(Copy))]
 pub(super) struct JxlBrotliPrefix {
     pub(super) symbols: [u16; 64],
     pub(super) lengths: [u8; 64],
     pub(super) codes: [u16; 64],
     pub(super) count: usize,
     pub(super) max_len: u8,
+    #[cfg(feature = "alloc")]
+    pub(super) lut: alloc::vec::Vec<u32>,
 }
 
 impl Default for JxlBrotliPrefix {
@@ -829,6 +832,8 @@ impl JxlBrotliPrefix {
             codes: [0; 64],
             count: 1,
             max_len: 0,
+            #[cfg(feature = "alloc")]
+            lut: alloc::vec::Vec::new(),
         }
     }
 
@@ -906,12 +911,47 @@ impl JxlBrotliPrefix {
             codes,
             count,
             max_len,
+            #[cfg(feature = "alloc")]
+            lut: {
+                let table_bits = usize::from(max_len.min(11));
+                let table_len = 1usize << table_bits;
+                let mut lut = alloc::vec![0u32; table_len];
+                for i in 0..count {
+                    let len = lengths.get(i).copied().unwrap_or(0);
+                    if len > 0 && usize::from(len) <= table_bits {
+                        let sym = symbols.get(i).copied().unwrap_or(0);
+                        let code = codes.get(i).copied().unwrap_or(0);
+                        let entry = (u32::from(sym) << 8) | u32::from(len);
+                        let step = 1usize << len;
+                        let mut idx = code as usize;
+                        while idx < table_len {
+                            if let Some(slot) = lut.get_mut(idx) {
+                                *slot = entry;
+                            }
+                            idx += step;
+                        }
+                    }
+                }
+                lut
+            },
         })
     }
 
     pub(super) fn decode_sym(&self, br: &mut LsbBitReader<'_>) -> Result<u32, DiamError> {
         if self.count <= 1 || self.max_len == 0 {
             return Ok(u32::from(self.symbols.first().copied().unwrap_or(0)));
+        }
+        #[cfg(feature = "alloc")]
+        if !self.lut.is_empty() {
+            let table_bits = usize::from(self.max_len.min(11));
+            if br.remaining_bits() >= table_bits {
+                let peek = (br.peek_bits_12() as usize) & (self.lut.len() - 1);
+                let entry = self.lut.get(peek).copied().unwrap_or(0);
+                if entry != 0 {
+                    br.consume_bits((entry & 0xFF) as usize);
+                    return Ok(entry >> 8);
+                }
+            }
         }
         let mut acc = 0u16;
         for len in 1..=usize::from(self.max_len) {
@@ -1041,6 +1081,8 @@ pub(super) fn read_jxl_brotli_prefix_table(
             codes: f_codes,
             count: sorted_n,
             max_len,
+            #[cfg(feature = "alloc")]
+            lut: alloc::vec::Vec::new(),
         });
     }
     const ORDER: [usize; 18] = [1, 2, 3, 4, 0, 5, 17, 6, 16, 7, 8, 9, 10, 11, 12, 13, 14, 15];
@@ -1158,7 +1200,8 @@ pub(super) fn read_jxl_brotli_prefix_table(
     JxlBrotliPrefix::from_code_lengths(slice)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(not(feature = "alloc"), derive(Copy))]
 pub(super) struct IsoJxlPrefixDecoder {
     pub(super) clusters: [u8; 16],
     pub(super) num_dists: usize,
@@ -1281,7 +1324,7 @@ pub(super) fn parse_iso_jxl_prefix_decoder(
             *slot = cfg;
         }
     }
-    let mut tables = [JxlBrotliPrefix::single(0); 4];
+    let mut tables = [const { JxlBrotliPrefix::single(0) }; 4];
     for i in 0..num_clusters {
         let alpha = if br.read_bits(1)? == 1 {
             let n = br.read_bits(4)? as usize;
@@ -1320,7 +1363,8 @@ pub(super) enum IsoJxlMaNode {
 }
 
 /// `#![no_std]` ISO/IEC 18181-1 Section 9.2 `MaConfig` tree and payload decoder.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(not(feature = "alloc"), derive(Copy))]
 pub(super) struct IsoJxlMaConfig {
     pub(super) nodes: [IsoJxlMaNode; 32],
     pub(super) num_tree_nodes: usize,
@@ -1804,6 +1848,7 @@ impl JxlAnsHistogram {
         })
     }
 
+    #[inline]
     pub(super) fn read_symbol(
         &self,
         br: &mut LsbBitReader<'_>,
@@ -2016,6 +2061,7 @@ impl HybridUintConfig {
         Ok(val)
     }
 
+    #[inline]
     pub(super) fn decode_spec(
         self,
         token: u32,
